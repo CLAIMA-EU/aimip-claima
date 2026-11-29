@@ -502,25 +502,6 @@ def _epoch_sample_indices(n_items: int, total_needed: int, *, seed: int, epoch: 
     return out[: int(total_needed)]
 
 
-def _resolve_lightning_precision(cfg: Any, *, use_amp: bool, dev_type: str) -> str:
-    """Resolve Lightning precision from the staged cluster/trainer config (AC main_hydra.py:447)."""
-    cand: Any = None
-    for path in (("cluster", "precision"), ("trainer", "precision")):
-        cur = cfg
-        for attr in path:
-            cur = getattr(cur, attr, None) if cur is not None else None
-        if cur is not None:
-            cand = cur
-            break
-    if cand is not None:
-        prec = str(cand).strip()
-        if prec:
-            if dev_type != "cuda" and ("16" in prec or prec in ("bf16", "bf16-mixed", "16-mixed", "16")):
-                return "32-true"
-            return prec
-    return "bf16-mixed" if (use_amp and dev_type == "cuda") else "32-true"
-
-
 def _restore_trainer_global_step(trainer: Any, global_step: int) -> None:
     """Restore Lightning's optimizer-step clock before trainer.fit (AC main_hydra.py:494-500)."""
     step = int(global_step)
@@ -603,75 +584,6 @@ def _verify_and_load_state_dict(
     if verified == 0:
         raise ExecutionError(f"{label}: no checkpoint tensors verified.")
     return verified
-
-
-def _wrap_configure_optimizers(
-    module: Any,
-    *,
-    lr_override: float | None = None,
-    total_steps: int | None = None,
-    pending_opt_state: list[Any],
-    pending_sched_state: list[Any],
-    opt_holder: list[Any],
-    sched_holder: list[Any],
-) -> None:
-    """Preserve the module's own configure_optimizers (optimizer type, decay groups, betas, scheduler)."""
-    orig_configure = module.configure_optimizers
-
-    def _wrapped() -> Any:
-        if opt_holder[0] is not None:
-            return ([opt_holder[0]], [sched_holder[1]]) if sched_holder[1] is not None else [opt_holder[0]]
-        if lr_override is not None and hasattr(module, "lr"):
-            module.lr = float(lr_override)
-        if total_steps is not None and int(total_steps) > 0 and hasattr(module, "num_training_steps"):
-            old_total = int(getattr(module, "num_training_steps") or 0)
-            if old_total > int(total_steps):
-                module.num_training_steps = int(total_steps)
-                if hasattr(module, "num_warmup_steps"):
-                    old_warmup = int(getattr(module, "num_warmup_steps") or 0)
-                    if old_warmup > 0:
-                        scaled_warmup = (
-                            min(old_warmup, max(1, round(old_warmup * int(total_steps) / old_total)))
-                            if int(total_steps) >= 4
-                            else 0
-                        )
-                        module.num_warmup_steps = int(scaled_warmup)
-        res = orig_configure()
-        opts: list[Any]
-        scheds: list[Any]
-        if isinstance(res, tuple) and len(res) == 2:
-            opts = list(res[0]) if isinstance(res[0], (list, tuple)) else [res[0]]
-            scheds = list(res[1]) if isinstance(res[1], (list, tuple)) else [res[1]]
-        elif isinstance(res, dict) and "optimizer" in res:
-            opts = [res["optimizer"]]
-            scheds = [res["lr_scheduler"]] if "lr_scheduler" in res else []
-        elif isinstance(res, list):
-            opts = list(res)
-            scheds = []
-        else:
-            opts = [res]
-            scheds = []
-
-        opt = opts[0]
-        if pending_opt_state[0] is not None:
-            opt.load_state_dict(pending_opt_state[0])
-            pending_opt_state[0] = None
-        opt_holder[0] = opt
-
-        if scheds:
-            sched_entry = scheds[0]
-            sched_obj = sched_entry["scheduler"] if isinstance(sched_entry, dict) else sched_entry
-            if pending_sched_state[0] is not None and hasattr(sched_obj, "load_state_dict"):
-                sched_obj.load_state_dict(pending_sched_state[0])
-                pending_sched_state[0] = None
-            sched_holder[0] = sched_obj
-            sched_holder[1] = sched_entry
-            return [opt], [sched_entry]
-        sched_holder[0] = None
-        sched_holder[1] = None
-        return [opt]
-
-    module.configure_optimizers = _wrapped
 
 
 def _evaluate_val_loss(module: Any, val_loader: Any, dev: Any, precision: str) -> float:

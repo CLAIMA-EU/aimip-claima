@@ -1610,3 +1610,60 @@ def _assert_shield_recipe(cfg: dict[str, Any], precip_weight: float) -> None:
     assert cfg["ema"] == {"decay": 0.999}
     assert cfg["validate_using_ema"] is True
     assert cfg["optimization"]["use_gradient_accumulation"] is True
+
+
+def test_lora_live_runner_builds_real_plans_with_parsed_lora_and_shared_data(
+    train_playground: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_build_lora_live_runner` parses raw `--lora 8` via `parse_lora` and builds verifiable plans for both arms."""
+    import aimip.train_parity as train_parity
+    import aimip.train_plan as tp
+
+    def _fake_materialize(ckpt: str, lora: dict[str, Any], network: str) -> dict[str, Any]:
+        return {
+            "step": {
+                "type": "single_module",
+                "config": {
+                    "builder": {
+                        "type": "NoiseConditionedSFNO",
+                        "config": {"embed_dim": 64, "lora_rank": lora["rank"], "lora_alpha": lora["alpha"]},
+                    }
+                },
+            }
+        }
+
+    def _fake_prepare_smoke(plan: dict[str, Any]) -> None:
+        for split in ("train", "valid"):
+            d = pathlib.Path(plan["data"][split]["path"])
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "data.nc").write_bytes(f"synthetic-{split}".encode("utf-8"))
+
+    monkeypatch.setattr(tp, "_materialize_lora_stepper", _fake_materialize)
+    monkeypatch.setattr(train_parity, "_prepare_smoke_data_for_plan", _fake_prepare_smoke)
+
+    out_path = train_playground["runs_dir"] / "parity_lora_ace2s"
+    lora_ref = train_parity.get_train_reference("lora")
+    _runner, config_audit, meta = train_parity._build_lora_live_runner(
+        "ace2s",
+        lora="8",
+        updates=2,
+        gpus=1,
+        seed=42,
+        out_path=out_path,
+        lora_ref=lora_ref,
+        train_site=train_playground["site_path"],
+    )
+
+    assert config_audit["counts"]["x"] == 0
+    assert set(meta["shared_data_sha256"].keys()) == {"train", "valid"}
+    for arm in ("lora_run1", "lora_run2"):
+        arm_dir = out_path / arm
+        plan = load_plan(str(arm_dir))
+        assert plan["lora"]["rank"] == 8
+        assert plan["lora"]["alpha"] == 8.0
+        verify_train_files(plan, script_path=str(arm_dir / "train.sbatch"), check_data=False, check_checkpoint=True)
+    p1 = load_plan(str(out_path / "lora_run1"))
+    p2 = load_plan(str(out_path / "lora_run2"))
+    assert p1["data"]["train"]["path"] == p2["data"]["train"]["path"]
+    assert p1["data"]["valid"]["path"] == p2["data"]["valid"]["path"]

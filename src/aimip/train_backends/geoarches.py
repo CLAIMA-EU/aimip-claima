@@ -297,7 +297,7 @@ def build_hydra_overrides(
     eff_every = ckpt_every if (0 < ckpt_every <= step_delta) else step_delta
     save_freq = math.gcd(int(target_step), eff_every) or step_delta
 
-    num_workers = 0 if plan["smoke"] else min(int(sch.get("num_data_workers") or 0), 4)
+    num_workers = 0 if plan["smoke"] else int(sch.get("num_data_workers") or 0)
     limit_val = "1" if plan["smoke"] else "null"
 
     overrides = [

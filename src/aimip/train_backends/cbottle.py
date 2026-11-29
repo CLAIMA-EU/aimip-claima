@@ -318,34 +318,6 @@ def _quiet_git_python() -> Iterator[None]:
             os.environ[key] = prev
 
 
-def _build_cbottle_loss(
-    loss_cls: Any = None,
-    *,
-    sigma_min: float = CBOTTLE_LOW_NOISE_SIGMA_MIN,
-    sigma_max: float = CBOTTLE_LOW_NOISE_SIGMA_MAX,
-    p_mean: float = float(CBOTTLE_TRAIN_COARSE_DEFAULTS["p_mean"]),
-    p_std: float = float(CBOTTLE_TRAIN_COARSE_DEFAULTS["p_std"]),
-    distribution: str = "log_uniform",
-    classifier_weight: float = float(CBOTTLE_TRAIN_COARSE_DEFAULTS["ibtracs_loss_weight"]),
-) -> Any:
-    """Build bounded log_uniform EDMLoss for the low-noise specialist (CB src/cbottle/loss.py:62-67,113-114)."""
-    if loss_cls is None:
-        import cbottle.loss
-
-        loss_cls = cbottle.loss.EDMLoss
-    if not (0.0 < float(sigma_min) < float(sigma_max)):
-        raise ExecutionError(f"Invalid cBottle sigma interval: [{sigma_min}, {sigma_max}].")
-    return loss_cls(
-        P_mean=float(p_mean),
-        P_std=float(p_std),
-        sigma_data=1.0,
-        sigma_max=float(sigma_max),
-        sigma_min=float(sigma_min),
-        distribution=str(distribution),
-        classifier_weight=float(classifier_weight),
-    )
-
-
 def resolve_cbottle_train_coarse_path(
     extra: dict[str, Any] | None = None,
     *,
@@ -424,32 +396,6 @@ def _load_pinned_train_coarse_module(train_coarse_path: str) -> Any:
     finally:
         sys.dont_write_bytecode = prev_dont_write
     return mod
-
-
-def _assert_sigma_in_range(
-    sigma: Any,
-    *,
-    sigma_min: float = CBOTTLE_LOW_NOISE_SIGMA_MIN,
-    sigma_max: float = CBOTTLE_LOW_NOISE_SIGMA_MAX,
-) -> None:
-    """Reject any noise draw outside the declared specialist interval [sigma_min, sigma_max]."""
-    lo = float(sigma_min) * (1.0 - 1e-5)
-    hi = float(sigma_max) * (1.0 + 1e-5)
-    if hasattr(sigma, "detach"):
-        vals = sigma.detach().cpu().reshape(-1).tolist()
-    elif isinstance(sigma, (list, tuple)):
-        vals = [float(x) for x in sigma]
-    else:
-        vals = [float(sigma)]
-    if not vals:
-        raise ExecutionError("cBottle noise draw is empty.")
-    for v in vals:
-        fv = float(v)
-        if not math.isfinite(fv) or fv < lo or fv > hi:
-            raise ExecutionError(
-                f"cBottle noise level sigma={fv} outside low-noise specialist range "
-                f"[{sigma_min}, {sigma_max}]."
-            )
 
 
 def _validate_cbottle_s4_outputs(

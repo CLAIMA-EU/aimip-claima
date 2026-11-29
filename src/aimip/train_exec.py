@@ -260,11 +260,21 @@ def trainer_command(plan: dict[str, Any], config_path: str) -> list[str]:
     return [sys.executable, "-I", "-B", "-m", "aimip.train_exec", config_path]
 
 
+def _canonicalize_fme_tensor(name: str, value: Any) -> tuple[Any, bool]:
+    """Canonicalize legacy 4-D SpectralConvS2 weights `(in, out, nlat, 2)` to `(1, nlat, out, in, 2)` (bit-exact)."""
+    if str(name).endswith(("filter.filter.weight", "filterfilterweight")) and getattr(value, "ndim", None) == 4:
+        return value.detach().unsqueeze(0).permute(0, 3, 2, 1, 4), True
+    return value, False
+
+
 def _tensor_digest(value: Any) -> str:
     import hashlib
     import torch
 
-    raw = value.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy()
+    c = value.detach().cpu()
+    if c.is_complex():
+        c = torch.view_as_real(c)
+    raw = c.contiguous().reshape(-1).view(torch.uint8).numpy()
     return hashlib.sha256(memoryview(raw)).hexdigest()
 
 
@@ -386,6 +396,7 @@ def _fme_rank(config_path: str, plan: dict[str, Any]) -> None:
                     base = stepper.get_base_weights() if plan["init"]["mode"] == "checkpoint" else None
                 baseline = {}
                 frozen = {}
+                layout_canonicalized: list[str] = []
                 base_checked = 0
                 for index, module in enumerate(stepper.modules):
                     for name, value in module.named_parameters():
@@ -395,14 +406,17 @@ def _fme_rank(config_path: str, plan: dict[str, Any]) -> None:
                             base_checked += 1
                         elif base is not None and "lora" not in name:
                             raise ExecutionError(f"Initial parameter missing from checkpoint: {name}")
+                        canon_val, was_canon = _canonicalize_fme_tensor(name, value)
+                        if was_canon:
+                            layout_canonicalized.append(f"{index}.{name}")
                         if plan.get("lora"):
                             is_adapter = _classify_lora_key(name) is not None
                             if value.requires_grad != is_adapter:
                                 raise ExecutionError(f"LoRA parameter freezing differs from the plan: {name}")
                             if not is_adapter:
-                                frozen[f"{index}.{name}"] = _tensor_digest(value)
+                                frozen[f"{index}.{name}"] = _tensor_digest(canon_val)
                         if value.requires_grad:
-                            baseline[f"{index}.{name}"] = _tensor_digest(value)
+                            baseline[f"{index}.{name}"] = _tensor_digest(canon_val)
                 if plan.get("lora") and not frozen:
                     raise ExecutionError("The LoRA smoke test found no frozen base parameters.")
                 if not baseline or (plan["init"]["mode"] == "checkpoint" and not base_checked):
@@ -416,6 +430,7 @@ def _fme_rank(config_path: str, plan: dict[str, Any]) -> None:
                     {
                         "trainable": baseline,
                         "frozen": frozen,
+                        "layout_canonicalized": sorted(set(layout_canonicalized)),
                         "determinism_flags": read_torch_determinism_flags(),
                         "runtime": {
                             "torch_version": str(getattr(torch, "__version__", "unknown")),
@@ -486,7 +501,18 @@ def _launch_ranks(plan: dict[str, Any], *, log_tag: str, segment: int = 1) -> di
     base_env["PYTHONUNBUFFERED"] = "1"
     threads = max(1, int(res["cpus_per_task"]) // max(1, world))
     base_env["OMP_NUM_THREADS"] = str(min(threads, 16))
-    for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "FME_USE_SRUN"):
+    for k in (
+        "RANK",
+        "LOCAL_RANK",
+        "WORLD_SIZE",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "FME_USE_SRUN",
+        "AIMIP_PARITY_DETERMINISTIC",
+        "AIMIP_PARITY_WARN_ONLY",
+        "AIMIP_PARITY_SEED",
+        "CUBLAS_WORKSPACE_CONFIG",
+    ):
         base_env.pop(k, None)
     port = _free_port() if world > 1 else 0
 
@@ -776,11 +802,11 @@ def compare_weights(baseline_path: str, new_path: str) -> dict[str, Any]:
         _, state = modules[int(index)]
         if name not in state:
             raise ExecutionError(f"Exported checkpoint is missing trainable parameter {key}")
-        changed += _tensor_digest(state[name]) != original
+        changed += _tensor_digest(_canonicalize_fme_tensor(name, state[name])[0]) != original
     for key, original in receipt.get("frozen", {}).items():
         index, name = key.split(".", 1)
         state = modules[int(index)][1]
-        if name not in state or _tensor_digest(state[name]) != original:
+        if name not in state or _tensor_digest(_canonicalize_fme_tensor(name, state[name])[0]) != original:
             raise ExecutionError(f"Frozen parameter changed or missing from LoRA export: {key}")
     result = {"tensors_compared": len(baseline), "tensors_changed": changed,
               "base_parameters_checked": receipt["base_parameters_checked"]}

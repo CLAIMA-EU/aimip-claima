@@ -717,6 +717,16 @@ def test_geoarches_plan_extra_and_tree_verification(
     backend_env: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Isolate from any real geoarches installation adjacent to sys.executable or under /opt/aimip.
+    monkeypatch.delenv("AIMIP_GEOARCHES_CODE", raising=False)
+    monkeypatch.setattr("aimip.geoarches_src.code_dir", lambda _py=None: str(backend_env["home"] / "geoarches"))
+    orig_isdir = os.path.isdir
+    monkeypatch.setattr(
+        geoarches.os.path,
+        "isdir",
+        lambda p: False if str(p) == "/opt/aimip/geoarches" else orig_isdir(p),
+    )
+
     # 1. Missing installed geoarches tree fails clearly.
     with pytest.raises(ConfigError, match="geoarches source is not installed"):
         _build_smoke_plan(backend_env, model, f"{model}-missing-src")
@@ -1035,8 +1045,13 @@ def test_cbottle_plan_extra_archive_verification_and_argv(
 
 def test_samudra_plan_extra_and_argv(
     backend_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Login-node mock I/O plan checks for Samudra-OM4: checkpoint/scratch, FP32, 1 GPU, even horizon, 158->154."""
+    monkeypatch.delenv("AIMIP_SAMUDRA24_PYTHON", raising=False)
+    monkeypatch.delenv("AIMIP_SAMUDRA_CODE", raising=False)
+    monkeypatch.delenv("AIMIP_SAMUDRA_DATA_DIR", raising=False)
+    sam_vpy = backend_env["data"] / "train-references" / "venv-samudra24" / "bin" / "python"
     for init_mode in ("checkpoint", "scratch"):
         plan = build_train_plan(
             model="samudra-om4",
@@ -1075,16 +1090,25 @@ def test_samudra_plan_extra_and_argv(
 
         paths = write_train_run(plan)
         verify_train_files(plan, script_path=paths["script"], check_data=True, check_checkpoint=True)
+        # Missing venv-samudra24 refuses with setup hint instead of falling back to venv-emu.
+        if sam_vpy.exists():
+            sam_vpy.unlink()
+        with pytest.raises(ExecutionError, match=r"train-samudra24\.sh"):
+            samudra.trainer_argv(plan, 1)
+        sam_vpy.parent.mkdir(parents=True, exist_ok=True)
+        sam_vpy.write_text("#!/bin/sh\n", encoding="utf-8")
+        sam_vpy.chmod(0o755)
         argv, overrides = samudra.trainer_argv(plan, 1)
         assert argv == [
-            backend_env["emu_py"],
-            "-I",
+            str(sam_vpy),
             "-B",
+            "-s",
             "-m",
             "aimip.train_backends.samudra",
             os.path.join(plan["run_dir"], "train-config.yaml"),
         ]
-        assert overrides == {}
+        assert overrides["PYTHONNOUSERSITE"] == "1"
+        assert "PYTHONPATH" in overrides
 
     # Rejects AMP (requires FP32), odd horizon, --lora, and multi-GPU.
     with pytest.raises(ConfigError, match="FP32"):
@@ -2421,90 +2445,11 @@ def test_geoarches_frozen_four_seed_mean_and_immutability() -> None:
     assert [float(s.param.data[0]) for s in seeds] == before
 
 
-def test_arches_optimizer_scheduler_precision_pushforward_and_real_data_refusal(
+def test_arches_real_data_refusal(
     backend_env: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#2: Preserve configured optimizer/decay/betas/scheduler/precision, pushforward past warmup, and refuse real data."""
-    from types import SimpleNamespace
-
-    # 1. Precision resolves from cluster.precision on CUDA and falls back to 32-true on CPU.
-    cfg_16 = SimpleNamespace(cluster=SimpleNamespace(precision="16-mixed"))
-    assert arches._resolve_lightning_precision(cfg_16, use_amp=False, dev_type="cuda") == "16-mixed"
-    assert arches._resolve_lightning_precision(cfg_16, use_amp=True, dev_type="cpu") == "32-true"
-
-    # 2. _wrap_configure_optimizers preserves module's own optimizer groups, betas, weight_decay, and scheduler.
-    class _FakeOpt:
-        def __init__(self, groups: list[dict[str, Any]]) -> None:
-            self.param_groups = groups
-            self.loaded: Any = None
-
-        def load_state_dict(self, sd: Any) -> None:
-            self.loaded = sd
-
-    class _FakeSched:
-        def __init__(self, warmup: int, total: int) -> None:
-            self.warmup = warmup
-            self.total = total
-            self.loaded: Any = None
-
-        def load_state_dict(self, sd: Any) -> None:
-            self.loaded = sd
-
-    class _FakeModule:
-        lr = 1e-4
-        betas = (0.9, 0.98)
-        weight_decay = 0.05
-        num_warmup_steps = 5000
-        num_training_steps = 300000
-
-        def configure_optimizers(self) -> Any:
-            opt = _FakeOpt(
-                [
-                    {"lr": self.lr, "betas": self.betas, "weight_decay": self.weight_decay},
-                    {"lr": self.lr, "betas": self.betas, "weight_decay": 0.0},
-                ]
-            )
-            sched = _FakeSched(self.num_warmup_steps, self.num_training_steps)
-            return [opt], [{"scheduler": sched, "interval": "step", "frequency": 1}]
-
-    mod = _FakeModule()
-    opt_holder: list[Any] = [None]
-    sched_holder: list[Any] = [None, None]
-    pending_opt = [{"saved": "opt"}]
-    pending_sched = [{"last_epoch": 5}]
-    arches._wrap_configure_optimizers(
-        mod,
-        lr_override=None,
-        total_steps=10,
-        pending_opt_state=pending_opt,
-        pending_sched_state=pending_sched,
-        opt_holder=opt_holder,
-        sched_holder=sched_holder,
-    )
-    opts, scheds = mod.configure_optimizers()
-    assert opts[0].param_groups[0]["weight_decay"] == 0.05
-    assert opts[0].param_groups[1]["weight_decay"] == 0.0
-    assert opts[0].param_groups[0]["betas"] == (0.9, 0.98)
-    assert opts[0].loaded == {"saved": "opt"}
-    assert scheds[0]["scheduler"].total == 10
-    assert scheds[0]["scheduler"].warmup == 1
-    assert scheds[0]["scheduler"].loaded == {"last_epoch": 5}
-    assert pending_opt[0] is None and pending_sched[0] is None
-
-    # 3. Pushforward contributes past warmup when skip_pf=False (AC model/forecast.py:1388-1404).
-    def _step_loss(batch: dict[str, Any], *, global_step: int, pf_warmup_steps: int, lambda_pf: float) -> float:
-        base_loss = 1.0
-        if "pf_future_states" in batch and batch.get("has_pf") and global_step >= pf_warmup_steps:
-            return base_loss + lambda_pf * float(batch["pf_future_states"])
-        return base_loss
-
-    batch_with_pf = {"pf_future_states": 2.5, "has_pf": True}
-    batch_skip_pf = {}
-    assert _step_loss(batch_with_pf, global_step=10, pf_warmup_steps=10, lambda_pf=0.2) == pytest.approx(1.5)
-    assert _step_loss(batch_skip_pf, global_step=10, pf_warmup_steps=10, lambda_pf=0.2) == pytest.approx(1.0)
-
-    # 4. Real-data training (smoke=False) is cleanly refused on archesclimate-ssp (pending native main_hydra wiring).
+    """Real-data training (smoke=False) is cleanly refused on archesclimate-ssp until memmap ingestion is wired."""
     monkeypatch.setenv("AIMIP_ARCHES_CODE", str(backend_env["arches_code"]))
     train_d = backend_env["runs"] / "real-train"
     valid_d = backend_env["runs"] / "real-valid"
@@ -2717,45 +2662,13 @@ def test_strict_warm_start_checkpoint_verification(monkeypatch: pytest.MonkeyPat
         )
 
 
-def test_credit_camulator_optimizer_weight_decay_from_yaml(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#7: CAMulator optimizer explicitly passes trainer.weight_decay=0 from staged camulator_config.yml."""
-    from types import ModuleType, SimpleNamespace
-
-    captured: list[dict[str, Any]] = []
-
-    class _FakeAdamW:
-        def __init__(self, params: Any, **kwargs: Any) -> None:
-            self.param_groups = [{"params": list(params), **kwargs}]
-            captured.append(dict(kwargs))
-
-    fake_torch = ModuleType("torch")
-    fake_torch.optim = SimpleNamespace(AdamW=_FakeAdamW)
-    monkeypatch.setitem(sys.modules, "torch", fake_torch)
-
-    # Staged CREDIT/climate/camulator_config.yml:197-201 sets weight_decay: 0.
-    conf_zero = {"trainer": {"learning_rate": 1.0e-4, "weight_decay": 0}}
-    opt0 = credit._build_camulator_optimizer(["p1"], conf_zero, lr=1.0e-5)
-    assert opt0.param_groups[0]["weight_decay"] == 0.0
-    assert opt0.param_groups[0]["betas"] == (0.9, 0.95)
-    assert opt0.param_groups[0]["lr"] == pytest.approx(1.0e-5)
-
-    conf_nonzero = {"trainer": {"weight_decay": 1.0e-3}}
-    opt1 = credit._build_camulator_optimizer(["p1"], conf_nonzero, lr=2.0e-5)
-    assert opt1.param_groups[0]["weight_decay"] == pytest.approx(1.0e-3)
-
-
-def test_sdyff_sequential_stage1_freeze_recipe_and_s4_ema(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#8: SDYff honours fv3gfs.yaml recipe, pins & freezes Stage-1 interpolator in Stage 2, and keeps EMA in S4."""
+def test_sdyff_sequential_stage1_freeze_and_s4_ema(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SDYff pins & freezes the Stage-1 interpolator in Stage 2 and keeps EMA active in S4."""
     np = pytest.importorskip("numpy")
     import inspect
     from types import ModuleType, SimpleNamespace
 
-    # 1. Recipe extracts configured lr, weight_decay=5e-3, grad_clip=0.5, precision="16".
-    fake_mod = SimpleNamespace(hparams=SimpleNamespace(optimizer={"name": "FusedAdam", "lr": 4e-4, "weight_decay": 5e-3}))
-    recipe = sdyff._sdyff_optim_recipe(fake_mod, fallback_lr=1e-5)
-    assert recipe == {"lr": 4e-4, "weight_decay": 5e-3, "grad_clip": 0.5, "precision": "16"}
-
-    # 2. _verify_frozen_interpolator enforces bitwise invariance & requires_grad=False across Stage 2.
+    # 1. _verify_frozen_interpolator enforces bitwise invariance & requires_grad=False across Stage 2.
     class _FakeTensor:
         def __init__(self, val: float) -> None:
             self._arr = np.array([val], dtype=np.float32)
@@ -2825,25 +2738,21 @@ def test_sdyff_sequential_stage1_freeze_recipe_and_s4_ema(monkeypatch: pytest.Mo
 
 
 def test_cbottle_bounded_log_uniform_noise_and_all_ten_s4_outputs() -> None:
-    """#9: cBottle trains with bounded log_uniform [0.02, 10.0], rejects out-of-range sigma, and requires all 10 S4 outputs."""
+    """cBottle live loop config sets bounded log_uniform [0.02, 10.0] and S4 requires all 10 outputs."""
     np = pytest.importorskip("numpy")
 
-    captured: dict[str, Any] = {}
-
-    class _FakeEDMLoss:
-        def __init__(self, **kwargs: Any) -> None:
-            captured.update(kwargs)
-
-    cbottle._build_cbottle_loss(_FakeEDMLoss)
-    assert captured["distribution"] == "log_uniform"
-    assert captured["sigma_min"] == pytest.approx(0.02)
-    assert captured["sigma_max"] == pytest.approx(10.0)
-
-    # In-range sigma draws pass; out-of-range draws fail immediately.
-    cbottle._assert_sigma_in_range([0.02, 1.0, 10.0])
-    for bad_sigma in ([0.01], [10.5], [float("nan")], [float("inf")]):
-        with pytest.raises(ExecutionError, match="outside low-noise specialist range"):
-            cbottle._assert_sigma_in_range(bad_sigma)
+    loop_cfg = cbottle.build_cbottle_loop_config(
+        {
+            "schedule": {"seed": 0, "batch_size": 1},
+            "backend_extra": {"effective_batch_size": 2, "model_config_summary": {}},
+        },
+        exp_dir="/tmp/cbottle-exp",
+        total_ticks=1,
+        steps_per_tick=2,
+    )
+    assert loop_cfg["noise_distribution"] == "log_uniform"
+    assert loop_cfg["sigma_min"] == pytest.approx(0.02)
+    assert loop_cfg["sigma_max"] == pytest.approx(10.0)
 
     # S4 output validation passes with all 10 CBOTTLE_OUTPUT_VARS and fails if any 1 of the 10 is missing.
     all_ten = list(cbottle.CBOTTLE_OUTPUT_VARS)
@@ -4216,3 +4125,99 @@ def test_samudra24_parse_and_verify_release_wandb_name() -> None:
         samudra.parse_release_wandb_name("no-double-slash-here")
     with pytest.raises(ConfigError, match="Unbalanced brackets"):
         samudra.parse_release_wandb_name("run//unet.ch_width=[157,200")
+
+
+def test_samudra_refuses_silent_fallback_and_ships_venv_installer(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Samudra-OM4 refuses to silently fall back to a non-author loop and ships install/train-samudra24.sh."""
+    monkeypatch.delenv("AIMIP_SAMUDRA_CODE", raising=False)
+    monkeypatch.delenv("AIMIP_SAMUDRA_DATA_DIR", raising=False)
+    monkeypatch.delenv("AIMIP_SAMUDRA24_PYTHON", raising=False)
+    monkeypatch.setenv("AIMIP_DATA", str(tmp_path / "empty-data"))
+
+    plan = {
+        "backend": "samudra",
+        "model": "samudra-om4",
+        "run_dir": str(tmp_path / "run"),
+        "backend_extra": {"data_root": str(tmp_path / "empty-data")},
+    }
+    with pytest.raises(ConfigError, match=r"(?s)--fetch-reference.*train-samudra24\.sh.*AIMIP_SAMUDRA_DATA_DIR"):
+        samudra._train(plan)
+
+    with pytest.raises(ExecutionError, match=r"train-samudra24\.sh"):
+        samudra.resolve_samudra24_python(plan["backend_extra"])
+
+    # Verify epoch-boundary resume invariant in _train_2024 source (no mid-epoch ckpt.tar overwrites).
+    import inspect
+
+    train_src = inspect.getsource(samudra._train_2024)
+    assert "current_epoch_num_batches_seen" in train_src
+    assert "epoch boundaries only" in train_src
+
+    # Verify install/train-samudra24.sh exists, is executable, and pins the required 2024 Samudra stack.
+    installer = pathlib.Path(__file__).resolve().parents[1] / "install" / "train-samudra24.sh"
+    assert installer.is_file()
+    assert os.access(installer, os.X_OK)
+    script_text = installer.read_text(encoding="utf-8")
+    assert "download.pytorch.org/whl/cu126" in script_text
+    assert "torch==2.12.*" in script_text
+    assert "wandb" in script_text
+    assert "hydra-submitit-launcher" in script_text
+    assert "pip freeze --all" in script_text
+
+
+def test_normal_training_does_not_inherit_parity_determinism_slowdowns() -> None:
+    """Normal training strips ambient parity determinism vars and honors full worker/compile settings."""
+    import inspect
+    from aimip import train_exec
+
+    launch_src = inspect.getsource(train_exec._launch_ranks)
+    for var in (
+        "AIMIP_PARITY_DETERMINISTIC",
+        "AIMIP_PARITY_WARN_ONLY",
+        "AIMIP_PARITY_SEED",
+        "CUBLAS_WORKSPACE_CONFIG",
+    ):
+        assert f'"{var}"' in launch_src
+
+    # GeoArches honors full num_data_workers (>4) in normal training (no artificial cap to 4).
+    ga_plan = {
+        "model": "archesweather",
+        "run_dir": "/tmp/run-ga",
+        "smoke": False,
+        "schedule": {
+            "seed": 0,
+            "batch_size": 1,
+            "num_data_workers": 8,
+            "checkpoint_every_n_batches": 100,
+        },
+        "resources": {"gpus_per_node": 1, "nodes": 1},
+        "backend_extra": {
+            "kind": "det",
+            "experiment": "aimip_archesweather",
+            "forcing_file": "/tmp/f.nc",
+            "forcing_stats_file": "/tmp/fs.nc",
+            "norm_stats_file": "/tmp/ns.pt",
+        },
+    }
+    ga_ov = geoarches.build_hydra_overrides(
+        ga_plan, data_dir="/tmp/d", exp_dir="/tmp/e", start_step=0, target_step=10, total_steps=10
+    )
+    assert "cluster.cpus=8" in ga_ov
+
+    # ArchesClimate-SSP preserves authors' compile=True in normal training (compile=False is smoke-only).
+    ac_plan = {
+        "model": "archesclimate-ssp",
+        "run_dir": "/tmp/run-ac",
+        "smoke": False,
+        "schedule": {"seed": 0, "batch_size": 1, "num_data_workers": 8, "epochs": 10},
+        "resources": {"gpus_per_node": 1, "nodes": 1},
+        "backend_extra": {"data_root": "/tmp/data", "reference_dir": "/tmp/ref"},
+    }
+    ac_ov = arches.build_hydra_overrides(
+        ac_plan, memmap_dir="/tmp/mm", exp_dir="/tmp/e", start_step=0, target_step=10, total_steps=10
+    )
+    assert "compile=False" not in ac_ov
+    assert "cluster.cpus=8" in ac_ov

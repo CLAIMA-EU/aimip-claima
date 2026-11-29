@@ -656,27 +656,6 @@ def _state_dict_digest(sd: dict[str, Any]) -> str:
     return h.hexdigest()
 
 
-def _sdyff_optim_recipe(module: Any, fallback_lr: float) -> dict[str, Any]:
-    """Extract Spherical DYffusion optimizer/clip/precision defaults (SD fv3gfs.yaml:9-27)."""
-    hparams = getattr(module, "hparams", None)
-    opt_cfg = getattr(hparams, "optimizer", None) if hparams is not None else None
-    lr_val = None
-    wd_val = None
-    if opt_cfg is not None:
-        if hasattr(opt_cfg, "get"):
-            lr_val = opt_cfg.get("lr")
-            wd_val = opt_cfg.get("weight_decay")
-        else:
-            lr_val = getattr(opt_cfg, "lr", None)
-            wd_val = getattr(opt_cfg, "weight_decay", None)
-    return {
-        "lr": float(lr_val) if lr_val is not None and float(lr_val) > 0.0 else float(fallback_lr),
-        "weight_decay": float(wd_val) if wd_val is not None else 5e-3,
-        "grad_clip": 0.5,
-        "precision": "16",
-    }
-
-
 def _verify_frozen_interpolator(ipol_module: Any, fc_module: Any, expected_digest: str) -> None:
     """Assert Stage-1 interpolator weights & EMA buffers remain bitwise identical across Stage 2."""
     got_ipol = _state_dict_digest(ipol_module.state_dict())

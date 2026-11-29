@@ -424,8 +424,10 @@ def dispatch(args: argparse.Namespace) -> int:
             update_docs=args.update_docs,
             subset_samples=args.subset_samples,
         )
+        passed = bool(args.plan_only) or res.get("verdict") in ("bit-identical", "within-noise")
         if args.json:
-            return _emit(res)
+            print(json.dumps({"aimip": "1", "ok": passed, "result": res}, indent=2, default=str))
+            return 0 if passed else 1
         if args.plan_only:
             ref = res["train_reference"]
             print(f"Parity plan: {res['model']} ({res['mode']}, machine={res['machine']})")
@@ -437,6 +439,6 @@ def dispatch(args: argparse.Namespace) -> int:
         print(res["table_row"])
         print(f"Verdict: {res['verdict']} ({res['reason']})")
         print(f"Report:  {res['parity_json']}")
-        return 0 if res["verdict"] in ("bit-identical", "within-noise") else 1
+        return 0 if passed else 1
 
     raise ValueError(f"unhandled train command {cmd!r}")

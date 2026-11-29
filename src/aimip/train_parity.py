@@ -41,18 +41,17 @@ VALID_PARITY_STATUSES: frozenset[str] = frozenset(
         "bit-identical-weights",
         "within-noise",
         "not-yet",
-        "no-public-trainer",
+        "no-public-recipe",
+        "refused",
         "aimip-extension",
     }
 )
 # Static registry must never carry hand-written measured verdicts; those come only from parity.json.
-STATIC_REGISTRY_STATUSES: frozenset[str] = frozenset({"not-yet", "no-public-trainer", "aimip-extension"})
+STATIC_REGISTRY_STATUSES: frozenset[str] = frozenset({"not-yet", "no-public-recipe", "refused", "aimip-extension"})
 VALID_VERDICTS: frozenset[str] = frozenset(
     {"bit-identical", "bit-identical-weights", "within-noise", "unaudited", "failed"}
 )
 BIT_IDENTICAL_WEIGHTS_MAX_REL_LOSS: float = 1.0e-6
-CROSS_TORCH_WITHIN_NOISE_MAX_REL_WEIGHT: float = 1.0e-4
-CROSS_TORCH_WITHIN_NOISE_MAX_REL_LOSS: float = 1.0e-4
 _VERDICT_SEVERITY_ORDER: dict[str, int] = {
     "failed": 0,
     "unaudited": 1,
@@ -1155,11 +1154,12 @@ if os.environ.get("AIMIP_PARITY_FME_WORK"):
         return _hashlib.sha256(memoryview(_raw)).hexdigest()
 
     def _fme_canon(_name, _t):
-        # fme <= 2026.1 keeps SpectralConvS2 weights as (in, out, nlat, 2); fme 2026.5 loads them through
-        # _add_singleton_group_dim + _reorder_weight_dims as (1, nlat, out, in, 2). Same values, other axis order.
-        if _name.endswith("filter.filter.weight") and _t.ndim == 4:
-            return _t.detach().unsqueeze(0).permute(0, 3, 2, 1, 4)
-        return _t
+        # fme <= 2026.1 (and legacy wrapped_step) keeps SpectralConvS2 weights as (in, out, nlat, 2);
+        # fme 2026.5 loads them through _add_singleton_group_dim + _reorder_weight_dims as (1, nlat, out, in, 2).
+        # Applied identically to both arms so 4-D/4-D and 4-D/5-D compare bit-for-bit on the same axis order.
+        if str(_name).endswith(("filter.filter.weight", "filterfilterweight")) and _t.ndim == 4:
+            return _t.detach().unsqueeze(0).permute(0, 3, 2, 1, 4), True
+        return _t, False
 
     def _fme_observe_losses(_stepper):
         _meth_name = "train_on_batch" if hasattr(_stepper, "train_on_batch") else "run_on_batch"
@@ -1252,10 +1252,14 @@ if os.environ.get("AIMIP_PARITY_FME_WORK"):
         _init_file = os.path.join(_fme_work, "initial.json")
         if not os.path.exists(_init_file):
             _hashes = {}
+            _canon_keys = []
             for _idx, _mod in enumerate(_stepper.modules):
                 for _name, _param in _mod.named_parameters():
                     if _param.requires_grad:
-                        _hashes[f"{_idx}.{_name}"] = _fme_tdigest(_fme_canon(_name, _param))
+                        _ct, _was_c = _fme_canon(_name, _param)
+                        if _was_c:
+                            _canon_keys.append(f"{_idx}.{_name}")
+                        _hashes[f"{_idx}.{_name}"] = _fme_tdigest(_ct)
             os.makedirs(_fme_work, exist_ok=True)
             import numpy as _np_rt
             with open(_init_file, "w", encoding="utf-8") as _fh:
@@ -1263,6 +1267,7 @@ if os.environ.get("AIMIP_PARITY_FME_WORK"):
                     {
                         "trainable": _hashes,
                         "frozen": {},
+                        "layout_canonicalized": sorted(set(_canon_keys)),
                         "fme_version": getattr(_fme, "__version__", "unknown"),
                         "determinism_flags": _fme_read_det_flags(),
                         "runtime": {
@@ -1400,12 +1405,29 @@ def get_train_reference(model: str, *, path: str | Path | None = None) -> dict[s
     return refs[model]
 
 
+def _parse_created_utc(raw: Any) -> datetime.datetime:
+    text = str(raw or "").strip()
+    if text:
+        try:
+            dt = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            return dt
+        except ValueError:
+            pass
+    return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+
+
 def load_measured_parity_statuses(parity_dir: str | Path) -> dict[str, dict[str, dict[str, Any]]]:
-    """Scan *parity_dir* for valid `parity.json` files and return `{model: {machine: summary}}`."""
+    """Scan *parity_dir* for valid `parity.json` files and return `{model: {machine: newest_summary}}`.
+
+    Picks each `(model, machine)` entry by its recorded `created_utc` (newest wins, never path sort
+    order) while retaining all individual reports in `reports` sorted newest-first.
+    """
     root = Path(parity_dir)
-    out: dict[str, dict[str, dict[str, Any]]] = {}
+    grouped: dict[str, dict[str, list[tuple[datetime.datetime, str, dict[str, Any]]]]] = {}
     if not root.is_dir():
-        return out
+        return {}
     for pfile in sorted(root.rglob("parity.json")):
         try:
             doc = json.loads(pfile.read_text(encoding="utf-8"))
@@ -1419,12 +1441,26 @@ def load_measured_parity_statuses(parity_dir: str | Path) -> dict[str, dict[str,
         if verdict not in VALID_VERDICTS or not model or not machine:
             continue
         key = "lora" if doc.get("lora") else str(model)
-        out.setdefault(key, {})[str(machine)] = {
+        created_str = str(doc.get("created_utc", ""))
+        entry = {
             "verdict": str(verdict),
             "deterministic_mode": bool(doc.get("deterministic_mode")),
             "parity_json": str(pfile),
-            "created_utc": str(doc.get("created_utc", "")),
+            "created_utc": created_str,
         }
+        grouped.setdefault(key, {}).setdefault(str(machine), []).append(
+            (_parse_created_utc(created_str), str(pfile), entry)
+        )
+
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for key, by_machine in grouped.items():
+        out[key] = {}
+        for machine, items in by_machine.items():
+            items.sort(key=lambda it: (it[0], it[1]), reverse=True)
+            newest = dict(items[0][2])
+            if len(items) > 1:
+                newest["reports"] = [it[2] for it in items]
+            out[key][machine] = newest
     return out
 
 
@@ -1760,7 +1796,16 @@ def _load_any_ckpt(path):
                 if "optimizer_state.pth" in names:
                     with zf.open("optimizer_state.pth", "r") as ofh:
                         opt = torch.load(ofh, map_location="cpu", weights_only=False)
-                return {"state_dict": sd, "optimizer_state_dict": opt}
+                ema_sd = None
+                for ema_name in ("ema_state.pth", "model_ema.pth", "ema.pth"):
+                    if ema_name in names:
+                        with zf.open(ema_name, "r") as efh:
+                            ema_sd = torch.load(efh, map_location="cpu", weights_only=False)
+                        break
+                out = {"state_dict": sd, "optimizer_state_dict": opt}
+                if ema_sd is not None:
+                    out["ema"] = ema_sd
+                return out
     return torch.load(path, map_location="cpu", weights_only=False)
 
 spec = json.loads(sys.stdin.read())
@@ -1769,6 +1814,8 @@ ck_r = _load_any_ckpt(spec["right_ckpt"])
 expected_updates = int(spec["updates"])
 initial_opt_step = spec.get("initial_opt_step")
 expected_opt_step = (int(initial_opt_step) + expected_updates) if initial_opt_step is not None else expected_updates
+allowed_nonfinite = set(spec.get("allowed_nonfinite_buffers") or [])
+
 def _extract_sd(ck):
     if not isinstance(ck, dict):
         return None
@@ -1784,6 +1831,85 @@ def _extract_sd(ck):
         return ck["model"]
     return None
 
+def _to_ema_int(val):
+    if val is None:
+        return None
+    if isinstance(val, torch.Tensor):
+        if val.numel() != 1:
+            raise SystemExit(f"Unexpected non-scalar EMA num_updates tensor of shape {tuple(val.shape)}")
+        return int(val.detach().cpu().item())
+    if hasattr(val, "item") and not isinstance(val, (int, float, str, bytes)):
+        return int(val.item())
+    return int(val)
+
+_EMA_METADATA_KEYS = {"decay", "num_updates", "faster_decay_at_start", "module_name_to_ema_name"}
+
+def _flatten_ema_obj(obj, prefix=""):
+    tensors = {}
+    num_updates = None
+    if isinstance(obj, dict):
+        if "num_updates" in obj and obj["num_updates"] is not None:
+            num_updates = _to_ema_int(obj["num_updates"])
+        inner = obj.get("ema_params") if "ema_params" in obj else (obj.get("state_dict") if "state_dict" in obj and isinstance(obj["state_dict"], dict) else obj)
+        if isinstance(inner, dict):
+            for k, v in inner.items():
+                if k == "num_updates":
+                    if num_updates is None and v is not None:
+                        num_updates = _to_ema_int(v)
+                    continue
+                if k in _EMA_METADATA_KEYS:
+                    continue
+                full = f"{prefix}.{k}" if prefix else str(k)
+                if isinstance(v, torch.Tensor):
+                    tensors[full] = v
+                elif isinstance(v, dict):
+                    sub_t, sub_n = _flatten_ema_obj(v, prefix=full)
+                    tensors.update(sub_t)
+                    if num_updates is None and sub_n is not None:
+                        num_updates = sub_n
+        elif isinstance(inner, (list, tuple)):
+            for i, v in enumerate(inner):
+                if isinstance(v, torch.Tensor):
+                    tensors[f"{prefix}.{i}" if prefix else str(i)] = v
+    return tensors, num_updates
+
+def _extract_separate_ema(ck):
+    if not isinstance(ck, dict):
+        return None
+    tensors = {}
+    num_updates = None
+    found = False
+    for top_key in ("ema", "model_ema", "ema_state_dict", "ema_model"):
+        if top_key in ck and ck[top_key] is not None:
+            t_map, n_upd = _flatten_ema_obj(ck[top_key], prefix=top_key)
+            if t_map or n_upd is not None:
+                found = True
+                tensors.update(t_map)
+                if num_updates is None and n_upd is not None:
+                    num_updates = n_upd
+    cbs = ck.get("callbacks")
+    if isinstance(cbs, dict):
+        for cb_key, cb_val in cbs.items():
+            if "ema" in str(cb_key).lower() and isinstance(cb_val, dict):
+                t_map, n_upd = _flatten_ema_obj(cb_val, prefix=f"callbacks.{cb_key}")
+                if t_map or n_upd is not None:
+                    found = True
+                    tensors.update(t_map)
+                    if num_updates is None and n_upd is not None:
+                        num_updates = n_upd
+    return {"tensors": tensors, "num_updates": num_updates} if found else None
+
+def _is_sd_ema_key(name):
+    parts = str(name).split(".")
+    return any(p in ("model_ema", "ema_model", "ema") for p in parts)
+
+def _check_finite(label, name, t, allow_mask=False):
+    if allow_mask and name in allowed_nonfinite:
+        return
+    if t.is_floating_point() or t.is_complex():
+        if not bool(torch.isfinite(t).all().item()):
+            raise SystemExit(f"Non-finite numeric state in {label} tensor {name!r}")
+
 sd_l = _extract_sd(ck_l)
 sd_r = _extract_sd(ck_r)
 dlesym_opt_steps = {}
@@ -1791,9 +1917,10 @@ for label, ck, sd in (("left", ck_l, sd_l), ("right", ck_r, sd_r)):
     if not isinstance(ck, dict) or not isinstance(sd, dict):
         raise SystemExit(f"Malformed checkpoint for {label}")
     gs = ck.get("global_step")
-    if gs is not None and int(gs) != expected_updates:
-        raise SystemExit(f"Unexpected global_step in {label} checkpoint: {gs} != {expected_updates}")
-    elif gs is None:
+    if gs is not None:
+        if int(gs) != expected_updates:
+            raise SystemExit(f"Unexpected global_step in {label} checkpoint: {gs} != {expected_updates}")
+    else:
         is_dlesym_ck = ("iteration" in ck) or str(ck.get("format") or "").startswith("aimip-dlesym-train")
         opt = ck.get("optimizer_state_dict") or ck.get("optimization") or ck.get("optimizer")
         opt_steps = None
@@ -1811,9 +1938,15 @@ for label, ck, sd in (("left", ck_l, sd_l), ("right", ck_r, sd_r)):
                 )
             if opt_steps is not None:
                 dlesym_opt_steps[label] = opt_steps
-        elif opt_steps and opt_steps != {expected_opt_step}:
+        elif opt_steps:
+            if opt_steps != {expected_opt_step}:
+                raise SystemExit(
+                    f"Unexpected optimizer step in {label} checkpoint: {sorted(opt_steps)} != [{expected_opt_step}]"
+                )
+        else:
             raise SystemExit(
-                f"Unexpected optimizer step in {label} checkpoint: {sorted(opt_steps)} != [{expected_opt_step}]"
+                f"Missing optimizer update counter in {label} checkpoint "
+                f"(no global_step and no optimizer state step; expected {expected_opt_step})"
             )
 if len(dlesym_opt_steps) == 2:
     if dlesym_opt_steps["left"] != dlesym_opt_steps["right"] or not dlesym_opt_steps["left"] or min(dlesym_opt_steps["left"]) < 1:
@@ -1837,6 +1970,12 @@ def tdigest(t):
     raw = c.contiguous().reshape(-1).view(torch.uint8).numpy()
     return hashlib.sha256(memoryview(raw)).hexdigest()
 
+def tensor_l2_diff(tl, tr):
+    if tl.shape != tr.shape or tl.dtype != tr.dtype:
+        return None
+    dt = torch.complex128 if tl.is_complex() else torch.float64
+    return float((tl.detach().cpu().to(dt) - tr.detach().cpu().to(dt)).abs().square().sum().sqrt().item())
+
 frozen_checked = 0
 for label, sd, f_init in (("aimip", sd_l, frozen_l), ("author", sd_r, frozen_r)):
     for k, orig_sha in f_init.items():
@@ -1857,6 +1996,8 @@ for name in sorted(initial.keys()):
         raise SystemExit(f"Trainable parameter {name!r} missing from final checkpoint")
     tl = sd_l[name].detach().cpu()
     tr = sd_r[name].detach().cpu()
+    _check_finite("aimip", name, tl)
+    _check_finite("author", name, tr)
     if tl.shape != tr.shape or tl.dtype != tr.dtype:
         raise SystemExit(f"Parameter shape/dtype mismatch for {name!r}: {tl.shape}/{tl.dtype} vs {tr.shape}/{tr.dtype}")
     hl = tdigest(tl)
@@ -1876,20 +2017,83 @@ for name in sorted(initial.keys()):
 buffer_keys = sorted(k for k in sd_l.keys() if k not in initial)
 bit_identical_buffers = True
 mismatched_buffers = []
+buffer_diffs = {}
 buffer_tensors_checked = 0
+sd_ema_tensors_checked = 0
+sd_ema_bit_identical = True
+sd_ema_mismatched = []
+sd_ema_diffs = {}
 for bname in buffer_keys:
     bl = sd_l[bname]
     br = sd_r[bname]
+    is_ema_k = _is_sd_ema_key(bname)
     if isinstance(bl, torch.Tensor) and isinstance(br, torch.Tensor):
+        _check_finite("aimip", bname, bl.detach().cpu(), allow_mask=not is_ema_k)
+        _check_finite("author", bname, br.detach().cpu(), allow_mask=not is_ema_k)
         buffer_tensors_checked += 1
+        if is_ema_k:
+            sd_ema_tensors_checked += 1
         if bl.shape != br.shape or bl.dtype != br.dtype or tdigest(bl) != tdigest(br):
             bit_identical_buffers = False
             if len(mismatched_buffers) < 20:
                 mismatched_buffers.append(bname)
+            bdiff = tensor_l2_diff(bl, br)
+            buffer_diffs[bname] = bdiff
+            if is_ema_k:
+                sd_ema_bit_identical = False
+                if len(sd_ema_mismatched) < 20:
+                    sd_ema_mismatched.append(bname)
+                sd_ema_diffs[bname] = bdiff
     elif bl != br:
         bit_identical_buffers = False
         if len(mismatched_buffers) < 20:
             mismatched_buffers.append(bname)
+        buffer_diffs[bname] = None
+        if is_ema_k:
+            sd_ema_bit_identical = False
+            if len(sd_ema_mismatched) < 20:
+                sd_ema_mismatched.append(bname)
+            sd_ema_diffs[bname] = None
+
+# Compare separate EMA sections if present (cBottle zip ema_state.pth, Lightning EMA callbacks, top-level ema).
+sep_ema_l = _extract_separate_ema(ck_l)
+sep_ema_r = _extract_separate_ema(ck_r)
+if (sep_ema_l is None) != (sep_ema_r is None):
+    raise SystemExit("EMA presence mismatch: only one arm checkpoint contains EMA state")
+sep_ema_count = 0
+sep_ema_bit_identical = True
+sep_ema_mismatched = []
+sep_ema_diffs = {}
+ema_num_updates = None
+if sep_ema_l is not None and sep_ema_r is not None:
+    if sep_ema_l["num_updates"] != sep_ema_r["num_updates"]:
+        sep_ema_bit_identical = False
+        sep_ema_mismatched.append("ema.num_updates")
+        sep_ema_diffs["ema.num_updates"] = None
+    if sep_ema_l["num_updates"] is not None or sep_ema_r["num_updates"] is not None:
+        ema_num_updates = [sep_ema_l["num_updates"], sep_ema_r["num_updates"]]
+    et_l = sep_ema_l["tensors"]
+    et_r = sep_ema_r["tensors"]
+    if set(et_l.keys()) != set(et_r.keys()):
+        only_el = sorted(set(et_l.keys()) - set(et_r.keys()))[:10]
+        only_er = sorted(set(et_r.keys()) - set(et_l.keys()))[:10]
+        raise SystemExit(f"EMA tensor key sets differ: only_aimip={only_el}, only_author={only_er}")
+    for ek in sorted(et_l.keys()):
+        el = et_l[ek].detach().cpu()
+        er = et_r[ek].detach().cpu()
+        _check_finite("aimip-ema", ek, el)
+        _check_finite("author-ema", ek, er)
+        sep_ema_count += 1
+        if el.shape != er.shape or el.dtype != er.dtype or tdigest(el) != tdigest(er):
+            sep_ema_bit_identical = False
+            if len(sep_ema_mismatched) < 20:
+                sep_ema_mismatched.append(ek)
+            sep_ema_diffs[ek] = tensor_l2_diff(el, er)
+
+compared_ema_tensors = sd_ema_tensors_checked + sep_ema_count
+bit_identical_ema = bool(sd_ema_bit_identical and sep_ema_bit_identical)
+mismatched_ema_keys = (sd_ema_mismatched + sep_ema_mismatched)[:20]
+ema_differences_l2 = {**sd_ema_diffs, **sep_ema_diffs}
 
 if min(changed_l, changed_r) == 0:
     raise SystemExit("Weights did not update in both parity arms")
@@ -1897,39 +2101,59 @@ if min(changed_l, changed_r) == 0:
 l2_diff = math.sqrt(math.fsum(diff_sq))
 l2_ref = math.sqrt(math.fsum(ref_sq))
 rel_l2 = 0.0 if bit_identical else (l2_diff / max(l2_ref, 1e-30))
-print(json.dumps({
+out_doc = {
     "compared_parameters": len(initial),
     "compared_state_dict_keys": len(sd_l),
     "compared_buffers": buffer_tensors_checked,
+    "compared_ema_tensors": compared_ema_tensors,
     "changed_tensors": [changed_l, changed_r],
     "bit_identical_final_weights": bool(bit_identical),
     "bit_identical_buffers": bool(bit_identical_buffers),
-    "bit_identical_state_dict": bool(bit_identical and bit_identical_buffers),
+    "bit_identical_ema": bool(bit_identical_ema),
+    "bit_identical_state_dict": bool(bit_identical and bit_identical_buffers and bit_identical_ema),
     "weight_difference_l2": l2_diff,
     "reference_weight_l2": l2_ref,
     "relative_weight_difference_l2": rel_l2,
     "mismatched_keys": mismatched,
     "mismatched_buffer_keys": mismatched_buffers,
+    "buffer_differences_l2": buffer_diffs,
+    "mismatched_ema_keys": mismatched_ema_keys,
+    "ema_differences_l2": ema_differences_l2,
     "frozen_parameters_verified": frozen_checked // 2 if frozen_checked else 0,
-}))
+}
+if ema_num_updates is not None:
+    out_doc["ema_num_updates"] = ema_num_updates
+print(json.dumps(out_doc))
 """
 
 
 _FME_CKPT_COMPARE_SCRIPT = """
-import hashlib, json, math, sys, torch
+import glob, hashlib, json, math, os, sys, torch
 from aimip.lora import _find_all_module_state_dicts
 
 spec = json.loads(sys.stdin.read())
 ck_l = torch.load(spec["left_ckpt"], map_location="cpu", weights_only=False)
 ck_r = torch.load(spec["right_ckpt"], map_location="cpu", weights_only=False)
 expected_updates = int(spec["updates"])
+initial_opt_step = spec.get("initial_opt_step")
+expected_opt_step = (int(initial_opt_step) + expected_updates) if initial_opt_step is not None else expected_updates
+allowed_nonfinite = set(spec.get("allowed_nonfinite_buffers") or [])
+
 for label, ck in (("aimip", ck_l), ("author", ck_r)):
     if int(ck.get("num_batches_seen", -1)) != expected_updates:
         raise SystemExit(f"Wrong update count in {label} checkpoint: {ck.get('num_batches_seen')} != {expected_updates}")
-    opt_state = (ck.get("optimization") or {}).get("optimizer_state_dict", {}).get("state", {})
-    steps = {float(slot["step"]) for slot in opt_state.values() if isinstance(slot, dict) and "step" in slot}
-    if steps and steps != {float(expected_updates)}:
-        raise SystemExit(f"Unexpected optimizer step counts in {label} checkpoint: {steps}")
+    opt_block = ck.get("optimization") or {}
+    opt_sd = opt_block.get("optimizer_state_dict") or opt_block.get("optimizer") or {}
+    opt_state = opt_sd.get("state", {}) if isinstance(opt_sd, dict) else {}
+    steps = {
+        float(slot["step"].item() if hasattr(slot["step"], "item") else slot["step"])
+        for slot in opt_state.values()
+        if isinstance(slot, dict) and "step" in slot
+    }
+    if not steps:
+        raise SystemExit(f"Missing optimizer step counters in {label} FME checkpoint (expected {expected_opt_step})")
+    if steps != {float(expected_opt_step)}:
+        raise SystemExit(f"Unexpected optimizer step counts in {label} checkpoint: {sorted(steps)} != [{float(expected_opt_step)}]")
 
 def _extract_fme_modules(stepper_state):
     if isinstance(stepper_state, dict) and "atmosphere_state" in stepper_state and "ocean_state" in stepper_state:
@@ -1938,6 +2162,219 @@ def _extract_fme_modules(stepper_state):
             + _find_all_module_state_dicts(stepper_state["ocean_state"])
         )
     return _find_all_module_state_dicts(stepper_state)
+
+def _to_ema_int(val):
+    if val is None:
+        return None
+    if isinstance(val, torch.Tensor):
+        if val.numel() != 1:
+            raise SystemExit(f"Unexpected non-scalar EMA num_updates tensor of shape {tuple(val.shape)}")
+        return int(val.detach().cpu().item())
+    if hasattr(val, "item") and not isinstance(val, (int, float, str, bytes)):
+        return int(val.item())
+    return int(val)
+
+_FME_EMA_METADATA_KEYS = {"decay", "num_updates", "faster_decay_at_start", "module_name_to_ema_name"}
+
+def _extract_embedded_fme_ema(ck):
+    ema = ck.get("ema")
+    if ema is None:
+        for alt in ("ema_state_dict", "ema_state"):
+            if ck.get(alt) is not None:
+                ema = ck.get(alt)
+                break
+    if ema is None:
+        return None, None
+    if not isinstance(ema, dict):
+        raise SystemExit(f"Malformed FME ema state: {type(ema).__name__}")
+    meta = {
+        "num_updates": _to_ema_int(ema.get("num_updates")),
+        "module_name_to_ema_name": (
+            dict(ema["module_name_to_ema_name"])
+            if isinstance(ema.get("module_name_to_ema_name"), dict)
+            else None
+        ),
+    }
+    params = (
+        ema.get("ema_params")
+        if "ema_params" in ema
+        else (ema.get("shadow_params") if "shadow_params" in ema else ema.get("state_dict"))
+    )
+    if params is None:
+        # 2024 fme EMATracker.get_state() excludes weights and saves only
+        # {"decay", "num_updates", "faster_decay_at_start", "module_name_to_ema_name"};
+        # never treat those metadata scalars as EMA parameter tensors.
+        tensor_items = {
+            str(k): v
+            for k, v in ema.items()
+            if k not in _FME_EMA_METADATA_KEYS and isinstance(v, torch.Tensor)
+        }
+        if not tensor_items:
+            return None, meta
+        return {"tensors": tensor_items, "num_updates": meta["num_updates"], "source": "ckpt.ema"}, meta
+    if isinstance(params, dict):
+        tensors = {
+            str(k): v
+            for k, v in params.items()
+            if k not in _FME_EMA_METADATA_KEYS and isinstance(v, torch.Tensor)
+        }
+    elif isinstance(params, (list, tuple)):
+        tensors = {str(i): v for i, v in enumerate(params) if isinstance(v, torch.Tensor)}
+    else:
+        raise SystemExit(f"Malformed FME ema_params: {type(params).__name__}")
+    if not tensors:
+        return None, meta
+    return {"tensors": tensors, "num_updates": meta["num_updates"], "source": "ckpt.ema"}, meta
+
+def _stepper_tensors_to_ema_map(mods, own_name_map=None, other_ema_keys=None):
+    target = set(other_ema_keys) if other_ema_keys else None
+    out = {}
+    used = set()
+    for i, (_, m) in enumerate(mods):
+        for k, v in m.items():
+            if not isinstance(v, torch.Tensor):
+                continue
+            candidates = []
+            if isinstance(own_name_map, dict):
+                for mk in (f"{i}.{k}", f"{i}.module.{k}", f"{i}._module.{k}", str(k)):
+                    mapped = own_name_map.get(mk)
+                    if isinstance(mapped, str):
+                        m_strip = mapped.replace(".", "")
+                        candidates.append(m_strip)
+                        candidates.append(mapped)
+                        idx_pfx = str(i)
+                        if m_strip.startswith(idx_pfx) and not m_strip.startswith(f"{idx_pfx}module"):
+                            candidates.append(f"{idx_pfx}module{m_strip[len(idx_pfx):]}")
+            cand_dot = f"{i}.{k}"
+            cand_strip = cand_dot.replace(".", "")
+            cand_mod = f"{i}.module.{k}".replace(".", "") if not str(k).startswith("module.") else cand_strip
+            cand_unmod = (
+                f"{i}.{str(k)[len('module.'):]}".replace(".", "")
+                if str(k).startswith("module.")
+                else cand_strip
+            )
+            cand_priv = f"{i}._module.{k}".replace(".", "") if not str(k).startswith("_module.") else cand_strip
+            candidates.extend([cand_strip, cand_mod, cand_unmod, cand_priv, cand_dot, str(k).replace(".", ""), str(k)])
+            chosen = None
+            if target:
+                for c in candidates:
+                    if c in target and c not in used:
+                        chosen = c
+                        break
+            if chosen is None:
+                chosen = candidates[0]
+            used.add(chosen)
+            out[chosen] = v
+    return out
+
+def _extract_fme_ema_with_legacy_fallback(ck, ckpt_path, raw_mods, own_meta=None, other_ema_keys=None):
+    emb, ck_meta = _extract_embedded_fme_ema(ck)
+    if emb is not None:
+        return emb, None
+    eff_meta = own_meta if own_meta is not None else ck_meta
+    ckpt_abs = os.path.abspath(str(ckpt_path))
+    ckpt_dir = os.path.dirname(ckpt_abs)
+    notes = [
+        "ckpt.tar 'ema' holds tracker metadata only (no ema_params)"
+        if eff_meta is not None
+        else "ckpt.tar has no 'ema' key"
+    ]
+    raw_explicit = (
+        [os.path.join(ckpt_dir, "ema_ckpt.tar"), os.path.join(ckpt_dir, "latest_ema_ckpt.tar")]
+        + sorted(glob.glob(os.path.join(ckpt_dir, "ema_ckpt_*.tar")), reverse=True)
+        + [os.path.join(ckpt_dir, "best_ema_ckpt.tar")]
+        + [p for p in sorted(glob.glob(os.path.join(ckpt_dir, "*ema*.tar"))) if os.path.abspath(p) != ckpt_abs]
+    )
+    seen_paths = set()
+    explicit_candidates = []
+    for p in raw_explicit:
+        ap = os.path.abspath(p)
+        if ap != ckpt_abs and ap not in seen_paths:
+            seen_paths.add(ap)
+            explicit_candidates.append(p)
+    for p in explicit_candidates:
+        if not os.path.isfile(p):
+            continue
+        sib = torch.load(p, map_location="cpu", weights_only=False)
+        if not isinstance(sib, dict):
+            continue
+        sib_step = _to_ema_int(sib.get("num_batches_seen"))
+        if sib_step is None:
+            notes.append(f"{os.path.basename(p)} records no num_batches_seen")
+            continue
+        if sib_step != expected_updates:
+            notes.append(f"{os.path.basename(p)} at num_batches_seen={sib_step} != {expected_updates}")
+            continue
+        sib_emb, sib_meta = _extract_embedded_fme_ema(sib)
+        if sib_emb is not None:
+            if sib_emb["num_updates"] is None and eff_meta is not None:
+                sib_emb["num_updates"] = eff_meta.get("num_updates")
+            sib_emb["source"] = os.path.basename(p)
+            return sib_emb, None
+        sib_stepper = (
+            sib["stepper"]
+            if isinstance(sib.get("stepper"), dict)
+            else (sib if ("module" in sib or "step" in sib) else None)
+        )
+        if sib_stepper is not None:
+            sib_mods = _extract_fme_modules(sib_stepper)
+            nmap = (eff_meta or {}).get("module_name_to_ema_name") or (sib_meta or {}).get("module_name_to_ema_name")
+            tmap = _stepper_tensors_to_ema_map(sib_mods, own_name_map=nmap, other_ema_keys=other_ema_keys)
+            if tmap:
+                n_upd = (sib_meta or {}).get("num_updates")
+                if n_upd is None and eff_meta is not None:
+                    n_upd = eff_meta.get("num_updates")
+                return {"tensors": tmap, "num_updates": n_upd, "source": os.path.basename(p)}, None
+        notes.append(f"{os.path.basename(p)} has no EMA or stepper tensors")
+    best_p = os.path.join(ckpt_dir, "best_ckpt.tar")
+    if os.path.isfile(best_p):
+        best_ck = torch.load(best_p, map_location="cpu", weights_only=False)
+        if isinstance(best_ck, dict):
+            best_step = _to_ema_int(best_ck.get("num_batches_seen"))
+            if best_step is None:
+                notes.append("best_ckpt.tar records no num_batches_seen")
+            elif best_step != expected_updates:
+                notes.append(f"best_ckpt.tar at num_batches_seen={best_step} != {expected_updates}")
+            else:
+                best_emb, best_meta = _extract_embedded_fme_ema(best_ck)
+                if best_emb is not None:
+                    if best_emb["num_updates"] is None and eff_meta is not None:
+                        best_emb["num_updates"] = eff_meta.get("num_updates")
+                    best_emb["source"] = "best_ckpt.tar"
+                    return best_emb, None
+                if isinstance(best_ck.get("stepper"), dict):
+                    best_mods = _extract_fme_modules(best_ck["stepper"])
+                    if len(best_mods) == len(raw_mods):
+                        differs_from_raw = False
+                        for idx, (_, bm) in enumerate(best_mods):
+                            rm = raw_mods[idx][1]
+                            for k, bv in bm.items():
+                                rv = rm.get(k)
+                                if isinstance(bv, torch.Tensor) and isinstance(rv, torch.Tensor):
+                                    if (
+                                        bv.shape != rv.shape
+                                        or bv.dtype != rv.dtype
+                                        or not torch.equal(bv.detach().cpu(), rv.detach().cpu())
+                                    ):
+                                        differs_from_raw = True
+                                        break
+                            if differs_from_raw:
+                                break
+                        if differs_from_raw:
+                            nmap = (eff_meta or {}).get("module_name_to_ema_name") or (best_meta or {}).get(
+                                "module_name_to_ema_name"
+                            )
+                            tmap = _stepper_tensors_to_ema_map(
+                                best_mods, own_name_map=nmap, other_ema_keys=other_ema_keys
+                            )
+                            if tmap:
+                                n_upd = (best_meta or {}).get("num_updates")
+                                if n_upd is None and eff_meta is not None:
+                                    n_upd = eff_meta.get("num_updates")
+                                return {"tensors": tmap, "num_updates": n_upd, "source": "best_ckpt.tar"}, None
+                        else:
+                            notes.append("best_ckpt.tar stepper matches non-EMA ckpt.tar")
+    return None, "; ".join(notes)
 
 mods_l = _extract_fme_modules(ck_l["stepper"])
 mods_r = _extract_fme_modules(ck_r["stepper"])
@@ -1976,14 +2413,21 @@ if only_l or only_r:
 
 shared_keys = sorted(set(sd_l.keys()) & set(sd_r.keys()))
 initial = spec["initial"]
+frozen_l = spec.get("frozen_left") or {}
+frozen_r = spec.get("frozen_right") or {}
 
-layout_canonicalized = []
+layout_canonicalized_by_arm = {"aimip": [], "author": []}
+ema_layout_canonicalized_by_arm = {"aimip": [], "author": []}
 
-def canon(name, t):
-    # fme <= 2026.1 SpectralConvS2 weight (in, out, nlat, 2) -> fme 2026.5 layout (1, nlat, out, in, 2), as
-    # fme 2026.5 converts it on load (_add_singleton_group_dim, _reorder_weight_dims). Values unchanged.
-    if name.endswith("filter.filter.weight") and t.ndim == 4:
-        layout_canonicalized.append(name)
+def canon(name, t, side=None, is_ema=False):
+    # fme <= 2026.1 (and legacy wrapped_step) SpectralConvS2 weight (in, out, nlat, 2) ->
+    # fme 2026.5 layout (1, nlat, out, in, 2) via unsqueeze(0).permute(0, 3, 2, 1, 4). Bit-exact.
+    # fme.core.ema.EMAModel strips dots from parameter keys (`filter.filter.weight` -> `filterfilterweight`).
+    if str(name).endswith(("filter.filter.weight", "filterfilterweight")) and t.ndim == 4:
+        if side in layout_canonicalized_by_arm:
+            layout_canonicalized_by_arm[side].append(name)
+            if is_ema:
+                ema_layout_canonicalized_by_arm[side].append(name)
         return t.unsqueeze(0).permute(0, 3, 2, 1, 4)
     return t
 
@@ -1994,6 +2438,30 @@ def tdigest(t):
     raw = c.contiguous().reshape(-1).view(torch.uint8).numpy()
     return hashlib.sha256(memoryview(raw)).hexdigest()
 
+def tensor_l2_diff(tl, tr):
+    if tl.shape != tr.shape or tl.dtype != tr.dtype:
+        return None
+    dt = torch.complex128 if tl.is_complex() else torch.float64
+    return float((tl.detach().cpu().to(dt) - tr.detach().cpu().to(dt)).abs().square().sum().sqrt().item())
+
+def _check_finite(label, name, t, allow_mask=False):
+    if allow_mask and name in allowed_nonfinite:
+        return
+    if t.is_floating_point() or t.is_complex():
+        if not bool(torch.isfinite(t).all().item()):
+            raise SystemExit(f"Non-finite numeric state in {label} tensor {name!r}")
+
+frozen_checked = 0
+for label, sd, f_init in (("aimip", sd_l, frozen_l), ("author", sd_r, frozen_r)):
+    for k, orig_sha in f_init.items():
+        if k not in sd:
+            raise SystemExit(f"Frozen parameter {k!r} missing from {label} FME checkpoint")
+        ft = canon(k, sd[k].detach().cpu(), label)
+        _check_finite(label, k, ft)
+        if tdigest(ft) != orig_sha:
+            raise SystemExit(f"Frozen parameter {k!r} mutated in {label} FME checkpoint")
+        frozen_checked += 1
+
 bit_identical = True
 changed_l = 0
 changed_r = 0
@@ -2003,8 +2471,10 @@ mismatched = []
 for name in sorted(initial.keys()):
     if name not in sd_l or name not in sd_r:
         raise SystemExit(f"Trainable parameter {name!r} missing from final FME checkpoint")
-    tl = canon(name, sd_l[name].detach().cpu())
-    tr = canon(name, sd_r[name].detach().cpu())
+    tl = canon(name, sd_l[name].detach().cpu(), "aimip")
+    tr = canon(name, sd_r[name].detach().cpu(), "author")
+    _check_finite("aimip", name, tl)
+    _check_finite("author", name, tr)
     if tl.shape != tr.shape or tl.dtype != tr.dtype:
         raise SystemExit(f"Parameter shape/dtype mismatch for {name!r}: {tl.shape}/{tl.dtype} vs {tr.shape}/{tr.dtype}")
     hl = tdigest(tl)
@@ -2023,20 +2493,101 @@ for name in sorted(initial.keys()):
 buffer_keys = sorted(k for k in shared_keys if k not in initial)
 bit_identical_buffers = True
 mismatched_buffers = []
+buffer_diffs = {}
 buffer_tensors_checked = 0
 for bname in buffer_keys:
     bl = sd_l[bname]
     br = sd_r[bname]
     if isinstance(bl, torch.Tensor) and isinstance(br, torch.Tensor):
+        blc = canon(bname, bl.detach().cpu(), "aimip")
+        brc = canon(bname, br.detach().cpu(), "author")
+        _check_finite("aimip", bname, blc, allow_mask=True)
+        _check_finite("author", bname, brc, allow_mask=True)
         buffer_tensors_checked += 1
-        if bl.shape != br.shape or bl.dtype != br.dtype or tdigest(bl) != tdigest(br):
+        if blc.shape != brc.shape or blc.dtype != brc.dtype or tdigest(blc) != tdigest(brc):
             bit_identical_buffers = False
             if len(mismatched_buffers) < 20:
                 mismatched_buffers.append(bname)
+            buffer_diffs[bname] = tensor_l2_diff(blc, brc)
     elif bl != br:
         bit_identical_buffers = False
         if len(mismatched_buffers) < 20:
             mismatched_buffers.append(bname)
+        buffer_diffs[bname] = None
+
+# Compare FME EMA state (`ema.ema_params` / `ema.num_updates` or 2024 sibling EMA checkpoint) when present.
+emb_l, meta_l = _extract_embedded_fme_ema(ck_l)
+emb_r, meta_r = _extract_embedded_fme_ema(ck_r)
+ema_l, ema_note_l = (
+    (emb_l, None)
+    if emb_l is not None
+    else _extract_fme_ema_with_legacy_fallback(
+        ck_l,
+        spec["left_ckpt"],
+        mods_l,
+        own_meta=meta_l,
+        other_ema_keys=(emb_r["tensors"].keys() if emb_r is not None else None),
+    )
+)
+ema_r, ema_note_r = (
+    (emb_r, None)
+    if emb_r is not None
+    else _extract_fme_ema_with_legacy_fallback(
+        ck_r,
+        spec["right_ckpt"],
+        mods_r,
+        own_meta=meta_r,
+        other_ema_keys=(ema_l["tensors"].keys() if ema_l is not None else None),
+    )
+)
+compared_ema_tensors = 0
+bit_identical_ema = True
+mismatched_ema_keys = []
+ema_differences_l2 = {}
+ema_num_updates = None
+ema_not_comparable = None
+if (ema_l is None) != (ema_r is None):
+    missing_side = "author" if ema_r is None else "aimip"
+    missing_note = ema_note_r if ema_r is None else ema_note_l
+    note_sfx = f" ({missing_note})" if missing_note else ""
+    ema_not_comparable = (
+        f"EMA presence mismatch / EMA not comparable: {missing_side} FME checkpoint has no EMA state{note_sfx}"
+    )
+    bit_identical_ema = False
+    mismatched_ema_keys = ["ema"]
+    ema_differences_l2 = {"ema": None}
+elif ema_l is not None and ema_r is not None:
+    both_embedded = ema_l.get("source") == "ckpt.ema" and ema_r.get("source") == "ckpt.ema"
+    if (both_embedded or (ema_l["num_updates"] is not None and ema_r["num_updates"] is not None)) and (
+        ema_l["num_updates"] != ema_r["num_updates"]
+    ):
+        bit_identical_ema = False
+        mismatched_ema_keys.append("ema.num_updates")
+        ema_differences_l2["ema.num_updates"] = None
+    if ema_l["num_updates"] is not None or ema_r["num_updates"] is not None:
+        ema_num_updates = [ema_l["num_updates"], ema_r["num_updates"]]
+    et_l = ema_l["tensors"]
+    et_r = ema_r["tensors"]
+    if set(et_l.keys()) != set(et_r.keys()):
+        only_el = sorted(set(et_l.keys()) - set(et_r.keys()))[:10]
+        only_er = sorted(set(et_r.keys()) - set(et_l.keys()))[:10]
+        if both_embedded:
+            raise SystemExit(f"FME EMA key sets differ: only_aimip={only_el}, only_author={only_er}")
+        bit_identical_ema = False
+        for mk in (only_el + only_er)[:20]:
+            mismatched_ema_keys.append(mk)
+            ema_differences_l2[mk] = None
+    for ek in sorted(set(et_l.keys()) & set(et_r.keys())):
+        el = canon(ek, et_l[ek].detach().cpu(), "aimip", is_ema=True)
+        er = canon(ek, et_r[ek].detach().cpu(), "author", is_ema=True)
+        _check_finite("aimip-ema", ek, el)
+        _check_finite("author-ema", ek, er)
+        compared_ema_tensors += 1
+        if el.shape != er.shape or el.dtype != er.dtype or tdigest(el) != tdigest(er):
+            bit_identical_ema = False
+            if len(mismatched_ema_keys) < 20:
+                mismatched_ema_keys.append(ek)
+            ema_differences_l2[ek] = tensor_l2_diff(el, er)
 
 if min(changed_l, changed_r) == 0:
     raise SystemExit("Weights did not update in both parity arms")
@@ -2048,21 +2599,50 @@ out_payload = {
     "compared_parameters": len(initial),
     "compared_state_dict_keys": len(shared_keys),
     "compared_buffers": buffer_tensors_checked,
+    "compared_ema_tensors": compared_ema_tensors,
     "changed_tensors": [changed_l, changed_r],
     "bit_identical_final_weights": bool(bit_identical),
     "bit_identical_buffers": bool(bit_identical_buffers),
-    "bit_identical_state_dict": bool(bit_identical and bit_identical_buffers and not extra_keys),
+    "bit_identical_ema": bool(bit_identical_ema),
+    "bit_identical_state_dict": bool(bit_identical and bit_identical_buffers and bit_identical_ema and not extra_keys),
     "weight_difference_l2": l2_diff,
     "reference_weight_l2": l2_ref,
     "relative_weight_difference_l2": rel_l2,
     "mismatched_keys": mismatched,
     "mismatched_buffer_keys": mismatched_buffers,
-    "frozen_parameters_verified": 0,
+    "buffer_differences_l2": buffer_diffs,
+    "mismatched_ema_keys": mismatched_ema_keys,
+    "ema_differences_l2": ema_differences_l2,
+    "frozen_parameters_verified": frozen_checked // 2 if frozen_checked else 0,
 }
+if ema_num_updates is not None:
+    out_payload["ema_num_updates"] = ema_num_updates
+if ema_not_comparable is not None:
+    out_payload["ema_not_comparable"] = ema_not_comparable
+if ema_l is not None or ema_r is not None:
+    out_payload["ema_source_by_arm"] = {
+        "aimip": ema_l.get("source") if ema_l is not None else None,
+        "author": ema_r.get("source") if ema_r is not None else None,
+    }
 if extra_keys:
     out_payload["extra_state_dict_keys"] = extra_keys
-if layout_canonicalized:
-    out_payload["layout_canonicalized"] = sorted(set(layout_canonicalized))
+lc_per_arm = {
+    side: sorted(set(names))
+    for side, names in layout_canonicalized_by_arm.items()
+    if names
+}
+if lc_per_arm:
+    out_payload["layout_canonicalized"] = sorted(
+        set(layout_canonicalized_by_arm["aimip"]) | set(layout_canonicalized_by_arm["author"])
+    )
+    out_payload["layout_canonicalized_by_arm"] = lc_per_arm
+ema_lc_per_arm = {
+    side: sorted(set(names))
+    for side, names in ema_layout_canonicalized_by_arm.items()
+    if names
+}
+if ema_lc_per_arm:
+    out_payload["ema_layout_canonicalized_by_arm"] = ema_lc_per_arm
 print(json.dumps(out_payload))
 """
 
@@ -2087,6 +2667,9 @@ def _compare_ckpt_pair_via_python(
             f"Initial optimizer step mismatch across parity arms: left={init_opt_l}, right={init_opt_r}"
         )
     initial_opt_step = init_opt_l if init_opt_l is not None else init_opt_r
+    allowed_nf = sorted(
+        set(left_arm.get("allowed_nonfinite_buffers") or []) | set(right_arm.get("allowed_nonfinite_buffers") or [])
+    )
     spec = {
         "left_ckpt": str(left_arm["ckpt_path"]),
         "right_ckpt": str(right_arm["ckpt_path"]),
@@ -2095,6 +2678,7 @@ def _compare_ckpt_pair_via_python(
         "initial": initial_hashes,
         "frozen_left": left_arm.get("frozen_initial") or {},
         "frozen_right": right_arm.get("frozen_initial") or {},
+        "allowed_nonfinite_buffers": allowed_nf,
     }
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -2140,6 +2724,10 @@ def _compare_weight_maps(
 
             tl = l_entry.detach().cpu()
             tr = r_entry.detach().cpu()
+            if (tl.is_floating_point() or tl.is_complex()) and not bool(torch.isfinite(tl).all().item()):
+                raise ExecutionError(f"Non-finite numeric state in aimip weight {name!r}.")
+            if (tr.is_floating_point() or tr.is_complex()) and not bool(torch.isfinite(tr).all().item()):
+                raise ExecutionError(f"Non-finite numeric state in author weight {name!r}.")
             if tl.shape != tr.shape or tl.dtype != tr.dtype:
                 raise ExecutionError(f"Parameter shape/dtype mismatch for {name!r}: {tl.shape} != {tr.shape}")
             l_sha = _torch_tensor_digest(tl)
@@ -2151,6 +2739,10 @@ def _compare_weight_maps(
         else:
             l_vals, l_sha = _tensor_vec_and_digest(l_entry)
             r_vals, r_sha = _tensor_vec_and_digest(r_entry)
+            if l_vals is not None and not all(math.isfinite(v) for v in l_vals):
+                raise ExecutionError(f"Non-finite numeric state in aimip weight {name!r}.")
+            if r_vals is not None and not all(math.isfinite(v) for v in r_vals):
+                raise ExecutionError(f"Non-finite numeric state in author weight {name!r}.")
             if l_vals is not None and r_vals is not None:
                 if len(l_vals) != len(r_vals):
                     raise ExecutionError(f"Parameter length mismatch for {name!r}: {len(l_vals)} != {len(r_vals)}")
@@ -2221,24 +2813,151 @@ def _compare_loss_lists(ours_losses: list[float], author_losses: list[float], up
 def _compare_buffer_maps(
     left_buffers: dict[str, Any] | None,
     right_buffers: dict[str, Any] | None,
+    *,
+    allowed_nonfinite: set[str] | None = None,
 ) -> dict[str, Any]:
     l_buf = left_buffers or {}
     r_buf = right_buffers or {}
+    allowed_nf = allowed_nonfinite or set()
     if set(l_buf.keys()) != set(r_buf.keys()):
         only_l = sorted(set(l_buf.keys()) - set(r_buf.keys()))[:10]
         only_r = sorted(set(r_buf.keys()) - set(l_buf.keys()))[:10]
         raise ExecutionError(f"Buffer key sets differ between parity arms: only_aimip={only_l}, only_author={only_r}")
     mismatched: list[str] = []
+    buffer_diffs: dict[str, float | None] = {}
     for name in sorted(l_buf.keys()):
-        _, l_sha = _tensor_vec_and_digest(l_buf[name])
-        _, r_sha = _tensor_vec_and_digest(r_buf[name])
+        l_vals, l_sha = _tensor_vec_and_digest(l_buf[name])
+        r_vals, r_sha = _tensor_vec_and_digest(r_buf[name])
+        if name not in allowed_nf:
+            if l_vals is not None and not all(math.isfinite(v) for v in l_vals):
+                raise ExecutionError(f"Non-finite numeric state in aimip buffer {name!r}.")
+            if r_vals is not None and not all(math.isfinite(v) for v in r_vals):
+                raise ExecutionError(f"Non-finite numeric state in author buffer {name!r}.")
+            if hasattr(l_buf[name], "detach") and hasattr(r_buf[name], "detach"):
+                import torch
+
+                for side, t_obj in (("aimip", l_buf[name].detach().cpu()), ("author", r_buf[name].detach().cpu())):
+                    if (t_obj.is_floating_point() or t_obj.is_complex()) and not bool(torch.isfinite(t_obj).all().item()):
+                        raise ExecutionError(f"Non-finite numeric state in {side} buffer {name!r}.")
         if l_sha != r_sha:
             mismatched.append(name)
+            if l_vals is not None and r_vals is not None and len(l_vals) == len(r_vals):
+                buffer_diffs[name] = math.sqrt(math.fsum((a - b) * (a - b) for a, b in zip(l_vals, r_vals)))
+            else:
+                buffer_diffs[name] = None
     return {
         "compared_buffers": len(l_buf),
         "bit_identical_buffers": len(mismatched) == 0,
         "mismatched_buffer_keys": mismatched[:20],
+        "buffer_differences_l2": buffer_diffs,
     }
+
+
+def canonicalize_fme_parameter(name: str, tensor: Any) -> tuple[Any, bool]:
+    """Canonicalize legacy 4-D SpectralConvS2 filter weights `(in, out, nlat, 2)` -> `(1, nlat, out, in, 2)` (bit-exact)."""
+    if str(name).endswith(("filter.filter.weight", "filterfilterweight")) and getattr(tensor, "ndim", None) == 4:
+        return tensor.detach().unsqueeze(0).permute(0, 3, 2, 1, 4), True
+    return tensor, False
+
+
+def _compare_ema_maps(
+    left_ema: dict[str, Any] | None,
+    right_ema: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if (left_ema is None) != (right_ema is None):
+        raise ExecutionError("EMA presence mismatch: only one parity arm contains EMA state.")
+    if left_ema is None and right_ema is None:
+        return {
+            "compared_ema_tensors": 0,
+            "bit_identical_ema": True,
+            "mismatched_ema_keys": [],
+            "ema_differences_l2": {},
+        }
+    assert isinstance(left_ema, dict) and isinstance(right_ema, dict)
+
+    def _norm_ema_num(val: Any) -> int | None:
+        if val is None:
+            return None
+        if hasattr(val, "numel") and callable(val.numel) and int(val.numel()) != 1:
+            raise ExecutionError(f"Unexpected non-scalar EMA num_updates value: {val!r}")
+        if hasattr(val, "item") and not isinstance(val, (int, float, str, bytes)):
+            return int(val.item())
+        return int(val)
+
+    _ema_meta_keys = {"decay", "num_updates", "faster_decay_at_start", "module_name_to_ema_name"}
+    l_num = _norm_ema_num(left_ema.get("num_updates"))
+    r_num = _norm_ema_num(right_ema.get("num_updates"))
+    l_params = (
+        left_ema.get("ema_params")
+        if "ema_params" in left_ema
+        else {k: v for k, v in left_ema.items() if k not in _ema_meta_keys}
+    )
+    r_params = (
+        right_ema.get("ema_params")
+        if "ema_params" in right_ema
+        else {k: v for k, v in right_ema.items() if k not in _ema_meta_keys}
+    )
+    if not isinstance(l_params, dict) or not isinstance(r_params, dict):
+        raise ExecutionError("Malformed EMA params dict in parity arm.")
+    if set(l_params.keys()) != set(r_params.keys()):
+        only_l = sorted(set(l_params.keys()) - set(r_params.keys()))[:10]
+        only_r = sorted(set(r_params.keys()) - set(l_params.keys()))[:10]
+        raise ExecutionError(f"EMA key sets differ between parity arms: only_aimip={only_l}, only_author={only_r}")
+    mismatched: list[str] = []
+    ema_diffs: dict[str, float | None] = {}
+    ema_lc_by_arm: dict[str, list[str]] = {"aimip": [], "author": []}
+    if l_num != r_num:
+        mismatched.append("ema.num_updates")
+        ema_diffs["ema.num_updates"] = None
+    for name in sorted(l_params.keys()):
+        l_entry, l_was_c = canonicalize_fme_parameter(name, l_params[name])
+        r_entry, r_was_c = canonicalize_fme_parameter(name, r_params[name])
+        if l_was_c:
+            ema_lc_by_arm["aimip"].append(name)
+        if r_was_c:
+            ema_lc_by_arm["author"].append(name)
+        l_vals, l_sha = _tensor_vec_and_digest(l_entry)
+        r_vals, r_sha = _tensor_vec_and_digest(r_entry)
+        if l_vals is not None and not all(math.isfinite(v) for v in l_vals):
+            raise ExecutionError(f"Non-finite numeric state in aimip EMA tensor {name!r}.")
+        if r_vals is not None and not all(math.isfinite(v) for v in r_vals):
+            raise ExecutionError(f"Non-finite numeric state in author EMA tensor {name!r}.")
+        if hasattr(l_entry, "detach") and hasattr(r_entry, "detach"):
+            import torch
+
+            for side, t_obj in (("aimip", l_entry.detach().cpu()), ("author", r_entry.detach().cpu())):
+                if (t_obj.is_floating_point() or t_obj.is_complex()) and not bool(torch.isfinite(t_obj).all().item()):
+                    raise ExecutionError(f"Non-finite numeric state in {side} EMA tensor {name!r}.")
+        if l_sha != r_sha:
+            mismatched.append(name)
+            if l_vals is not None and r_vals is not None and len(l_vals) == len(r_vals):
+                ema_diffs[name] = math.sqrt(math.fsum((a - b) * (a - b) for a, b in zip(l_vals, r_vals)))
+            elif (
+                hasattr(l_entry, "detach")
+                and hasattr(r_entry, "detach")
+                and l_entry.shape == r_entry.shape
+                and l_entry.dtype == r_entry.dtype
+            ):
+                import torch
+
+                dt = torch.complex128 if l_entry.is_complex() else torch.float64
+                ema_diffs[name] = float(
+                    (l_entry.detach().cpu().to(dt) - r_entry.detach().cpu().to(dt)).abs().square().sum().sqrt().item()
+                )
+            else:
+                ema_diffs[name] = None
+    out: dict[str, Any] = {
+        "compared_ema_tensors": len(l_params),
+        "bit_identical_ema": len(mismatched) == 0,
+        "mismatched_ema_keys": mismatched[:20],
+        "ema_differences_l2": ema_diffs,
+    }
+    if l_num is not None or r_num is not None:
+        out["ema_num_updates"] = [l_num, r_num]
+    ema_lc_clean = {side: sorted(set(names)) for side, names in ema_lc_by_arm.items() if names}
+    if ema_lc_clean:
+        out["ema_layout_canonicalized_by_arm"] = ema_lc_clean
+    return out
 
 
 def _compare_arm_weights(
@@ -2250,15 +2969,21 @@ def _compare_arm_weights(
 ) -> dict[str, Any]:
     if "ckpt_path" in left_arm and "ckpt_path" in right_arm:
         return _compare_ckpt_pair_via_python(left_arm, right_arm, initial_hashes, updates=updates)
+    allowed_nf = set(left_arm.get("allowed_nonfinite_buffers") or []) | set(right_arm.get("allowed_nonfinite_buffers") or [])
     w_cmp = _compare_weight_maps(left_arm["weights"], right_arm["weights"], initial_hashes)
-    b_cmp = _compare_buffer_maps(left_arm.get("buffers"), right_arm.get("buffers"))
+    b_cmp = _compare_buffer_maps(left_arm.get("buffers"), right_arm.get("buffers"), allowed_nonfinite=allowed_nf)
+    e_cmp = _compare_ema_maps(left_arm.get("ema"), right_arm.get("ema"))
     extra_keys = list(left_arm.get("extra_state_dict_keys") or []) + list(right_arm.get("extra_state_dict_keys") or [])
     res = {
         **w_cmp,
         **b_cmp,
+        **e_cmp,
         "compared_state_dict_keys": w_cmp["compared_parameters"] + b_cmp["compared_buffers"],
         "bit_identical_state_dict": bool(
-            w_cmp["bit_identical_final_weights"] and b_cmp["bit_identical_buffers"] and not extra_keys
+            w_cmp["bit_identical_final_weights"]
+            and b_cmp["bit_identical_buffers"]
+            and e_cmp["bit_identical_ema"]
+            and not extra_keys
         ),
     }
     if extra_keys:
@@ -2364,6 +3089,14 @@ def compare_parity_arms(
         and isinstance(weight_cmp.get("compared_buffers"), int)
     )
     buffers_bit_identical = bool(buffers_compared and weight_cmp.get("bit_identical_buffers") is True)
+    ema_compared = (
+        isinstance(weight_cmp.get("bit_identical_ema"), bool)
+        and isinstance(weight_cmp.get("compared_ema_tensors"), int)
+    )
+    ema_bit_identical = bool(
+        (not ema_compared and "bit_identical_ema" not in weight_cmp)
+        or (ema_compared and weight_cmp.get("bit_identical_ema") is True)
+    )
 
     same_arm_spread: dict[str, Any] | None = None
     if not has_audit:
@@ -2384,13 +3117,15 @@ def compare_parity_arms(
             and loss_cmp["exact_logged_losses"]
             and weight_cmp["bit_identical_final_weights"]
             and buffers_bit_identical
+            and ema_bit_identical
         ):
             verdict = "bit-identical"
-            reason = "Losses, final weights, and buffers match bit-for-bit in verified deterministic mode."
+            reason = "Losses, final weights, buffers, and EMA state match bit-for-bit in verified deterministic mode."
         elif (
             has_cross_runtime_or_meta_diff
             and weight_cmp["bit_identical_final_weights"]
             and buffers_bit_identical
+            and ema_bit_identical
             and (
                 loss_cmp["exact_logged_losses"]
                 or loss_cmp["max_relative_loss_difference"] <= BIT_IDENTICAL_WEIGHTS_MAX_REL_LOSS
@@ -2398,7 +3133,7 @@ def compare_parity_arms(
         ):
             verdict = "bit-identical-weights"
             reason = (
-                f"All shared weights and buffers match bit-for-bit in verified deterministic mode "
+                f"All shared weights, buffers, and EMA state match bit-for-bit in verified deterministic mode "
                 f"(max_rel_loss={loss_cmp['max_relative_loss_difference']:.3e}), but arms are not "
                 f"strictly bit-identical due to cross-runtime / metadata differences{extra_keys_note}."
             )
@@ -2406,42 +3141,49 @@ def compare_parity_arms(
             not has_cross_runtime_or_meta_diff
             and weight_cmp["bit_identical_final_weights"]
             and buffers_bit_identical
+            and ema_bit_identical
             and loss_cmp["max_relative_loss_difference"] <= BIT_IDENTICAL_WEIGHTS_MAX_REL_LOSS
             and _is_valid_loss_diff_cause(reported_loss_diff_cause)
         ):
             verdict = "bit-identical-weights"
             reason = (
-                f"Final weights and buffers match bit-for-bit in verified deterministic mode; "
+                f"Final weights, buffers, and EMA state match bit-for-bit in verified deterministic mode; "
                 f"reported scalar loss differs by {loss_cmp['max_relative_loss_difference']:.3e} "
                 f"(<= {BIT_IDENTICAL_WEIGHTS_MAX_REL_LOSS:.0e}) due to source-verified reduction difference: "
                 f"{reported_loss_diff_cause['summary']}"
-            )
-        elif (
-            torch_diff is not None
-            and buffers_bit_identical
-            and weight_cmp["relative_weight_difference_l2"] is not None
-            and weight_cmp["relative_weight_difference_l2"] <= CROSS_TORCH_WITHIN_NOISE_MAX_REL_WEIGHT
-            and loss_cmp["max_relative_loss_difference"] <= CROSS_TORCH_WITHIN_NOISE_MAX_REL_LOSS
-        ):
-            verdict = "within-noise"
-            reason = (
-                f"Cross-version deterministic comparison agrees within tolerance "
-                f"(max_rel_loss={loss_cmp['max_relative_loss_difference']:.3e} <= "
-                f"{CROSS_TORCH_WITHIN_NOISE_MAX_REL_LOSS:.0e}, "
-                f"rel_weight_l2={weight_cmp['relative_weight_difference_l2']:.3e} <= "
-                f"{CROSS_TORCH_WITHIN_NOISE_MAX_REL_WEIGHT:.0e}){extra_keys_note}."
             )
         else:
             verdict = "failed"
             rel_w = weight_cmp["relative_weight_difference_l2"]
             rel_w_s = f"{rel_w:.3e}" if rel_w is not None else "n/a"
             buf_ok = weight_cmp.get("bit_identical_buffers") if buffers_compared else "uncompared"
+            ema_ok = weight_cmp.get("bit_identical_ema") if ema_compared else "n/a"
             reason = (
                 f"Deterministic arms diverged (max_rel_loss={loss_cmp['max_relative_loss_difference']:.3e}, "
-                f"rel_weight_l2={rel_w_s}, bit_identical_buffers={buf_ok}){extra_keys_note}."
+                f"rel_weight_l2={rel_w_s}, bit_identical_buffers={buf_ok}, bit_identical_ema={ema_ok}){extra_keys_note}."
             )
     elif nondeterministic_op is not None and repeat_arms is not None:
         ours_rep, author_rep = repeat_arms
+        ours_rep_init = ours_rep.get("initial") or {}
+        auth_rep_init = author_rep.get("initial") or {}
+        rep_init_ok = bool(
+            ours_rep_init == ours_init
+            and auth_rep_init == author_init
+            and (ours_rep.get("frozen_initial") or {}) == (ours_arm.get("frozen_initial") or {})
+            and (author_rep.get("frozen_initial") or {}) == (author_arm.get("frozen_initial") or {})
+        )
+        ours_rep_det_ok, ours_rep_det_issues = _verify_arm_determinism_flags(
+            ours_rep.get("determinism_flags"), strict=False
+        )
+        auth_rep_det_ok, auth_rep_det_issues = _verify_arm_determinism_flags(
+            author_rep.get("determinism_flags"), strict=False
+        )
+        observed_determinism["aimip_repeat"] = ours_rep.get("determinism_flags")
+        observed_determinism["author_repeat"] = author_rep.get("determinism_flags")
+        observed_determinism["aimip_repeat_issues"] = ours_rep_det_issues
+        observed_determinism["author_repeat_issues"] = auth_rep_det_issues
+        determinism_verified = bool(determinism_verified and ours_rep_det_ok and auth_rep_det_ok)
+
         ours_self_w = _compare_arm_weights(ours_arm, ours_rep, ours_init, updates=updates)
         auth_self_w = _compare_arm_weights(author_arm, author_rep, author_init, updates=updates)
         ours_self_l = _compare_loss_lists(ours_arm["losses"], ours_rep["losses"], updates)
@@ -2464,17 +3206,67 @@ def compare_parity_arms(
         cross_mismatched_bufs = list(weight_cmp.get("mismatched_buffer_keys") or [])
         ours_mismatched_bufs = list(ours_self_w.get("mismatched_buffer_keys") or [])
         auth_mismatched_bufs = list(auth_self_w.get("mismatched_buffer_keys") or [])
+        cross_buf_diffs = weight_cmp.get("buffer_differences_l2")
+        ours_buf_diffs = ours_self_w.get("buffer_differences_l2")
+        auth_buf_diffs = auth_self_w.get("buffer_differences_l2")
         if not rep_buffers_compared:
             buffers_within_noise = False
         elif buffers_bit_identical:
             buffers_within_noise = True
+        elif (
+            isinstance(cross_buf_diffs, dict)
+            and isinstance(ours_buf_diffs, dict)
+            and isinstance(auth_buf_diffs, dict)
+            and cross_mismatched_bufs
+            and len(cross_mismatched_bufs) < 20
+        ):
+            buffers_within_noise = True
+            for bkey in cross_mismatched_bufs:
+                cdiff = cross_buf_diffs.get(bkey)
+                if cdiff is None or not math.isfinite(float(cdiff)):
+                    buffers_within_noise = False
+                    break
+                odiff = ours_buf_diffs.get(bkey, 0.0)
+                adiff = auth_buf_diffs.get(bkey, 0.0)
+                if odiff is None or adiff is None:
+                    buffers_within_noise = False
+                    break
+                bspread = max(float(odiff), float(adiff))
+                if not math.isfinite(bspread) or float(cdiff) > bspread:
+                    buffers_within_noise = False
+                    break
         else:
-            self_mismatched_set = set(ours_mismatched_bufs) | set(auth_mismatched_bufs)
-            buffers_within_noise = bool(
-                cross_mismatched_bufs
-                and len(cross_mismatched_bufs) < 20
-                and set(cross_mismatched_bufs).issubset(self_mismatched_set)
-            )
+            buffers_within_noise = False
+        cross_mismatched_ema = list(weight_cmp.get("mismatched_ema_keys") or [])
+        cross_ema_diffs = weight_cmp.get("ema_differences_l2")
+        ours_ema_diffs = ours_self_w.get("ema_differences_l2")
+        auth_ema_diffs = auth_self_w.get("ema_differences_l2")
+        if ema_bit_identical:
+            ema_within_noise = True
+        elif (
+            isinstance(cross_ema_diffs, dict)
+            and isinstance(ours_ema_diffs, dict)
+            and isinstance(auth_ema_diffs, dict)
+            and cross_mismatched_ema
+            and len(cross_mismatched_ema) < 20
+        ):
+            ema_within_noise = True
+            for ekey in cross_mismatched_ema:
+                cdiff = cross_ema_diffs.get(ekey)
+                if cdiff is None or not math.isfinite(float(cdiff)):
+                    ema_within_noise = False
+                    break
+                odiff = ours_ema_diffs.get(ekey, 0.0)
+                adiff = auth_ema_diffs.get(ekey, 0.0)
+                if odiff is None or adiff is None:
+                    ema_within_noise = False
+                    break
+                espread = max(float(odiff), float(adiff))
+                if not math.isfinite(espread) or float(cdiff) > espread:
+                    ema_within_noise = False
+                    break
+        else:
+            ema_within_noise = False
         same_arm_spread = {
             "ours_weight_rel_l2": ours_self_w["relative_weight_difference_l2"],
             "author_weight_rel_l2": auth_self_w["relative_weight_difference_l2"],
@@ -2484,39 +3276,74 @@ def compare_parity_arms(
             "max_rel_loss": l_spread,
             "buffers_compared": bool(rep_buffers_compared),
             "buffers_within_noise": bool(buffers_within_noise),
+            "ema_within_noise": bool(ema_within_noise),
+            "repeat_controls_verified": bool(rep_init_ok and ours_rep_det_ok and auth_rep_det_ok),
             "ours_mismatched_buffers": ours_mismatched_bufs,
             "author_mismatched_buffers": auth_mismatched_bufs,
             "repeat_pairs_per_arm": 1,
         }
         if (
-            determinism_verified
+            rep_init_ok
+            and determinism_verified
+            and not has_cross_runtime_or_meta_diff
             and weight_cmp["relative_weight_difference_l2"] <= w_spread
             and loss_cmp["max_relative_loss_difference"] <= l_spread
             and buffers_within_noise
+            and ema_within_noise
         ):
             verdict = "within-noise"
             reason = (
                 f"Non-deterministic op {nondeterministic_op!r}: cross-arm diff "
                 f"({weight_cmp['relative_weight_difference_l2']:.3e}) <= same-arm spread ({w_spread:.3e}); "
                 f"buffers verified (compared={weight_cmp.get('compared_buffers')}, "
-                f"bit_identical={buffers_bit_identical})."
+                f"bit_identical={buffers_bit_identical}); "
+                f"EMA verified (compared={weight_cmp.get('compared_ema_tensors', 0)}, "
+                f"bit_identical={ema_bit_identical})."
             )
         else:
             verdict = "failed"
-            if not determinism_verified:
+            if not rep_init_ok:
+                reason = (
+                    f"Non-deterministic op {nondeterministic_op!r}: repeat control arms did not start from "
+                    f"identical initial/frozen digests."
+                )
+            elif not determinism_verified:
                 reason = (
                     f"Non-deterministic op {nondeterministic_op!r}: fallback warn_only=True determinism flags "
-                    f"not verified in both arms (aimip={ours_det_issues}, author={auth_det_issues})."
+                    f"not verified in both arms and repeat controls "
+                    f"(aimip={ours_det_issues}, author={auth_det_issues}, "
+                    f"aimip_repeat={ours_rep_det_issues}, author_repeat={auth_rep_det_issues})."
                 )
             elif not rep_buffers_compared:
                 reason = (
                     f"Non-deterministic op {nondeterministic_op!r}: buffers were not compared in both arms "
                     f"(fail closed)."
                 )
+            elif has_cross_runtime_or_meta_diff:
+                rel_w = weight_cmp["relative_weight_difference_l2"]
+                rel_w_s = f"{rel_w:.3e}" if rel_w is not None else "n/a"
+                reason = (
+                    f"Cross-version / runtime arms diverged under warn_only=True ({nondeterministic_op!r}): "
+                    f"max_rel_loss={loss_cmp['max_relative_loss_difference']:.3e}, rel_weight_l2={rel_w_s}, "
+                    f"same_arm_spread={w_spread:.3e}{extra_keys_note}."
+                )
             elif not buffers_within_noise:
                 reason = (
                     f"Non-deterministic op {nondeterministic_op!r}: cross-arm buffer mismatch "
-                    f"({cross_mismatched_bufs[:6]}) is not explained by same-arm repeat spread."
+                    f"({cross_mismatched_bufs[:6]}) exceeds same-arm numeric repeat spread."
+                )
+            elif (
+                weight_cmp["relative_weight_difference_l2"] > w_spread
+                or loss_cmp["max_relative_loss_difference"] > l_spread
+            ):
+                reason = (
+                    f"Non-deterministic op {nondeterministic_op!r}: cross-arm diff "
+                    f"({weight_cmp['relative_weight_difference_l2']:.3e}) exceeds same-arm spread ({w_spread:.3e})."
+                )
+            elif not ema_within_noise:
+                reason = (
+                    f"Non-deterministic op {nondeterministic_op!r}: cross-arm EMA mismatch "
+                    f"({cross_mismatched_ema[:6]}) exceeds same-arm numeric repeat spread."
                 )
             else:
                 reason = (
@@ -2529,29 +3356,54 @@ def compare_parity_arms(
 
     ours_times = ours_arm.get("batch_times")
     auth_times = author_arm.get("batch_times")
+    expect_batch_times = bool(
+        ours_arm.get("require_batch_times")
+        or author_arm.get("require_batch_times")
+        or ("batch_times" in ours_arm)
+        or ("batch_times" in author_arm)
+    )
     batch_times_doc: dict[str, Any] | None = None
-    if (
-        isinstance(ours_times, list)
-        and isinstance(auth_times, list)
-        and len(ours_times) == int(updates)
-        and len(auth_times) == int(updates)
-    ):
-        recorded = any(x is not None for x in ours_times) or any(x is not None for x in auth_times)
-        times_equal = bool(
-            recorded and all(a is not None and b is not None and a == b for a, b in zip(ours_times, auth_times))
+    if expect_batch_times:
+        have_lists = (
+            isinstance(ours_times, list)
+            and isinstance(auth_times, list)
+            and len(ours_times) == int(updates)
+            and len(auth_times) == int(updates)
         )
-        for row, ot, at in zip(loss_cmp["losses"], ours_times, auth_times):
-            row["aimip_batch_time"] = ot
-            row["author_batch_time"] = at
-            row["batch_time_equal"] = bool(ot is not None and at is not None and ot == at)
+        recorded = bool(
+            have_lists and (any(x is not None for x in ours_times) or any(x is not None for x in auth_times))
+        )
+        all_present = bool(
+            have_lists and all(a is not None and b is not None for a, b in zip(ours_times, auth_times))
+        )
+        times_equal = bool(all_present and all(a == b for a, b in zip(ours_times, auth_times)))
+        if have_lists:
+            for row, ot, at in zip(loss_cmp["losses"], ours_times, auth_times):
+                row["aimip_batch_time"] = ot
+                row["author_batch_time"] = at
+                row["batch_time_equal"] = bool(ot is not None and at is not None and ot == at)
         batch_times_doc = {
             "recorded": bool(recorded),
             "equal": bool(times_equal),
-            "aimip": list(ours_times),
-            "author": list(auth_times),
+            "missing": not all_present,
+            "aimip": list(ours_times) if isinstance(ours_times, list) else None,
+            "author": list(auth_times) if isinstance(auth_times, list) else None,
         }
-        if recorded:
-            reason = f"{reason} [batch_times_equal={times_equal}]"
+        if not times_equal:
+            if verdict in ("bit-identical", "bit-identical-weights", "within-noise"):
+                verdict = "failed"
+            if not all_present:
+                reason = f"{reason} [batch_times_equal=False; missing or incomplete batch timestamps]"
+            else:
+                reason = f"{reason} [batch_times_equal=False]"
+        else:
+            reason = f"{reason} [batch_times_equal=True]"
+
+    ema_nc = weight_cmp.get("ema_not_comparable")
+    if ema_nc:
+        if verdict in ("bit-identical", "bit-identical-weights", "within-noise"):
+            verdict = "failed"
+        reason = f"{reason} [{ema_nc}]"
 
     if torch_diff is not None:
         reason = (
@@ -2580,6 +3432,19 @@ def compare_parity_arms(
         out["environment_differences"] = env_diffs
     if extra_sd_keys:
         out["extra_state_dict_keys"] = extra_sd_keys
+    lc_aimip = sorted(
+        set(ours_arm.get("layout_canonicalized") or [])
+        | set((weight_cmp.get("layout_canonicalized_by_arm") or {}).get("aimip") or [])
+        | set((weight_cmp.get("ema_layout_canonicalized_by_arm") or {}).get("aimip") or [])
+    )
+    lc_author = sorted(
+        set(author_arm.get("layout_canonicalized") or [])
+        | set((weight_cmp.get("layout_canonicalized_by_arm") or {}).get("author") or [])
+        | set((weight_cmp.get("ema_layout_canonicalized_by_arm") or {}).get("author") or [])
+    )
+    if lc_aimip or lc_author:
+        out["layout_canonicalized"] = sorted(set(lc_aimip) | set(lc_author))
+        out["layout_canonicalized_by_arm"] = {"aimip": lc_aimip, "author": lc_author}
     if frozen_checked:
         out["frozen_parameters_verified"] = frozen_checked // 2
     if same_arm_spread is not None:
@@ -2616,6 +3481,7 @@ def check_speedup_gate(parity_source: str | Path | dict[str, Any], *, machine: s
         and doc.get("unexplained_config_diffs") == 0
         and doc.get("bit_identical_final_weights") is True
         and doc.get("bit_identical_buffers") is True
+        and doc.get("bit_identical_ema", True) is True
         and doc.get("bit_identical_state_dict") is True
         and doc.get("exact_logged_losses") is True
         and not doc.get("extra_state_dict_keys")
@@ -4056,6 +4922,12 @@ def _build_sdyff_live_runner(
         },
         "provenance": staged_receipt["provenance"],
         "pin_label": staged_receipt["pin_label"],
+        "environment_shims": [
+            "both arms: apex.normalization.FusedLayerNorm -> torch.nn.LayerNorm shim installed on ImportError "
+            "(NVIDIA apex is absent in the native/container venv)",
+            "both arms: datamodule.num_workers >= 1 (1 in parity) because authors' _base_data_config.yaml:17 "
+            "sets persistent_workers=True before AbstractDataModule._check_args runs",
+        ],
     }
     return _live_runner, config_audit, meta
 
@@ -4380,10 +5252,11 @@ _MD_SCRIPT_SETTINGS_RE = {
     "batch_size": re.compile(r"^batch_size\s*=\s*(\d+)\s*$", re.M),
     "lr": re.compile(r"^learning_rate\s*=\s*([0-9.eE+-]+)\s*$", re.M),
 }
+_MD_PARITY_EPOCHS = 3
 _MD_NAMED_RECIPE_REASONS: dict[str, str] = {
     "num_epochs": (
-        "parity runs one epoch of exactly --updates batches; the authors' script trains 103 epochs "
-        "(scripts/train_conditional_pvae_on_era5.py:24)"
+        "parity runs 3 epochs (epochs 0..2 so epoch 2 exercises the epoch % 20 == 2 denoising branch); "
+        "the authors' script trains 103 epochs (scripts/train_conditional_pvae_on_era5.py:24)"
     ),
 }
 
@@ -4398,6 +5271,66 @@ def _md_script_settings(script_path: Path) -> dict[str, Any]:
             raise ValidationError(f"md-1.5: cannot read {key} from {script_path} (found {len(found)} assignments).")
         out[key] = float(found[0]) if key == "lr" else int(found[0])
     return out
+
+
+def _md_cvae_defaults(cvae_path: Path) -> dict[str, Any]:
+    """Read optimizer, weight_decay, and do_diffusion_every_n directly from pinned upstream `md/cvae.py` (fail closed)."""
+    import ast
+
+    if not cvae_path.is_file():
+        raise ValidationError(f"md-1.5: upstream md/cvae.py not found at {cvae_path}.")
+    tree = ast.parse(cvae_path.read_text(encoding="utf-8"), filename=str(cvae_path))
+    train_fn: ast.FunctionDef | None = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "CVAE":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "train_model":
+                    train_fn = item
+                    break
+    if train_fn is None:
+        raise ValidationError(f"md-1.5: cannot locate CVAE.train_model in {cvae_path}.")
+
+    # Extract default value of `do_diffusion_every_n` from signature.
+    denoise_every: int | None = None
+    pos_args = list(train_fn.args.args)
+    pos_defaults = list(train_fn.args.defaults)
+    offset = len(pos_args) - len(pos_defaults)
+    for idx, arg in enumerate(pos_args):
+        if arg.arg == "do_diffusion_every_n" and idx >= offset:
+            val_node = pos_defaults[idx - offset]
+            if isinstance(val_node, ast.Constant) and isinstance(val_node.value, int):
+                denoise_every = int(val_node.value)
+    for arg, val_node in zip(train_fn.args.kwonlyargs, train_fn.args.kw_defaults):
+        if arg.arg == "do_diffusion_every_n" and isinstance(val_node, ast.Constant) and isinstance(val_node.value, int):
+            denoise_every = int(val_node.value)
+    if denoise_every is None:
+        raise ValidationError(f"md-1.5: cannot parse do_diffusion_every_n default from {cvae_path}.")
+
+    # Extract optimizer class name and weight_decay constant from `train_model` body.
+    opt_names: set[str] = set()
+    weight_decays: set[float] = set()
+    for node in ast.walk(train_fn):
+        if isinstance(node, ast.Call):
+            fn_name = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else (node.func.id if isinstance(node.func, ast.Name) else "")
+            )
+            if fn_name in ("AdamW", "Adam", "SGD"):
+                opt_names.add(fn_name)
+                for kw in node.keywords:
+                    if kw.arg == "weight_decay" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (int, float)):
+                        weight_decays.add(float(kw.value.value))
+    if len(opt_names) != 1 or len(weight_decays) != 1:
+        raise ValidationError(
+            f"md-1.5: cannot unambiguously parse optimizer/weight_decay from {cvae_path} "
+            f"(optimizers={sorted(opt_names)}, weight_decays={sorted(weight_decays)})."
+        )
+    return {
+        "optimizer": next(iter(opt_names)),
+        "weight_decay": next(iter(weight_decays)),
+        "do_diffusion_every_n": denoise_every,
+    }
 
 
 def _build_md_live_runner(
@@ -4452,15 +5385,19 @@ def _build_md_live_runner(
         raise ValidationError(f"{model}: {script} SHA-256 mismatch: got {script_sha}, expected {pinned_sha}.")
     authors = _md_script_settings(script)
     batch = int(authors["batch_size"])
+    parity_epochs = _MD_PARITY_EPOCHS
+    batches_per_epoch = max(1, math.ceil(int(updates) / parity_epochs))
+    effective_updates = parity_epochs * batches_per_epoch
 
     def make_plan(run_dir: Path) -> dict[str, Any]:
         plan = build_train_plan(model=model, run_dir=str(run_dir), site=site_doc, site_path=site_path,
-                                init_mode="checkpoint", epochs=1, segment_epochs=1, segments=1, batch_size=batch,
-                                batches_per_epoch=int(updates), n_forward_steps=2, seed=int(seed), gpus=1, nodes=1,
-                                checkpoint_every_n_batches=int(updates), log_train_every_n_batches=1,
+                                init_mode="checkpoint", epochs=parity_epochs, segment_epochs=parity_epochs,
+                                segments=1, batch_size=batch, batches_per_epoch=batches_per_epoch,
+                                n_forward_steps=2, seed=int(seed), gpus=1, nodes=1,
+                                checkpoint_every_n_batches=effective_updates, log_train_every_n_batches=1,
                                 num_data_workers=1, smoke=True, lr=float(authors["lr"]))
-        # One epoch of exactly `updates` batches: `updates x batch` pairs need one more month.
-        plan["data"]["train"]["n_time"] = int(updates) * batch + 1
+        # Three epochs (0, 1, 2) of `batches_per_epoch` batches each so epoch 2 runs `denoise=True` (epoch % 20 == 2).
+        plan["data"]["train"]["n_time"] = batches_per_epoch * batch + 1
         plan["digest"] = plan_digest(plan)
         return plan
 
@@ -4473,8 +5410,8 @@ def _build_md_live_runner(
         raise ExecutionError(f"{model}: synthetic md-1.5 split has no NetCDF file: {shared}")
 
     sch = base_plan["schedule"]
-    author_cfg = {**authors, "weight_decay": md.WEIGHT_DECAY, "do_diffusion_every_n": md.DENOISE_EVERY,
-                  "optimizer": "AdamW"}
+    cvae_defaults = _md_cvae_defaults(Path(md_author_dir) / "md" / "cvae.py")
+    author_cfg = {**authors, **cvae_defaults}
     ours_cfg = {"num_epochs": int(sch["epochs"]), "batch_size": int(sch["batch_size"]), "lr": float(sch["lr"]),
                 "weight_decay": md.WEIGHT_DECAY, "do_diffusion_every_n": md.DENOISE_EVERY,
                 "optimizer": str(base_plan["backend_extra"]["optimizer"]["type"])}
@@ -4522,18 +5459,18 @@ def _build_md_live_runner(
                 "frozen_initial": init_doc.get("frozen") or {},
                 "determinism_flags": init_doc.get("determinism_flags"),
                 "environment_shims": init_doc.get("environment_shims") or [],
-                "losses": _parse_geoarches_aimip_losses(arm_dir / "train" / "out.log", updates),
+                "losses": _parse_geoarches_aimip_losses(arm_dir / "train" / "out.log", effective_updates),
                 "ckpt_path": str(ckpt_path),
                 "python": venv_py,
             }
 
-        # Authors' arm: `CVAE.train_model` of the verified package, one epoch, on the aimip arm's plan and data.
+        # Authors' arm: `CVAE.train_model` of the verified package, 3 epochs (covering epoch 2 denoise=True), on the aimip arm's plan and data.
         author_root = prefix / "author"
         author_root.mkdir(parents=True, exist_ok=True)
         run_env = dict(det_env)
         _trim_cuda_visible_devices(run_env, gpus)
         cmd = [venv_py, "-I", "-B", "-m", "aimip.train_backends.md_parity_author", str(ours_base),
-               str(author_root), str(int(updates))]
+               str(author_root), str(effective_updates)]
         _run_subprocess_checked(cmd, cwd=str(author_root), env=run_env,
                                 log_file=author_root / "parity-author-console.log",
                                 label=f"{model} authors' CVAE.train_model arm")
@@ -4547,7 +5484,7 @@ def _build_md_live_runner(
             "frozen_initial": init_doc.get("frozen") or {},
             "determinism_flags": init_doc.get("determinism_flags"),
             "environment_shims": init_doc.get("environment_shims") or [],
-            "losses": _parse_geoarches_author_losses(author_root / "parity-losses.jsonl", updates),
+            "losses": _parse_geoarches_author_losses(author_root / "parity-losses.jsonl", effective_updates),
             "ckpt_path": str(ckpt_path),
             "python": venv_py,
         }
@@ -4559,6 +5496,10 @@ def _build_md_live_runner(
         "verified_author_config_sha256": script_sha,
         "shared_data_dir": shared["train"],
         "shared_data_sha256": data_digests["train"],
+        "effective_updates": effective_updates,
+        "md_parity_epochs": parity_epochs,
+        "md_parity_batches_per_epoch": batches_per_epoch,
+        "denoise_epoch_covered": True,
         "environment_shims": [
             "recorder on CVAE.compute_loss in the authors' arm: evaluates md/cvae.py:366-370 on detached terms "
             "for the loss log; returns the authors' terms unchanged and draws no random numbers"
@@ -5784,33 +6725,95 @@ def _resolve_train_ref_root(data_dir: str | Path | None = None) -> Path:
 
 
 def _safe_extract_tar_gz(archive_file: Path, dest_dir: Path) -> Path:
-    """Safely unpack a pinned tar.gz archive with zero symlinks or path traversal."""
+    """Safely unpack a pinned tar.gz archive, accepting only relative in-tree symlinks.
+
+    Refuses path traversal, absolute or escaping symlinks (including multi-hop chains),
+    hardlinks, and device/special files.
+    """
     dest_dir.mkdir(parents=True, exist_ok=True)
     root_real = dest_dir.resolve()
     top_dirs: set[str] = set()
     with tarfile.open(archive_file, "r:gz") as tf:
         members = tf.getmembers()
+        symlink_paths: set[str] = set()
         for m in members:
-            if m.issym() or m.islnk():
-                raise ValidationError(f"Refusing symlink/hardlink in train-reference archive: {m.name}")
+            if m.islnk():
+                raise ValidationError(f"Refusing hardlink in train-reference archive: {m.name}")
+            if m.isdev() or m.ischr() or m.isblk() or m.isfifo():
+                raise ValidationError(f"Refusing device/special file in train-reference archive: {m.name}")
+            if not (m.isdir() or m.isfile() or m.issym()):
+                raise ValidationError(f"Refusing unsupported entry type in train-reference archive: {m.name}")
             if m.name.startswith("/") or ".." in Path(m.name).parts:
                 raise ValidationError(f"Refusing unsafe path in train-reference archive: {m.name}")
-            target = (root_real / m.name).resolve()
+            target = Path(os.path.normpath(str(root_real / m.name)))
             if target != root_real and not str(target).startswith(str(root_real) + os.sep):
                 raise ValidationError(f"Archive path escapes destination: {m.name}")
             parts = Path(m.name).parts
             if parts:
                 top_dirs.add(parts[0])
+            if m.issym():
+                symlink_paths.add(os.path.normpath(m.name))
+
+        contain_root = root_real
+        if len(top_dirs) == 1:
+            only_top = next(iter(top_dirs))
+            if any(len(Path(m.name).parts) > 1 or (m.isdir() and Path(m.name).parts == (only_top,)) for m in members):
+                contain_root = Path(os.path.normpath(str(root_real / only_top)))
+
+        for m in members:
+            norm_parts = Path(os.path.normpath(m.name)).parts
+            for idx in range(1, len(norm_parts)):
+                prefix = os.path.normpath(os.path.join(*norm_parts[:idx]))
+                if prefix in symlink_paths:
+                    raise ValidationError(f"Refusing archive entry traversing symlink prefix: {m.name}")
+            if m.issym():
+                link_target = m.linkname
+                if not link_target or os.path.isabs(link_target) or link_target.startswith("/"):
+                    raise ValidationError(
+                        f"Refusing absolute symlink in train-reference archive: {m.name} -> {link_target}"
+                    )
+                link_path = Path(os.path.normpath(str(root_real / m.name)))
+                resolved_target = Path(os.path.normpath(os.path.join(str(link_path.parent), link_target)))
+                if resolved_target != contain_root and not str(resolved_target).startswith(str(contain_root) + os.sep):
+                    raise ValidationError(
+                        f"Refusing escaping symlink in train-reference archive: {m.name} -> {link_target}"
+                    )
+
+        # Extract directories first, regular files second, and relative symlinks last so writes never traverse links.
         for m in members:
             if m.isdir():
                 (root_real / m.name).mkdir(parents=True, exist_ok=True)
-            elif m.isfile():
+        for m in members:
+            if m.isfile():
                 out_f = root_real / m.name
                 out_f.parent.mkdir(parents=True, exist_ok=True)
                 src = tf.extractfile(m)
                 if src is not None:
                     with src, open(out_f, "wb") as dst:
                         shutil.copyfileobj(src, dst)
+        created_links: list[tuple[Path, str]] = []
+        for m in members:
+            if m.issym():
+                out_l = root_real / m.name
+                out_l.parent.mkdir(parents=True, exist_ok=True)
+                if out_l.exists() or out_l.is_symlink():
+                    out_l.unlink()
+                os.symlink(m.linkname, out_l)
+                created_links.append((out_l, m.linkname))
+
+        # Re-verify resolved targets on disk to block multi-hop symlink chains escaping contain_root.
+        contain_real = contain_root.resolve()
+        for out_l, link_target in created_links:
+            try:
+                final_target = out_l.resolve()
+            except (OSError, RuntimeError) as exc:
+                raise ValidationError(
+                    f"Refusing unresolvable symlink in train-reference archive: {out_l.name} -> {link_target}: {exc}"
+                ) from exc
+            if final_target != contain_real and not str(final_target).startswith(str(contain_real) + os.sep):
+                raise ValidationError(
+                    f"Refusing escaping symlink chain in train-reference archive: {out_l.name} -> {link_target}"
+                )
     if len(top_dirs) == 1:
         only = root_real / next(iter(top_dirs))
         if only.is_dir():
@@ -5819,24 +6822,40 @@ def _safe_extract_tar_gz(archive_file: Path, dest_dir: Path) -> Path:
 
 
 def _hash_source_tree(root: Path) -> str:
-    """Compute a deterministic SHA-256 manifest digest over all regular files in *root* (refusing symlinks)."""
+    """Compute a deterministic SHA-256 manifest digest over all regular files and relative in-tree symlinks in *root*."""
     resolved = Path(root).resolve()
     if not resolved.is_dir() or Path(root).is_symlink():
         raise ValidationError(f"Source tree missing or symlinked: {root}")
+    root_str = str(resolved)
+
+    def _record_in_tree_symlink(full: str) -> str:
+        link_target = os.readlink(full)
+        if not link_target or os.path.isabs(link_target):
+            raise ValidationError(f"Refusing absolute symlink inside source tree: {full} -> {link_target}")
+        dest = Path(os.path.join(os.path.dirname(full), link_target)).resolve()
+        if dest != resolved and not str(dest).startswith(root_str + os.sep):
+            raise ValidationError(f"Refusing escaping symlink inside source tree: {full} -> {link_target}")
+        rel = os.path.relpath(full, root_str).replace(os.sep, "/")
+        return f"{rel}\0LINK:{link_target}\n"
+
     records: list[str] = []
     for dirpath, dirs, files in os.walk(resolved, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__"))
-        for d in dirs:
+        kept_dirs: list[str] = []
+        for d in sorted(d for d in dirs if d not in (".git", "__pycache__")):
             dp = os.path.join(dirpath, d)
             if os.path.islink(dp):
-                raise ValidationError(f"Refusing symlink inside source tree: {dp}")
+                records.append(_record_in_tree_symlink(dp))
+            else:
+                kept_dirs.append(d)
+        dirs[:] = kept_dirs
         for fname in sorted(files):
             if fname.endswith((".pyc", ".pyo")):
                 continue
             full = os.path.join(dirpath, fname)
             if os.path.islink(full):
-                raise ValidationError(f"Refusing symlink inside source tree: {full}")
-            rel = os.path.relpath(full, str(resolved)).replace(os.sep, "/")
+                records.append(_record_in_tree_symlink(full))
+                continue
+            rel = os.path.relpath(full, root_str).replace(os.sep, "/")
             records.append(f"{rel}\0{sha256_file(full)}\n")
     if not records:
         raise ValidationError(f"Source tree contains no regular files: {root}")
@@ -5866,7 +6885,9 @@ def _verify_pinned_commit_source_tree(
     if tree_fmt == "sha256sum":
         from .safe_pickle import compute_sha256sum_tree_digest
 
-        live_tree_sha, _ = compute_sha256sum_tree_digest(str(resolved), label=f"{model} author source tree")
+        live_tree_sha, _ = compute_sha256sum_tree_digest(
+            str(resolved), label=f"{model} author source tree", allow_in_tree_symlinks=True
+        )
     elif tree_fmt == "arches-tree":
         from .setup_data import compute_arches_tree_digest
 
@@ -6010,7 +7031,8 @@ def fetch_train_reference(
         got_sha = sha256_file(str(arch_file))
         if got_sha != expected_arch_sha:
             raise ValidationError(
-                f"{model}: train-reference archive SHA-256 mismatch: got {got_sha}, expected {expected_arch_sha}."
+                f"{model}: train-reference archive SHA-256 mismatch for {url}: "
+                f"got {got_sha}, expected {expected_arch_sha}."
             )
 
         staging = Path(tempfile.mkdtemp(prefix=f".unpack-{model}-", dir=str(ref_root)))
@@ -6913,65 +7935,139 @@ def _build_ace_live_runner(
         smoke_keys=ace_smoke_keys,
         named_reasons=ace_named_reasons,
     )
+    # Also audit shared parity edits against the UNTOUCHED authors' YAML for EVERY ACE model (including ace2-era5)
+    # so dataset replacement, sample_with_replacement, prefetch_factor, time_buffer, inference, and step overrides
+    # shared by both arms are explicitly named per key.
+    seen_audit_keys = {r["key"] for r in config_audit["diffs"]}
+    vs_paper_diffs: list[dict[str, Any]] = []
+
+    def _add_paper_diff(key: str, author_val: Any, aimip_val: Any, reason: str, kind: str = "s") -> None:
+        if author_val == aimip_val:
+            return
+        rec = {
+            "key": key,
+            "author": author_val,
+            "aimip": aimip_val,
+            "kind": kind,
+            "reason": reason,
+            "against": "authors' YAML",
+        }
+        vs_paper_diffs.append(rec)
+        if key not in seen_audit_keys:
+            seen_audit_keys.add(key)
+            config_audit["diffs"].append(rec)
+            config_audit["counts"][kind] = int(config_audit["counts"].get(kind, 0)) + 1
+            if kind == "s":
+                config_audit.setdefault("named_differences", []).append(rec)
+
+    paper_train_loader = paper_yaml.get("train_loader") or {}
+    eff_train_loader = act_cmp.get("train_loader") or {}
+    paper_valid_loader = (
+        (paper_yaml.get("validation") or {}).get("loader")
+        if model == "hiro-acev2"
+        else paper_yaml.get("validation_loader")
+    ) or {}
+    eff_valid_loader = (
+        (act_cmp.get("validation") or {}).get("loader")
+        if model == "hiro-acev2"
+        else act_cmp.get("validation_loader")
+    ) or {}
+    valid_prefix = "validation/loader" if model == "hiro-acev2" else "validation_loader"
+
+    _add_paper_diff(
+        "train_loader/dataset",
+        paper_train_loader.get("dataset"),
+        eff_train_loader.get("dataset"),
+        "Both parity arms read the shared synthetic/sliced training dataset instead of the authors' full archive.",
+    )
+    _add_paper_diff(
+        f"{valid_prefix}/dataset",
+        paper_valid_loader.get("dataset"),
+        eff_valid_loader.get("dataset"),
+        "Both parity arms read the shared synthetic/sliced validation dataset instead of the authors' full archive.",
+    )
+    _add_paper_diff(
+        "train_loader/prefetch_factor",
+        paper_train_loader.get("prefetch_factor"),
+        eff_train_loader.get("prefetch_factor"),
+        "Dropped in both parity arms when num_data_workers=0 (PyTorch forbids prefetch_factor with 0 workers).",
+    )
+    _add_paper_diff(
+        f"{valid_prefix}/prefetch_factor",
+        paper_valid_loader.get("prefetch_factor"),
+        eff_valid_loader.get("prefetch_factor"),
+        "Dropped in both parity arms when num_data_workers=0 (PyTorch forbids prefetch_factor with 0 workers).",
+    )
+    _add_paper_diff(
+        "train_loader/sample_with_replacement",
+        paper_train_loader.get("sample_with_replacement"),
+        eff_train_loader.get("sample_with_replacement"),
+        "Sized to N-update parity in both arms (or dropped when using --subset-samples).",
+        kind="u" if "train_loader/sample_with_replacement" in model_ref["user_keys"] else "s",
+    )
+    _add_paper_diff(
+        f"{valid_prefix}/sample_with_replacement",
+        paper_valid_loader.get("sample_with_replacement"),
+        eff_valid_loader.get("sample_with_replacement"),
+        "Sized to single-batch validation in both parity arms.",
+        kind="u" if f"{valid_prefix}/sample_with_replacement" in model_ref["user_keys"] else "s",
+    )
+    _add_paper_diff(
+        "inference",
+        "<authors' inline inference block>" if paper_yaml.get("inference") is not None else None,
+        act_cmp.get("inference"),
+        ace_named_reasons["inference"],
+    )
+    paper_held = paper_yaml.get("stepper") or {}
+    paper_steps = (paper_yaml.get("stepper_training") or {}).get(
+        "n_forward_steps", paper_held.get("train_n_forward_steps")
+    )
+    if paper_steps is not None and paper_steps != arm_n_steps:
+        _add_paper_diff(
+            "stepper_training/n_forward_steps",
+            paper_steps,
+            arm_n_steps,
+            "N-update parity runs a fixed forward-step count in both arms; real training keeps the authors' schedule.",
+        )
+    if paper_train_loader.get("time_buffer", 0) != eff_train_loader.get("time_buffer", 0):
+        _add_paper_diff(
+            "train_loader/time_buffer",
+            paper_train_loader.get("time_buffer", 0),
+            eff_train_loader.get("time_buffer", 0),
+            ace_named_reasons["train_loader/time_buffer"],
+        )
+    if order_pinned_cap or is_legacy_fme:
+        _add_paper_diff(
+            "train_loader/dataset/subset",
+            (paper_train_loader.get("dataset") or {}).get("subset")
+            if isinstance(paper_train_loader.get("dataset"), dict)
+            else None,
+            (eff_train_loader.get("dataset") or {}).get("subset")
+            if isinstance(eff_train_loader.get("dataset"), dict)
+            else None,
+            f"Fixed sample subset ({subset_samples or updates} sample(s)) pinned in both arms for order-free comparison.",
+        )
     if coupled:
         paper_n_coupled = paper_yaml.get("stepper_training", {}).get("n_coupled_steps")
         if paper_n_coupled != arm_n_steps:
-            rec = {
-                "key": "stepper_training/n_coupled_steps",
-                "author": paper_n_coupled,
-                "aimip": arm_n_steps,
-                "kind": "s",
-                "reason": ace_named_reasons["stepper_training/n_coupled_steps"],
-            }
-            config_audit["diffs"].append(rec)
-            config_audit["counts"]["s"] += 1
-            config_audit.setdefault("named_differences", []).append(rec)
+            _add_paper_diff(
+                "stepper_training/n_coupled_steps",
+                paper_n_coupled,
+                arm_n_steps,
+                ace_named_reasons["stepper_training/n_coupled_steps"],
+            )
         if norm_res.get("ocean_fraction_prediction_inherited"):
-            rec = {
-                "key": "stepper/ocean_fraction_prediction",
-                "author": "<absent in finetune-config.yaml>",
-                "aimip": "inherited from coupled checkpoint",
-                "kind": "s",
-                "reason": (
+            _add_paper_diff(
+                "stepper/ocean_fraction_prediction",
+                "<absent in finetune-config.yaml>",
+                "inherited from coupled checkpoint",
+                (
                     "cm4-piControl/finetune-config.yaml omits stepper.ocean_fraction_prediction "
                     "(present in cm4-piControl/train-config.yaml and the published coupled checkpoint); "
                     "inherited identically into both arms for graph parity."
                 ),
-            }
-            config_audit["diffs"].append(rec)
-            config_audit["counts"]["s"] += 1
-            config_audit.setdefault("named_differences", []).append(rec)
-    if model in ("hiro-acev2", "ace2s", "hiro-ace"):
-        # Both arms run these parity edits, so the arm-vs-arm audit shows no row; record them against the authors'
-        # own YAML, as the coupled case does for n_coupled_steps.
-        paper_held = paper_yaml.get("stepper") or {}
-        paper_steps = (paper_yaml.get("stepper_training") or {}).get(
-            "n_forward_steps", paper_held.get("train_n_forward_steps")
-        )
-        paper_loader = paper_yaml.get("train_loader") or {}
-        paper_records = [
-            ("stepper_training/n_forward_steps", paper_steps, arm_n_steps,
-             "N-update parity runs one forward step in both arms; the authors' YAML samples the listed forward-step "
-             "outcomes, which real training keeps (train_plan forward_outcomes)."),
-            ("train_loader/time_buffer", paper_loader.get("time_buffer", 0), 0,
-             ace_named_reasons["train_loader/time_buffer"]),
-            ("inference", "<authors' inline inference block>", ref_cfg.get("inference"),
-             ace_named_reasons["inference"]),
-        ]
-        if order_pinned_cap:
-            paper_records.append((
-                "train_loader/dataset/subset", (paper_loader.get("dataset") or {}).get("subset"),
-                (ref_cfg.get("train_loader") or {}).get("dataset", {}).get("subset"),
-                f"--subset-samples {subset_samples}: the same fixed samples each epoch in both arms, because fme 2026.1 "
-                "and 2026.5 draw sample_with_replacement differently; an order pin, not a tolerance.",
-            ))
-        for key, author_val, aimip_val, reason in paper_records:
-            if author_val != aimip_val:
-                rec = {"key": key, "author": author_val, "aimip": aimip_val, "kind": "s", "reason": reason,
-                       "against": "authors' YAML"}
-                config_audit["diffs"].append(rec)
-                config_audit["counts"]["s"] += 1
-                config_audit.setdefault("named_differences", []).append(rec)
+            )
+    config_audit["vs_untouched_authors_yaml"] = vs_paper_diffs
 
     def _collect_data_digests() -> dict[str, str]:
         if coupled:
@@ -7071,10 +8167,12 @@ def _build_ace_live_runner(
             return {
                 "initial": init_doc["trainable"],
                 "frozen_initial": init_doc.get("frozen") or {},
+                "layout_canonicalized": list(init_doc.get("layout_canonicalized") or []),
                 "determinism_flags": init_doc.get("determinism_flags"),
                 "runtime": init_doc.get("runtime"),
                 "losses": arm_losses,
                 "batch_times": arm_batch_times,
+                "require_batch_times": True,
                 "ckpt_path": str(arm_dir / "train" / "training_checkpoints" / "ckpt.tar"),
                 "ckpt_kind": "fme",
                 "python": sys.executable,
@@ -7117,10 +8215,12 @@ def _build_ace_live_runner(
         return {
             "initial": init_doc["trainable"],
             "frozen_initial": init_doc.get("frozen") or {},
+            "layout_canonicalized": list(init_doc.get("layout_canonicalized") or []),
             "determinism_flags": init_doc.get("determinism_flags"),
             "runtime": init_doc.get("runtime"),
             "losses": auth_losses,
             "batch_times": auth_batch_times,
+            "require_batch_times": True,
             "ckpt_path": str(author_root / "training_checkpoints" / "ckpt.tar"),
             "ckpt_kind": "fme",
             "python": sys.executable,
@@ -7138,6 +8238,157 @@ def _build_ace_live_runner(
         "release_package_pin": release_pin_receipt,
         "pin_label": release_pin_receipt["label"] if release_pin_receipt else None,
         "subset_samples": int(subset_samples) if subset_samples is not None else None,
+    }
+    return _live_runner, config_audit, meta
+
+
+def _build_lora_live_runner(
+    model: str,
+    *,
+    lora: str,
+    updates: int,
+    gpus: int,
+    seed: int,
+    out_path: Path,
+    lora_ref: dict[str, Any],
+    train_site: str | None = None,
+) -> tuple[
+    Callable[[str, dict[str, str], dict[str, Any]], dict[str, Any]],
+    dict[str, Any],
+    dict[str, Any],
+]:
+    """Build live `(arm_runner, config_audit, meta)` for two-run deterministic LoRA reproducibility.
+
+    Runs `aimip train` twice (`lora_run1`, `lora_run2`) from the same published weights, synthetic
+    dataset, seed, and LoRA configuration, then compares per-step losses, batch times, adapter weights,
+    buffers, EMA state, and verifies all frozen base weights remained bit-identical to initialization.
+    """
+    import yaml
+
+    from .train_plan import (
+        CONFIG_FILE,
+        SCRIPT_FILE,
+        build_train_plan,
+        parse_lora,
+        plan_digest,
+        render_train_config,
+        render_train_sbatch,
+        sha256_bytes,
+        write_train_run,
+    )
+    from .train_site import load_train_site
+
+    if int(gpus) != 1:
+        raise ConfigError(f"{model} (--lora {lora}): live parity runs on one GPU (--gpus 1).", field="gpus")
+    parsed_lora = parse_lora(lora)
+    site_path, site_doc = load_train_site(train_site)
+
+    def _make_plan(run_dir: Path, shared_data: dict[str, str] | None = None) -> dict[str, Any]:
+        plan = build_train_plan(
+            model=model,
+            run_dir=str(run_dir),
+            site=site_doc,
+            site_path=site_path,
+            init_mode="checkpoint",
+            epochs=1,
+            segment_epochs=1,
+            segments=1,
+            batch_size=int(gpus),
+            batches_per_epoch=int(updates),
+            n_forward_steps=1,
+            lr=1.0e-5,
+            seed=int(seed),
+            gpus=int(gpus),
+            nodes=1,
+            checkpoint_every_n_batches=int(updates),
+            log_train_every_n_batches=1,
+            num_data_workers=0,
+            smoke=True,
+            lora=parsed_lora,
+        )
+        if shared_data is not None:
+            for split in ("train", "valid"):
+                plan["data"][split]["path"] = shared_data[split]
+            plan["files"] = {
+                CONFIG_FILE: sha256_bytes(render_train_config(plan).encode("utf-8")),
+                SCRIPT_FILE: sha256_bytes(render_train_sbatch(plan).encode("utf-8")),
+            }
+            plan["digest"] = plan_digest(plan)
+        return plan
+
+    run1_dir = out_path / "lora_run1"
+    run1_plan = _make_plan(run1_dir)
+    write_train_run(run1_plan)
+    _prepare_smoke_data_for_plan(run1_plan)
+    shared_data = {split: str(run1_plan["data"][split]["path"]) for split in ("train", "valid")}
+
+    run2_dir = out_path / "lora_run2"
+    run2_plan = _make_plan(run2_dir, shared_data=shared_data)
+    write_train_run(run2_plan)
+
+    run1_cfg = yaml.safe_load((run1_dir / "train-config.yaml").read_text(encoding="utf-8"))
+    run2_cfg = yaml.safe_load((run2_dir / "train-config.yaml").read_text(encoding="utf-8"))
+    config_audit = diff_configs(run1_cfg, run2_cfg, user_keys=lora_ref["user_keys"])
+
+    def _collect_data_digests() -> dict[str, str]:
+        return {
+            split: sha256_file(str(Path(shared_data[split]) / "data.nc"))
+            for split in ("train", "valid")
+        }
+
+    initial_data_digests = _collect_data_digests()
+    git_shim_probe = dict(os.environ)
+    uses_git_stub = _ensure_git_on_path(out_path, git_shim_probe)
+    env_shims: list[str] = ["git-unavailable-stub-exit-128"] if uses_git_stub else []
+
+    def _live_runner(arm_name: str, det_env: dict[str, str], ctx: dict[str, Any]) -> dict[str, Any]:
+        rep = ctx.get("repeat")
+        if rep is None:
+            arm_dir = run1_dir if arm_name == "lora_run1" else run2_dir
+        else:
+            arm_dir = out_path / f"repeat-{rep}" / arm_name
+            rep_plan = _make_plan(arm_dir, shared_data=shared_data)
+            write_train_run(rep_plan)
+        (arm_dir / "train-state").mkdir(parents=True, exist_ok=True)
+
+        run_env = dict(det_env)
+        for dk in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT", "FME_USE_SRUN", "PYTHONPATH"):
+            run_env.pop(dk, None)
+        run_env["PYTHONNOUSERSITE"] = "1"
+        _ensure_git_on_path(out_path, run_env)
+        _trim_cuda_visible_devices(run_env, gpus)
+        cmd = [sys.executable, "-B", "-P", "-s", "-m", "aimip.train_exec", str(arm_dir / "train-config.yaml")]
+        _run_subprocess_checked(
+            cmd,
+            cwd=str(arm_dir),
+            env=run_env,
+            log_file=arm_dir / f"parity-{arm_name}-console.log",
+            label=f"{model} {arm_name} (--lora {lora})",
+        )
+        if _collect_data_digests() != initial_data_digests:
+            raise ExecutionError(f"{model}: shared synthetic data changed during {arm_name}.")
+        init_doc = json.loads((arm_dir / "train-state" / "smoke-initial.json").read_text(encoding="utf-8"))
+        frozen_init = init_doc.get("frozen") or {}
+        if not frozen_init:
+            raise ExecutionError(f"{model} (--lora {lora}): {arm_name} recorded no frozen base parameters.")
+        arm_losses, arm_batch_times = _parse_fme_smoke_updates(arm_dir / "train" / "out.log", updates)
+        return {
+            "initial": init_doc["trainable"],
+            "frozen_initial": frozen_init,
+            "layout_canonicalized": list(init_doc.get("layout_canonicalized") or []),
+            "determinism_flags": init_doc.get("determinism_flags"),
+            "runtime": init_doc.get("runtime"),
+            "losses": arm_losses,
+            "batch_times": arm_batch_times,
+            "require_batch_times": True,
+            "ckpt_path": str(arm_dir / "train" / "training_checkpoints" / "ckpt.tar"),
+            "ckpt_kind": "fme",
+            "python": sys.executable,
+        }
+
+    meta = {
+        "shared_data_sha256": initial_data_digests,
+        "environment_shims": env_shims,
     }
     return _live_runner, config_audit, meta
 
@@ -7213,9 +8464,14 @@ def run_parity(
     model_ref = get_train_reference(model, path=references_path)
     machine_label = _detect_machine_label(machine)
 
-    if not lora and model_ref["status"] == "no-public-trainer":
+    if not lora and model_ref["status"] == "no-public-recipe":
         raise ConfigError(
-            f"{model}: no public authors' trainer registered ({model_ref.get('notes') or 'no-public-trainer'}).",
+            f"{model}: no public authors' training recipe registered ({model_ref.get('notes') or 'no-public-recipe'}).",
+            field="model",
+        )
+    if not lora and model_ref["status"] == "refused":
+        raise ConfigError(
+            f"{model}: training is refused ({model_ref.get('notes') or 'refused'}).",
             field="model",
         )
 
@@ -7305,7 +8561,31 @@ def run_parity(
     out_path.mkdir(parents=True, exist_ok=True)
 
     if arm_runner is None:
-        if not lora and model in ("archesweather", "archesweathergen"):
+        if lora:
+            arm_runner, live_audit, live_meta = _build_lora_live_runner(
+                model,
+                lora=lora,
+                updates=int(updates),
+                gpus=int(gpus),
+                seed=int(seed),
+                out_path=out_path,
+                lora_ref=ref,
+                train_site=train_site,
+            )
+            config_audit = live_audit
+            plan_doc["config_audit"] = config_audit
+            plan_doc.update(
+                {
+                    "shared_data_sha256": live_meta["shared_data_sha256"],
+                    "environment_shims": live_meta.get("environment_shims", []),
+                }
+            )
+            if config_audit["counts"]["x"] > 0:
+                bad_keys = [r["key"] for r in config_audit["unexplained"][:6]]
+                raise ExecutionError(
+                    f"Unexplained config differences before launching LoRA parity runs for {model}: {bad_keys}"
+                )
+        elif not lora and model in ("archesweather", "archesweathergen"):
             arm_runner, live_audit, live_meta = _build_geoarches_live_runner(
                 model,
                 updates=int(updates),
@@ -7393,6 +8673,7 @@ def run_parity(
                     "staged_config_patch": live_meta["staged_config_patch"],
                     "provenance": live_meta["provenance"],
                     "pin_label": live_meta["pin_label"],
+                    "environment_shims": live_meta.get("environment_shims", []),
                 }
             )
             if live_meta.get("author_source_verification") is not None:
@@ -7520,9 +8801,15 @@ def run_parity(
                     "author_config": live_meta["author_config"],
                     "verified_author_config_sha256": live_meta["verified_author_config_sha256"],
                     "shared_data_sha256": live_meta["shared_data_sha256"],
+                    "md_parity_epochs": live_meta["md_parity_epochs"],
+                    "md_parity_batches_per_epoch": live_meta["md_parity_batches_per_epoch"],
+                    "denoise_epoch_covered": live_meta["denoise_epoch_covered"],
                     "environment_shims": live_meta.get("environment_shims", []),
                 }
             )
+            if live_meta.get("effective_updates"):
+                updates = int(live_meta["effective_updates"])
+                plan_doc["updates"] = updates
             if config_audit["counts"]["x"] > 0:
                 bad_keys = [r["key"] for r in config_audit["unexplained"][:6]]
                 raise ExecutionError(

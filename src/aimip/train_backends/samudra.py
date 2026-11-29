@@ -254,9 +254,7 @@ def resolve_samudra24_python(
     *,
     code_dir: str | None = None,
 ) -> str:
-    """Resolve the Python executable for the 2024 Samudra venv (`venv-samudra24`), falling back to `emu_python()`."""
-    from ..emu import emu_python
-
+    """Resolve the Python executable for the 2024 Samudra venv (`venv-samudra24`), refusing to fall back to `venv-emu`."""
     candidates: list[str] = []
     env_py = (os.environ.get("AIMIP_SAMUDRA24_PYTHON") or "").strip()
     if env_py:
@@ -275,7 +273,12 @@ def resolve_samudra24_python(
     for cand in candidates:
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
-    return emu_python()
+    raise ExecutionError(
+        "Samudra-2024 training venv (`venv-samudra24`) not found; refusing to fall back to `venv-emu` "
+        "(which lacks `wandb`, `hydra-submitit-launcher`, and `torch==2.12.*`). "
+        "Build it on a connected node with `bash install/train-samudra24.sh --data-dir $AIMIP_DATA` "
+        "or set `AIMIP_SAMUDRA24_PYTHON=/path/to/venv-samudra24/bin/python`."
+    )
 
 
 def load_verified_samudra24_configs(code_dir: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -733,12 +736,8 @@ def plan_extra(spec, init_mode, opts):
 
 
 def trainer_argv(plan, segment):
-    from ..emu import emu_python
-
     py = resolve_samudra24_python(plan.get("backend_extra"))
     cfg_path = os.path.join(plan["run_dir"], CONFIG_FILE)
-    if os.path.abspath(py) == os.path.abspath(emu_python()):
-        return [py, "-I", "-B", "-m", "aimip.train_backends.samudra", cfg_path], {}
     aimip_src = str(Path(__file__).resolve().parents[2])
     return [py, "-B", "-s", "-m", "aimip.train_backends.samudra", cfg_path], {
         "PYTHONPATH": aimip_src,
@@ -1042,11 +1041,16 @@ def _train_2024(plan: dict[str, Any], *, code_dir: str, zarr24_dir: str, zarr_me
 
     progress = {"epoch": 0, "num_batches_seen": 0, "current_epoch_num_batches_seen": 0, "samudra_epoch": init_epoch}
     best = {"loss": math.inf}
-    every = int(s.get("checkpoint_every_n_batches") or 0)
 
     class _AimipSamudra24Trainer(AuthorsTrainer):  # type: ignore[valid-type,misc]
         """Thin subclass of `M2LInES/Samudra@85474ae6` `src/train_3D.py:Trainer` adding only atomic
-        restart-by-rename, per-step `out.log` logging, segment capping, and SIGTERM hooks."""
+        epoch-boundary restart-by-rename, per-step `out.log` logging, segment capping, and SIGTERM hooks.
+
+        Authors' `src/train_3D.py:Trainer` checkpoints at epoch boundaries only (`save_checkpoint(epoch)` at
+        the end of each epoch) and resumes from `ckpt['epoch'] + 1`. To keep counters, RNG, and DistributedSampler
+        data order identical to the authors' trainer, mid-epoch signals stop without overwriting `ckpt.tar`, so
+        resume restarts the interrupted epoch cleanly from batch 0 of the last completed epoch boundary.
+        """
 
         def _aimip_trainable_names(self) -> list[str]:
             return [n for n, p in self.model.module.named_parameters() if p.requires_grad]
@@ -1071,7 +1075,6 @@ def _train_2024(plan: dict[str, Any], *, code_dir: str, zarr24_dir: str, zarr_me
             # Patch the exact MetricLogger class bound in src/train_3D.py (imported as utils.train_utils.MetricLogger).
             orig_update = _sam_train_3d.MetricLogger.update
             iters = len(self.train_loader)
-            owner = self
 
             def _observed_update(ml_self: Any, n: int = 1, **kw: Any) -> None:
                 orig_update(ml_self, n=n, **kw)
@@ -1084,10 +1087,12 @@ def _train_2024(plan: dict[str, Any], *, code_dir: str, zarr24_dir: str, zarr_me
                     progress["current_epoch_num_batches_seen"] += 1
                     log(f"Step {step_num}: loss={repr(val)}")
                     last_of_epoch = progress["current_epoch_num_batches_seen"] >= iters
-                    if not last_of_epoch and (stop["requested"] or (every and step_num % every == 0)):
-                        _atomic_torch_save(owner._aimip_payload(), restart)
                     if stop["requested"] and not last_of_epoch:
-                        log(f"Stopped on signal after update {step_num}; restart file written.")
+                        log(
+                            f"Stopped on signal mid-epoch after update {step_num}; authors' Samudra Trainer "
+                            "checkpoints at epoch boundaries only, so resume restarts this epoch from the "
+                            "last completed epoch boundary."
+                        )
                         raise _GracefulStop()
 
             _sam_train_3d.MetricLogger.update = _observed_update
@@ -1115,6 +1120,11 @@ def _train_2024(plan: dict[str, Any], *, code_dir: str, zarr24_dir: str, zarr_me
             saved = torch.load(restart, map_location="cpu", weights_only=True)
             if saved.get("format") != FORMAT or saved.get("plan_digest") != plan["digest"]:
                 raise ExecutionError("OM4 restart belongs to another training plan.")
+            if int(saved.get("current_epoch_num_batches_seen", 0)) != 0:
+                raise ExecutionError(
+                    "OM4 restart contains a partial mid-epoch state; authors' Samudra Trainer resumes at "
+                    "epoch boundaries only (current_epoch_num_batches_seen must be 0)."
+                )
             trainer.model.module.load_state_dict(saved["model"], strict=True)
             trainer.optimizer.load_state_dict(saved["optimization"])
             for st in trainer.optimizer.state.values():
@@ -1126,7 +1136,7 @@ def _train_2024(plan: dict[str, Any], *, code_dir: str, zarr24_dir: str, zarr_me
             progress["epoch"] = int(saved["epoch"])
             progress["samudra_epoch"] = int(saved.get("samudra_epoch", init_epoch + progress["epoch"]))
             progress["num_batches_seen"] = int(saved["num_batches_seen"])
-            progress["current_epoch_num_batches_seen"] = int(saved["current_epoch_num_batches_seen"])
+            progress["current_epoch_num_batches_seen"] = 0
             best["loss"] = float(saved["best_validation_loss"])
             trainer.start_epoch = progress["samudra_epoch"] + 1
             if isinstance(saved.get("rng"), dict):
@@ -1134,7 +1144,7 @@ def _train_2024(plan: dict[str, Any], *, code_dir: str, zarr24_dir: str, zarr_me
                 if len(saved["rng"]["cuda"]) == torch.cuda.device_count():
                     torch.cuda.set_rng_state_all(saved["rng"]["cuda"])
             del saved
-            log(f"Resumed at update {progress['num_batches_seen']} (epoch {progress['epoch']}).")
+            log(f"Resumed at update {progress['num_batches_seen']} (epoch {progress['epoch']}, samudra_epoch={trainer.start_epoch}).")
         else:
             checked = 0
             if init_state_ref is not None:
@@ -1202,10 +1212,19 @@ def _train_2024(plan: dict[str, Any], *, code_dir: str, zarr24_dir: str, zarr_me
     return 0
 
 
-def _train(plan):
-    import numpy as np
-    import torch
+_SAMUDRA24_SETUP_HINT = (
+    "Samudra-OM4 requires the authors' 2024 trainer (`M2LInES/Samudra@85474ae6`, `src/train_3D.py:Trainer`) "
+    "and refuses to fall back to a non-author training loop. Complete setup:\n"
+    "  1. Fetch the pinned source tree: `aimip train parity samudra-om4 --fetch-reference` "
+    "(or set `AIMIP_SAMUDRA_CODE`).\n"
+    "  2. Build the 2024 training venv: `bash install/train-samudra24.sh --data-dir $AIMIP_DATA` "
+    "(or set `AIMIP_SAMUDRA24_PYTHON`).\n"
+    f"  3. Point `AIMIP_SAMUDRA_DATA_DIR` at a 2024 Zarr directory containing {ZARR24_DATA_NAME}, "
+    f"{ZARR24_MEANS_NAME}, {ZARR24_STDS_NAME}, {ZARR24_WET_NAME}, and {ZARR24_GRID_NAME}."
+)
 
+
+def _train(plan):
     if plan["backend"] != "samudra" or plan["model"] != "samudra-om4":
         raise ConfigError("Expected a Samudra-OM4 training plan.")
 
@@ -1215,129 +1234,25 @@ def _train(plan):
     zarr_meta: dict[str, Any] = {}
     if zarr_meta_path.is_file():
         zarr_meta = json.loads(zarr_meta_path.read_text(encoding="utf-8"))
-    zarr24_dir = (os.environ.get("AIMIP_SAMUDRA_DATA_DIR") or "").strip() or str(zarr_meta.get("zarr24_dir") or "").strip()
+    zarr24_dir = (
+        (os.environ.get("AIMIP_SAMUDRA_DATA_DIR") or "").strip()
+        or str(zarr_meta.get("zarr24_dir") or "").strip()
+        or str(extra.get("samudra_data_dir") or "").strip()
+    )
     code_dir = resolve_samudra24_code_dir(extra, required=False)
-    if code_dir is not None and zarr24_dir and is_valid_samudra24_data_dir(zarr24_dir):
-        return _train_2024(plan, code_dir=code_dir, zarr24_dir=zarr24_dir, zarr_meta=zarr_meta)
-    if (os.environ.get("AIMIP_SAMUDRA_CODE") or "").strip() or extra.get("samudra_code_dir"):
-        code_req = resolve_samudra24_code_dir(extra, required=True)
-        assert code_req is not None
-        if not zarr24_dir or not is_valid_samudra24_data_dir(zarr24_dir):
-            raise ConfigError(
-                f"Samudra-2024 Zarr data dir missing or incomplete: {zarr24_dir!r} "
-                f"(expected {ZARR24_DATA_NAME}, {ZARR24_MEANS_NAME}, {ZARR24_STDS_NAME}, {ZARR24_WET_NAME}, {ZARR24_GRID_NAME})."
-            )
-        return _train_2024(plan, code_dir=code_req, zarr24_dir=zarr24_dir, zarr_meta=zarr_meta)
-    device = torch.device("cuda:0")
-    root = Path(plan["run_dir"])
-    exp = root / EXPERIMENT_SUBDIR
-    ckdir = exp / "training_checkpoints"
-    ckdir.mkdir(parents=True, exist_ok=True)
-    restart = ckdir / "ckpt.tar"
-    s = plan["schedule"]
-    batch, steps = s["batch_size"], s["n_forward_steps"]
-    torch.manual_seed(s["seed"])
-    stop = False
-
-    def request_stop(signum, frame):
-        nonlocal stop
-        stop = True
-
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
-
-    def log(line):
-        with open(exp / "out.log", "a", encoding="utf-8") as out:
-            print(line, file=out)
-        print(line, flush=True)
-
-    with _trajectory(plan["data"]["train"]) as (train, mask), _trajectory(plan["data"]["valid"]) as (valid, valid_mask):
-        if not np.array_equal(mask, valid_mask):
-            raise ConfigError("OM4 train and validation wet masks differ.")
-        n_train = len(train.dimensions["time"]) - steps - 1
-        # Upstream validation calls forward_once, which predicts one pair of states.
-        extra = plan["backend_extra"]
-        validation_steps = extra.get("validation_forward_steps", steps)
-        n_valid = len(valid.dimensions["time"]) - validation_steps - 1
-        available = n_train // batch if extra.get("train_drop_last") else math.ceil(n_train / batch)
-        batches = s["batches_per_epoch"] or available
-        if min(n_train, n_valid, batches) < 1 or batches > available:
-            raise ConfigError("Insufficient five-day OM4 windows for the requested training or validation.")
-        model = _construct(mask, device)
-        names = [name for name, p in model.named_parameters() if p.requires_grad]
-        optimizer = torch.optim.Adam(model.parameters(), lr=s["lr"])
-        epoch = update = in_epoch = 0
-        best = math.inf
-        if restart.exists():
-            saved = torch.load(restart, map_location="cpu", weights_only=True)
-            if saved.get("format") != FORMAT or saved["plan_digest"] != plan["digest"]:
-                raise ExecutionError("OM4 restart belongs to another training plan.")
-            model.load_state_dict(saved["model"], strict=True)
-            optimizer.load_state_dict(saved["optimization"])
-            epoch, update, in_epoch = (saved[k] for k in ("epoch", "num_batches_seen", "current_epoch_num_batches_seen"))
-            best = saved["best_validation_loss"]
-            del saved
-            log(f"Resumed at update {update} (epoch {epoch}, batches in epoch {in_epoch}).")
-        else:
-            checked = 0
-            if plan["init"]["mode"] == "checkpoint":
-                checked = _load_model(model, plan["init"]["checkpoint_path"], plan["init"]["checkpoint_sha256"])
-            if plan["smoke"]:
-                initial = {n: _digest(p) for n, p in model.named_parameters() if p.requires_grad}
-                _write_json(root / STATE_DIR / "smoke-initial.json",
-                            {"trainable": initial, "base_parameters_checked": len(initial) if checked else 0,
-                             "state_tensors_verified": checked,
-                             "initial_checkpoint_sha256": plan["init"]["checkpoint_sha256"] if checked else None})
-            log(f"OM4 initial state verified: {checked} parameter and buffer tensors; {len(names)} trainable.")
-
-        def save(path):
-            _atomic_torch_save({"format": FORMAT, "plan_digest": plan["digest"], "epoch": epoch,
-                                "num_batches_seen": update, "current_epoch_num_batches_seen": in_epoch,
-                                "model": model.state_dict(), "optimization": optimizer.state_dict(),
-                                "trainable_names": names, "best_validation_loss": best}, path)
-
-        until = min(epoch + s["segment_epochs"], s["epochs"])
-        while epoch < until:
-            order = np.random.default_rng([s["seed"], epoch]).permutation(n_train)
-            model.train()
-            for i in range(in_epoch, batches):
-                starts = order[i * batch:(i + 1) * batch].tolist()
-                optimizer.zero_grad(set_to_none=True)
-                loss = _window(model, train, mask, starts, steps, device, score=True)
-                value = loss.item()
-                if not math.isfinite(value):
-                    raise ExecutionError(f"Nonfinite OM4 loss at update {update + 1}.")
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
-                optimizer.step()
-                update += 1
-                in_epoch += 1
-                log(f"Step {update}: loss={value:.8g}")
-                every = s["checkpoint_every_n_batches"]
-                if in_epoch < batches and (stop or (every and update % every == 0)):
-                    save(restart)
-                    if stop:
-                        return 0
-
-            model.eval()
-            with torch.no_grad():
-                total = 0.0
-                for i in range(0, n_valid, batch):
-                    starts = range(i, min(i + batch, n_valid))
-                    total += len(starts) * _window(model, valid, mask, starts, validation_steps, device, score=True).item()
-            validation = total / n_valid
-            if not math.isfinite(validation):
-                raise ExecutionError("OM4 validation loss is nonfinite.")
-            epoch += 1
-            in_epoch = 0
-            if validation < best:
-                best = validation
-                save(ckdir / "best_ckpt.tar")
-            save(restart)
-            log(f"Epoch {epoch}: validation loss={validation:.8g}")
-            if stop:
-                break
-    return 0
+    if code_dir is None:
+        raise ConfigError(
+            f"Pinned {SAMUDRA24_CODE_REPO}@{SAMUDRA24_CODE_COMMIT[:8]} source tree not found.\n"
+            f"{_SAMUDRA24_SETUP_HINT}"
+        )
+    if not zarr24_dir or not is_valid_samudra24_data_dir(zarr24_dir):
+        raise ConfigError(
+            f"Samudra-2024 Zarr data dir missing or incomplete: {zarr24_dir!r} "
+            f"(expected {ZARR24_DATA_NAME}, {ZARR24_MEANS_NAME}, {ZARR24_STDS_NAME}, "
+            f"{ZARR24_WET_NAME}, {ZARR24_GRID_NAME}).\n"
+            f"{_SAMUDRA24_SETUP_HINT}"
+        )
+    return _train_2024(plan, code_dir=code_dir, zarr24_dir=zarr24_dir, zarr_meta=zarr_meta)
 
 
 def fingerprint(ckpt_path):

@@ -549,21 +549,6 @@ def _build_credit_child_env(base_env: Any, *, code_dir: str) -> dict[str, str]:
     return env
 
 
-def _build_camulator_optimizer(params: Any, conf: dict[str, Any], *, lr: float) -> Any:
-    """Build CAMulator's AdamW with explicit configured weight_decay (CREDIT camulator_config.yml:197-201)."""
-    import torch
-
-    trainer_cfg = conf.get("trainer") if isinstance(conf, dict) else None
-    wd_raw = trainer_cfg.get("weight_decay", 0.0) if isinstance(trainer_cfg, dict) else 0.0
-    weight_decay = float(wd_raw) if wd_raw is not None else 0.0
-    return torch.optim.AdamW(
-        params,
-        lr=float(lr),
-        betas=(0.9, 0.95),
-        weight_decay=weight_decay,
-    )
-
-
 def write_synthetic(plan: dict[str, Any], out_dir: str) -> dict[str, Any]:
     """Write tier-1 native CREDIT NetCDFs (`synthetic_1980.nc`, `synthetic_2013.nc`) around the verified CAMulator IC."""
     with _quiet_git_python():

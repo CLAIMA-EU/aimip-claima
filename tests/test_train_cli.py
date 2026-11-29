@@ -585,3 +585,22 @@ def test_train_smoke_new_lora_cli_accepts_stochastic_and_refuses_deterministic(
     assert rc_bad == 2
     assert "no native LoRA" in capsys.readouterr().err
     assert not bad_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("verdict", "rc_expected", "ok_expected"),
+    [("bit-identical", 0, True), ("within-noise", 0, True), ("failed", 1, False), ("unaudited", 1, False)],
+)
+def test_parity_json_exit_status_follows_verdict(monkeypatch, capsys, verdict, rc_expected, ok_expected):
+    """`aimip train parity --json` must not report success for a comparison that did not pass."""
+    import aimip.train_parity as train_parity_mod
+
+    def fake_run_parity(model, **kwargs):
+        return {"model": model, "verdict": verdict, "reason": "test", "table_row": "| row |", "parity_json": "p.json"}
+
+    monkeypatch.setattr(train_parity_mod, "run_parity", fake_run_parity)
+    rc = main(["train", "parity", "ace2s", "--json"])
+    assert rc == rc_expected
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["ok"] is ok_expected
+    assert doc["result"]["verdict"] == verdict

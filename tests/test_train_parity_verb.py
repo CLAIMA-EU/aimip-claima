@@ -98,7 +98,7 @@ def test_train_references_registry_pins_leaf_keys_and_no_hand_set_verdicts(tmp_p
     for name, entry in refs.items():
         assert entry["status"] in train_parity.STATIC_REGISTRY_STATUSES
         if name != "lora":
-            assert entry["status"] in ("not-yet", "no-public-trainer")
+            assert entry["status"] in ("not-yet", "no-public-recipe", "refused")
         assert entry["user_keys"], f"{name} must declare leaf user_keys"
 
     # Staged & reviewed 40-hex pins + archive hashes.
@@ -113,9 +113,10 @@ def test_train_references_registry_pins_leaf_keys_and_no_hand_set_verdicts(tmp_p
     assert refs["cbottle-3d"]["source"]["ref"] == "f0f519987589cc0b368ab892a1adfb2fb30a5587"
     assert refs["cbottle-3d"]["source"]["archive_sha256"] is not None
 
-    # DLESyM models are 'not-yet' with real public trainer repos.
-    assert refs["dlesym-v1.0"]["status"] == "no-public-trainer"
-    assert refs["dlesym-v1.1"]["status"] == "not-yet"
+    # DLESyM v1.0 has no published release recipe (aimip loop); v1.1 is refused; v0 models are pinned.
+    assert refs["dlesym-v1.0"]["status"] == "no-public-recipe"
+    assert "aimip loop" in str(refs["dlesym-v1.0"]["entry"])
+    assert refs["dlesym-v1.1"]["status"] == "refused"
     for m in ("dlesym-v1.0", "dlesym-v1.1"):
         assert refs[m]["source"]["repo"] == "NVIDIA/physicsnemo"
         assert refs[m]["source"]["ref"].startswith("1dacf8d6")
@@ -168,7 +169,7 @@ def test_train_references_registry_pins_leaf_keys_and_no_hand_set_verdicts(tmp_p
         train_parity.load_train_references(bad_status)
 
 
-def test_no_public_trainer_model_is_refused(tmp_path):
+def test_no_public_recipe_and_refused_models_are_refused(tmp_path):
     custom_reg = tmp_path / "refs.json"
     custom_reg.write_text(
         json.dumps(
@@ -180,15 +181,24 @@ def test_no_public_trainer_model_is_refused(tmp_path):
                         "config": {"path": None, "sha256": None},
                         "entry": None,
                         "user_keys": [],
-                        "status": "no-public-trainer",
-                    }
+                        "status": "no-public-recipe",
+                    },
+                    "refused-model": {
+                        "source": {"repo": "org/closed", "ref": "none", "archive_sha256": None},
+                        "config": {"path": None, "sha256": None},
+                        "entry": "refused",
+                        "user_keys": [],
+                        "status": "refused",
+                    },
                 },
             }
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ConfigError, match="no public authors' trainer"):
+    with pytest.raises(ConfigError, match="no public authors' training recipe"):
         train_parity.run_parity("closed-model", out_dir=tmp_path, plan_only=True, references_path=custom_reg)
+    with pytest.raises(ConfigError, match="training is refused"):
+        train_parity.run_parity("refused-model", out_dir=tmp_path, plan_only=True, references_path=custom_reg)
 
 
 def test_exact_leaf_matching_never_accepts_subtrees_or_precision(tmp_path):
@@ -245,8 +255,8 @@ def test_missing_audit_gives_unaudited_never_bit_identical(tmp_path):
 
 
 def test_null_archive_or_config_hash_fails_closed(tmp_path):
-    """null archive_sha256, null config.sha256, or non-40-hex commit fails closed before live run."""
-    with pytest.raises(ValidationError, match="archive_sha256|config.sha256|40-hex"):
+    """null archive_sha256, null config.sha256, refused models, or non-40-hex commit fail closed before live run."""
+    with pytest.raises(ConfigError, match="training is refused"):
         train_parity.run_parity("dlesym-v1.1", updates=2, out_dir=tmp_path / "d1", machine="test-a100")
 
     bad_ref_reg = tmp_path / "bad_ref.json"
@@ -255,18 +265,29 @@ def test_null_archive_or_config_hash_fails_closed(tmp_path):
             {
                 "schema": train_parity.REFERENCES_SCHEMA,
                 "models": {
+                    "null-archive-model": {
+                        "source": {"repo": "org/repo", "ref": "a" * 40, "archive_sha256": None},
+                        "config": {"path": "cfg.yaml", "sha256": "b" * 64},
+                        "entry": "python train.py",
+                        "user_keys": ["exp_dir"],
+                        "status": "not-yet",
+                    },
                     "short-ref-model": {
                         "source": {"repo": "org/repo", "ref": "deadbeef", "archive_sha256": "a" * 64},
                         "config": {"path": "cfg.yaml", "sha256": "b" * 64},
                         "entry": "python train.py",
                         "user_keys": ["exp_dir"],
                         "status": "not-yet",
-                    }
+                    },
                 },
             }
         ),
         encoding="utf-8",
     )
+    with pytest.raises(ValidationError, match="archive_sha256"):
+        train_parity.run_parity(
+            "null-archive-model", updates=2, out_dir=tmp_path / "n1", machine="test-a100", references_path=bad_ref_reg
+        )
     with pytest.raises(ValidationError, match="40-hex"):
         train_parity.run_parity(
             "short-ref-model", updates=2, out_dir=tmp_path / "h1", machine="test-a100", references_path=bad_ref_reg
@@ -274,7 +295,7 @@ def test_null_archive_or_config_hash_fails_closed(tmp_path):
 
     dummy_cfg = tmp_path / "cfg.yaml"
     dummy_cfg.write_text("x: 1\n", encoding="utf-8")
-    with pytest.raises(ConfigError, match="no public authors' trainer"):
+    with pytest.raises(ConfigError, match="no public authors' training recipe"):
         train_parity.run_parity("ace2-eamv3", author_config=str(dummy_cfg), plan_only=True)
     shipped = json.loads((Path(train_parity.__file__).with_name("train_references.json")).read_text(encoding="utf-8"))
     null_cfg = dict(shipped["models"]["ace2-eamv3"], status="not-yet")
@@ -718,7 +739,7 @@ def test_geoarches_author_overrides_audit_against_defaults_and_readback(tmp_path
 
 
 def test_prepare_smoke_data_dispatches_to_backend_smoke_data_not_ace(tmp_path, monkeypatch):
-    """Supervisor (1): non-fme parity plans (geoarches) must invoke backend --smoke-data, never fme generate_synthetic_data."""
+    """Non-fme parity plans (geoarches) must invoke backend --smoke-data, never fme generate_synthetic_data."""
     import aimip.train_exec as te
 
     fme_called: list[str] = []
@@ -810,7 +831,7 @@ def test_git_unavailable_shim_and_live_audit_precedence(tmp_path, monkeypatch):
 
 
 def test_ace_parity_honours_explicit_author_flags_and_fetch_train_reference(tmp_path):
-    """Supervisor (2): explicit --author-source/--author-config are honoured, and fetch_train_reference verifies sha256 & unpacks."""
+    """Explicit --author-source/--author-config are honoured, and fetch_train_reference verifies sha256 & unpacks."""
     import io
     import tarfile
 
@@ -874,13 +895,65 @@ def test_ace_parity_honours_explicit_author_flags_and_fetch_train_reference(tmp_
     assert src_exp == Path(receipt["source_dir"]).resolve()
     assert cfg_exp == explicit_cfg.resolve()
 
-    # Tampered archive SHA-256 is refused.
+    # Tampered archive SHA-256 is refused and names the fetched URL.
     bad_arch = tmp_path / "tampered.tar.gz"
     bad_arch.write_bytes(b"corrupt")
-    with pytest.raises(ValidationError, match="archive SHA-256 mismatch"):
+    with pytest.raises(ValidationError, match=r"archive SHA-256 mismatch.*https://github\.com/ai2cm/ace/archive/"):
         train_parity.fetch_train_reference(
             "ace2-era5", data_dir=data_root, archive_path=bad_arch, references_path=custom_reg
         )
+
+    # _safe_extract_tar_gz accepts relative in-tree symlinks, and refuses escaping/absolute symlinks, hardlinks, devices.
+    sym_ok_arch = tmp_path / "sym-ok.tar.gz"
+    with tarfile.open(sym_ok_arch, "w:gz") as tf:
+        ti_real = tarfile.TarInfo("repo-pin/applications/train.py")
+        body = b"print('ok')\n"
+        ti_real.size = len(body)
+        tf.addfile(ti_real, io.BytesIO(body))
+        ti_link = tarfile.TarInfo("repo-pin/credit/applications/train.py")
+        ti_link.type = tarfile.SYMTYPE
+        ti_link.linkname = "../../applications/train.py"
+        tf.addfile(ti_link)
+    unpacked_ok = train_parity._safe_extract_tar_gz(sym_ok_arch, tmp_path / "unpack-ok")
+    link_on_disk = unpacked_ok / "credit" / "applications" / "train.py"
+    assert link_on_disk.is_symlink()
+    assert link_on_disk.read_bytes() == body
+    assert train_parity._hash_source_tree(unpacked_ok)
+
+    sym_esc_arch = tmp_path / "sym-esc.tar.gz"
+    with tarfile.open(sym_esc_arch, "w:gz") as tf:
+        ti_link = tarfile.TarInfo("repo-pin/sub/evil")
+        ti_link.type = tarfile.SYMTYPE
+        ti_link.linkname = "../../etc/passwd"
+        tf.addfile(ti_link)
+    with pytest.raises(ValidationError, match="escaping symlink"):
+        train_parity._safe_extract_tar_gz(sym_esc_arch, tmp_path / "unpack-esc")
+
+    sym_abs_arch = tmp_path / "sym-abs.tar.gz"
+    with tarfile.open(sym_abs_arch, "w:gz") as tf:
+        ti_link = tarfile.TarInfo("repo-pin/sub/abslink")
+        ti_link.type = tarfile.SYMTYPE
+        ti_link.linkname = "/etc/passwd"
+        tf.addfile(ti_link)
+    with pytest.raises(ValidationError, match="absolute symlink"):
+        train_parity._safe_extract_tar_gz(sym_abs_arch, tmp_path / "unpack-abs")
+
+    lnk_arch = tmp_path / "hardlink.tar.gz"
+    with tarfile.open(lnk_arch, "w:gz") as tf:
+        ti_lnk = tarfile.TarInfo("repo-pin/hlink")
+        ti_lnk.type = tarfile.LNKTYPE
+        ti_lnk.linkname = "../../etc/passwd"
+        tf.addfile(ti_lnk)
+    with pytest.raises(ValidationError, match="Refusing hardlink"):
+        train_parity._safe_extract_tar_gz(lnk_arch, tmp_path / "unpack-lnk")
+
+    dev_arch = tmp_path / "dev.tar.gz"
+    with tarfile.open(dev_arch, "w:gz") as tf:
+        ti_dev = tarfile.TarInfo("repo-pin/null")
+        ti_dev.type = tarfile.CHRTYPE
+        tf.addfile(ti_dev)
+    with pytest.raises(ValidationError, match="device/special"):
+        train_parity._safe_extract_tar_gz(dev_arch, tmp_path / "unpack-dev")
 
     # train_exec._fme_rank honors AIMIP_PARITY_DETERMINISTIC and records determinism_flags.
     import inspect
@@ -892,7 +965,7 @@ def test_ace_parity_honours_explicit_author_flags_and_fetch_train_reference(tmp_
 
 
 def test_fme_observer_wrapper_is_signature_agnostic_across_call_shapes(tmp_path, caplog):
-    """Supervisor (ace2-era5 29330199): observer passes through positional, keyword, NullOptimization, and omitted optimization."""
+    """Observer passes through positional, keyword, NullOptimization, and omitted optimization call shapes."""
     import logging
     from types import ModuleType, SimpleNamespace
 
@@ -974,7 +1047,7 @@ def test_fme_observer_wrapper_is_signature_agnostic_across_call_shapes(tmp_path,
 
 
 def test_cudnn_lock_release_pin_and_author_geoarches_modelstore(tmp_path):
-    """Supervisor pv4 fixes: (1) cudnn.benchmark lock; (2) nested --out mkdir; (3) HiRO release-package pin; (4) AW-Gen own author modelstore."""
+    """Parity hardening: cuDNN benchmark lock, nested --out mkdir, HiRO release-package pin, and AW-Gen own author modelstore."""
     # (1) _lock_cudnn_determinism keeps benchmark=False & deterministic=True even if trainer flips them back.
     class _FakeCudnn:
         benchmark = True
@@ -1049,18 +1122,28 @@ def test_cudnn_lock_release_pin_and_author_geoarches_modelstore(tmp_path):
 
 
 def test_bit_identical_weights_verdict_registry_status_and_next_models(tmp_path):
-    """Supervisor 6fe5841: distinct bit-identical-weights verdict, registry status from measured verdict, and ace2-som/ace2-shield/samudrace-cm4."""
+    """Distinct bit-identical-weights verdict, registry status from measured verdict, and ace2-som/ace2-shield/samudrace-cm4 pins."""
     from aimip.train_backends import fme_coupled
 
-    # 1. ace2-era5 carries the source-proven reported_loss_diff_cause in train_references.json.
+    # 1. ace2-era5 has NO stale ~1e-7 reduction-order cause (measured parity gave loss diff 0).
     era5_ref = train_parity.get_train_reference("ace2-era5")
-    cause = era5_ref["reported_loss_diff_cause"]
-    assert train_parity._is_valid_loss_diff_cause(cause)
-    assert any("fme/core/loss.py:527-530" in s for s in cause["author_source_lines"])
-    assert any("fme/core/loss.py:52-75" in s for s in cause["aimip_source_lines"])
-    assert any("single_module.py:1661" in s for s in cause["aimip_source_lines"])
+    assert "reported_loss_diff_cause" not in era5_ref
 
-    # 2. Distinct verdict 'bit-identical-weights': weights + buffers identical, loss diff <= 1e-6 WITH source-named cause.
+    # 2. Generic 'bit-identical-weights' verdict path using a synthetic custom registry entry:
+    # weights + buffers identical, loss diff <= 1e-6 WITH a source-named cause.
+    cause = {
+        "summary": "Synthetic forward reduction-order diff <= 1e-6 with identical weights and buffers.",
+        "author_source_lines": ["author/loss.py:10 (reduction='mean')"],
+        "aimip_source_lines": ["aimip/loss.py:20 (unreduced .mean())"],
+    }
+    assert train_parity._is_valid_loss_diff_cause(cause)
+    custom_reg = tmp_path / "biw-refs.json"
+    custom_entry = dict(era5_ref)
+    custom_entry["reported_loss_diff_cause"] = cause
+    custom_reg.write_text(
+        json.dumps({"schema": train_parity.REFERENCES_SCHEMA, "models": {"synthetic-biw": custom_entry}}),
+        encoding="utf-8",
+    )
     a_cfg, o_cfg = _ok_cfg_pair()
 
     def _loss_ulp_runner(arm_name, env, ctx):
@@ -1069,13 +1152,14 @@ def test_bit_identical_weights_verdict_registry_status_and_next_models(tmp_path)
 
     out_biw = tmp_path / "biw"
     doc = train_parity.run_parity(
-        "ace2-era5",
+        "synthetic-biw",
         updates=2,
         out_dir=out_biw,
         machine="levante-a100-80gb",
         author_cfg_dict=a_cfg,
         aimip_cfg_dict=o_cfg,
         arm_runner=_loss_ulp_runner,
+        references_path=custom_reg,
     )
     assert doc["verdict"] == "bit-identical-weights"
     assert doc["bit_identical_final_weights"] is True
@@ -1088,10 +1172,10 @@ def test_bit_identical_weights_verdict_registry_status_and_next_models(tmp_path)
     assert train_parity.check_speedup_gate(doc, machine="levante-a100-80gb") is False
 
     # Registry status in list_train_references takes the measured verdict 'bit-identical-weights'.
-    listed = {r["model"]: r for r in train_parity.list_train_references(parity_dir=out_biw)}
-    assert listed["ace2-era5"]["status"] == "bit-identical-weights"
-    assert listed["ace2-era5"]["static_status"] == "not-yet"
-    assert listed["ace2-era5"]["measured"]["levante-a100-80gb"]["verdict"] == "bit-identical-weights"
+    listed = {r["model"]: r for r in train_parity.list_train_references(path=custom_reg, parity_dir=out_biw)}
+    assert listed["synthetic-biw"]["status"] == "bit-identical-weights"
+    assert listed["synthetic-biw"]["static_status"] == "not-yet"
+    assert listed["synthetic-biw"]["measured"]["levante-a100-80gb"]["verdict"] == "bit-identical-weights"
 
     # 3. Fail closed: WITHOUT source-named cause, identical weights + 1e-7 loss diff MUST still fail.
     audit = train_parity.diff_configs(a_cfg, o_cfg, user_keys=era5_ref["user_keys"])
@@ -1123,14 +1207,14 @@ def test_bit_identical_weights_verdict_registry_status_and_next_models(tmp_path)
     # 6. Provenance of ace2-som, ace2-shield, and samudrace-cm4: never fake mismatched 4ca6589b baselines.
     som_ref = train_parity.get_train_reference("ace2-som")
     assert som_ref["source"]["ref"] == "af79580d046e68f5271f4a297a56939952a5bcde"
-    assert som_ref["source"]["archive_sha256"] == "87f55d2770fae9cf185cad6215932656b4f2a8d683837d0e66eff28a482564ec"
+    assert som_ref["source"]["archive_sha256"] == "aefde161b79262605c24fc08519ff50160177b98fa6f4a46c542babf01f0618a"
     assert som_ref["config"]["path"] == "ACE2-SOM-experiments/base-config-multi-climate.yaml"
     assert som_ref["status"] == "not-yet"
     train_parity._require_pinned_reference_for_run("ace2-som", som_ref)
 
     shield_ref = train_parity.get_train_reference("ace2-shield")
     assert shield_ref["source"]["ref"] == "c8336903ecc6651fb304f36e19fda4a2b37e4aea"
-    assert shield_ref["source"]["archive_sha256"] == "5f28af87d3692b137aeed60552d5e6fdcaa4315f1159e8007e2f9889feeb2efe"
+    assert shield_ref["source"]["archive_sha256"] == "239f37dd90d7778852ab773a2201ab112d62f5138de78023f5ed98c022a1a305"
     assert shield_ref["config"]["path"] == "experiments/training-shield-amip/base-config.yaml"
     assert shield_ref["status"] == "not-yet"
     train_parity._require_pinned_reference_for_run("ace2-shield", shield_ref)
@@ -1138,7 +1222,7 @@ def test_bit_identical_weights_verdict_registry_status_and_next_models(tmp_path)
     cm4_ref = train_parity.get_train_reference("samudrace-cm4")
     assert cm4_ref["source"]["ref"] == "1beed63512e307ef4c66b579eedc940e196451a1"
     assert cm4_ref["config"]["path"] is None
-    assert cm4_ref["status"] == "no-public-trainer"
+    assert cm4_ref["status"] == "no-public-recipe"
 
     # Verify fme_coupled.configure emits the verified cm4-piControl finetune recipe.
     cfg = {
@@ -1729,7 +1813,7 @@ def test_fme_label_encoding_extra_key_and_cross_torch_honest_verdicts() -> None:
         machine="levante",
     )
 
-    # 2. Small cross-torch drift (1e-6) + 0.label_encoding -> within-noise with losses and causes reported.
+    # 2. Cross-torch drift (even 1e-6) MUST fail (never 'within-noise' without a measured nondet op + repeat spread).
     cmp_drift = train_parity.compare_parity_arms(
         {**_arm_payload(init_vals=[1.0], final_vals=[0.9 + 1e-6], losses=[0.5 + 1e-6, 0.4]), "runtime": rt_ours, "extra_state_dict_keys": label_meta},
         {**_arm_payload(init_vals=[1.0], final_vals=[0.9], losses=[0.5, 0.4]), "runtime": rt_auth},
@@ -1737,7 +1821,7 @@ def test_fme_label_encoding_extra_key_and_cross_torch_honest_verdicts() -> None:
         config_audit=audit,
         deterministic_mode=True,
     )
-    assert cmp_drift["verdict"] == "within-noise"
+    assert cmp_drift["verdict"] == "failed"
     assert len(cmp_drift["losses"]) == 2
     assert cmp_drift["extra_state_dict_keys"][0]["key"] == "0.label_encoding"
     assert "torch aimip=2.9.0 vs author=2.4.1+cu121" in cmp_drift["reason"]
@@ -2064,6 +2148,7 @@ def test_compare_parity_arms_reports_batch_times_equality_in_verdict_and_json():
     assert eq_res["batch_times"] == {
         "recorded": True,
         "equal": True,
+        "missing": False,
         "aimip": [t0, t1],
         "author": [t0, t1],
     }
@@ -2074,6 +2159,7 @@ def test_compare_parity_arms_reports_batch_times_equality_in_verdict_and_json():
 
     arm_b_perm = {**arm_b, "batch_times": [t1, t0]}
     neq_res = train_parity.compare_parity_arms(arm_a, arm_b_perm, updates=2, config_audit=audit)
+    assert neq_res["verdict"] == "failed"
     assert neq_res["batch_times"]["recorded"] is True
     assert neq_res["batch_times"]["equal"] is False
     assert [row["batch_time_equal"] for row in neq_res["losses"]] == [False, False]
@@ -2081,9 +2167,18 @@ def test_compare_parity_arms_reports_batch_times_equality_in_verdict_and_json():
 
     arm_b_missing = {**arm_b, "batch_times": [None, None]}
     miss_res = train_parity.compare_parity_arms(arm_a, arm_b_missing, updates=2, config_audit=audit)
+    assert miss_res["verdict"] == "failed"
     assert miss_res["batch_times"]["recorded"] is True
     assert miss_res["batch_times"]["equal"] is False
-    assert "[batch_times_equal=False]" in miss_res["reason"]
+    assert miss_res["batch_times"]["missing"] is True
+    assert "[batch_times_equal=False" in miss_res["reason"]
+
+    # Missing timestamps on BOTH arms when require_batch_times=True also fails closed.
+    arm_a_req = {**arm_a, "batch_times": [None, None], "require_batch_times": True}
+    arm_b_req = {**arm_b, "batch_times": [None, None], "require_batch_times": True}
+    both_miss = train_parity.compare_parity_arms(arm_a_req, arm_b_req, updates=2, config_audit=audit)
+    assert both_miss["verdict"] == "failed"
+    assert both_miss["batch_times"]["missing"] is True
 
 
 def test_credit_and_cbottle_determinism_flags_schema_and_enforcement(tmp_path):
@@ -2384,14 +2479,40 @@ def test_f3_within_noise_checks_buffers_and_fails_closed_when_uncompared(tmp_pat
     assert fail_buf["same_arm_spread"]["buffers_within_noise"] is False
     assert "buffer mismatch" in fail_buf["reason"]
 
-    # 3. Cross-arm buffer mismatch ALSO present in same-arm repeat -> within-noise.
+    # 3. Cross-arm buffer drift LARGER than same-arm repeat spread (|1-9|=8 > |1-2|=1) -> FAILED!
     a_rep_buf = _arm_payload(init_vals=[1.0], final_vals=[2.0], losses=[1.0, 0.5], buffers={"b": [2.0]}, determinism_flags=_WARN_DET_FLAGS)
-    ok_rep_buf = train_parity.compare_parity_arms(
+    fail_large_buf = train_parity.compare_parity_arms(
         a, b_bad_buf, updates=2, config_audit=audit,
         deterministic_mode=False, nondeterministic_op="_bincount_cuda", repeat_arms=(a_rep_buf, b_bad_buf),
     )
+    assert fail_large_buf["verdict"] == "failed"
+    assert fail_large_buf["same_arm_spread"]["buffers_within_noise"] is False
+
+    # 3b. Cross-arm buffer drift WITHIN same-arm numeric repeat spread (|1-1.5|=0.5 <= |1-2|=1) -> within-noise.
+    b_small_buf = _arm_payload(init_vals=[1.0], final_vals=[2.0], losses=[1.0, 0.5], buffers={"b": [1.5]}, determinism_flags=_WARN_DET_FLAGS)
+    ok_rep_buf = train_parity.compare_parity_arms(
+        a, b_small_buf, updates=2, config_audit=audit,
+        deterministic_mode=False, nondeterministic_op="_bincount_cuda", repeat_arms=(a_rep_buf, b_small_buf),
+    )
     assert ok_rep_buf["verdict"] == "within-noise"
     assert ok_rep_buf["same_arm_spread"]["buffers_within_noise"] is True
+    assert ok_rep_buf["same_arm_spread"]["repeat_controls_verified"] is True
+
+    # 3c. Repeat control starting from different initial weights or bad determinism flags -> FAILED.
+    a_rep_bad_init = _arm_payload(init_vals=[9.9], final_vals=[2.0], losses=[1.0, 0.5], buffers={"b": [2.0]}, determinism_flags=_WARN_DET_FLAGS)
+    fail_rep_init = train_parity.compare_parity_arms(
+        a, b_small_buf, updates=2, config_audit=audit,
+        deterministic_mode=False, nondeterministic_op="_bincount_cuda", repeat_arms=(a_rep_bad_init, b_small_buf),
+    )
+    assert fail_rep_init["verdict"] == "failed"
+    assert fail_rep_init["same_arm_spread"]["repeat_controls_verified"] is False
+    a_rep_bad_det = _arm_payload(init_vals=[1.0], final_vals=[2.0], losses=[1.0, 0.5], buffers={"b": [2.0]}, determinism_flags=_OK_DET_FLAGS)
+    fail_rep_det = train_parity.compare_parity_arms(
+        a, b_small_buf, updates=2, config_audit=audit,
+        deterministic_mode=False, nondeterministic_op="_bincount_cuda", repeat_arms=(a_rep_bad_det, b_small_buf),
+    )
+    assert fail_rep_det["verdict"] == "failed"
+    assert fail_rep_det["determinism_verified"] is False
 
     # 4. Buffers not compared (missing keys from weight comparator) -> fail closed in both modes.
     orig_cmp = train_parity._compare_arm_weights
@@ -2447,9 +2568,11 @@ def test_md15_script_settings_read_from_authors_script_fail_closed(tmp_path: Pat
 def test_md15_parity_routes_to_authors_train_model_arm() -> None:
     src = Path(train_parity.__file__).read_text(encoding="utf-8")
     assert 'model == "md-1.5":\n            arm_runner, live_audit, live_meta = _build_md_live_runner(' in src
+    assert train_parity._MD_PARITY_EPOCHS >= 3
     author = Path(train_parity.__file__).with_name("train_backends") / "md_parity_author.py"
     text = author.read_text(encoding="utf-8")
-    assert "model.train_model(" in text and "num_epochs=1" in text
+    assert "model.train_model(" in text and "num_epochs=num_epochs" in text
+    assert "denoise_steps" in text
     assert "do_diffusion_every_n" not in text.split("model.train_model(", 1)[1].split(")", 1)[0]
 
 
@@ -2598,15 +2721,269 @@ def test_dlesym_v0_reference_parity_routing_sitecustomize_and_lfs_fetch(tmp_path
     assert Path(receipt["source_dir"], "models/dlwp/.hydra/config.yaml").read_bytes() == lfs_ptr
 
 
-def test_fme_spectral_filter_layout_canonicalized_across_fme_versions() -> None:
+def test_fme_spectral_filter_layout_canonicalized_across_fme_versions(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
-    script = train_parity._FME_CKPT_COMPARE_SCRIPT
-    assert "def canon(name, t):" in script and "tl = canon(name," in script and "tr = canon(name," in script
-    assert "_fme_tdigest(_fme_canon(_name, _param))" in Path(train_parity.__file__).read_text(encoding="utf-8")
-    old = torch.arange(3 * 4 * 5 * 2, dtype=torch.float32).reshape(3, 4, 5, 2)  # (in, out, nlat, 2)
-    new = old.unsqueeze(0).permute(0, 3, 2, 1, 4)  # fme 2026.5 (group, nlat, out, in, 2)
-    assert tuple(new.shape) == (1, 5, 4, 3, 2)
-    assert torch.equal(new[0, 2, 1, 0], old[0, 1, 2])  # same (in=0, out=1, lat=2) entry
+    from aimip import train_exec
+
+    key = "blocks.0.filter.filter.weight"
+    ema_key = "0moduleconditional_modelblocks0filterfilterweight"
+    full_key = f"0.{key}"
+    w4_init = torch.arange(3 * 4 * 5 * 2, dtype=torch.float32).reshape(3, 4, 5, 2)  # (in, out, nlat, 2)
+    w5_init = w4_init.unsqueeze(0).permute(0, 3, 2, 1, 4).contiguous()  # (1, nlat, out, in, 2)
+    assert tuple(w5_init.shape) == (1, 5, 4, 3, 2)
+    assert torch.equal(w5_init[0, 2, 1, 0], w4_init[0, 1, 2])
+
+    # (a) Both arms 4-dim -> initial digests equal and both arms record canonicalization.
+    ours_4, c_ours_4 = train_exec._canonicalize_fme_tensor(key, w4_init)
+    auth_4, c_auth_4 = train_parity.canonicalize_fme_parameter(key, w4_init)
+    assert c_ours_4 is True and c_auth_4 is True
+    assert train_exec._tensor_digest(ours_4) == train_exec._tensor_digest(auth_4)
+
+    # (b) Author 4-dim, ours 5-dim -> initial digests equal; only author canonicalized.
+    ours_5, c_ours_5 = train_exec._canonicalize_fme_tensor(key, w5_init)
+    assert c_ours_5 is False
+    init_sha = train_exec._tensor_digest(ours_5)
+    assert init_sha == train_exec._tensor_digest(auth_4)
+
+    # (c) One element changed by 1 ULP -> initial digest differs (bit-exact, no tolerance).
+    w4_init_mut = w4_init.clone()
+    w4_init_mut[0, 1, 2, 0] = torch.nextafter(
+        w4_init_mut[0, 1, 2, 0], torch.tensor(float("inf"), dtype=torch.float32)
+    )
+    mut_4, _ = train_exec._canonicalize_fme_tensor(key, w4_init_mut)
+    assert train_exec._tensor_digest(mut_4) != init_sha
+
+    def _save_fme_ckpt(path: Path, w_tensor: object, ema_updates: int = 2) -> Path:
+        torch.save(
+            {
+                "num_batches_seen": 2,
+                "optimization": {"optimizer_state_dict": {"state": {0: {"step": torch.tensor(2.0)}}}},
+                "stepper": {"module": {key: w_tensor}},
+                "ema": {
+                    # Real FME EMAModel strips dots from parameter keys (`filter.filter.weight` -> `filterfilterweight`).
+                    "ema_params": {ema_key: w_tensor.clone()},
+                    "num_updates": torch.tensor(ema_updates),
+                },
+            },
+            str(path),
+        )
+        return path
+
+    w4_final = w4_init + 1.0
+    w5_final = w4_final.unsqueeze(0).permute(0, 3, 2, 1, 4).contiguous()
+    w4_final_mut = w4_final.clone()
+    w4_final_mut[0, 1, 2, 0] = torch.nextafter(
+        w4_final_mut[0, 1, 2, 0], torch.tensor(float("inf"), dtype=torch.float32)
+    )
+
+    ck4_init = _save_fme_ckpt(tmp_path / "init4.tar", w4_init)
+    ck4_l = _save_fme_ckpt(tmp_path / "final4_l.tar", w4_final)
+    ck4_r = _save_fme_ckpt(tmp_path / "final4_r.tar", w4_final)
+    ck5_l = _save_fme_ckpt(tmp_path / "final5_l.tar", w5_final)
+    ck4_mut = _save_fme_ckpt(tmp_path / "final4_mut.tar", w4_final_mut)
+
+    init_hashes = {full_key: init_sha}
+
+    def _arm(path: Path) -> dict[str, object]:
+        return {"ckpt_path": str(path), "ckpt_kind": "fme", "python": sys.executable}
+
+    # Final checkpoint (a): both arms 4-dim -> bit-identical weights & dot-stripped EMA, both arms recorded.
+    res_a = train_parity._compare_ckpt_pair_via_python(_arm(ck4_l), _arm(ck4_r), init_hashes, updates=2)
+    assert res_a["bit_identical_final_weights"] is True
+    assert res_a["bit_identical_ema"] is True
+    assert res_a["ema_num_updates"] == [2, 2]
+    assert full_key in res_a["layout_canonicalized_by_arm"]["aimip"]
+    assert full_key in res_a["layout_canonicalized_by_arm"]["author"]
+    assert res_a["ema_layout_canonicalized_by_arm"] == {"aimip": [ema_key], "author": [ema_key]}
+
+    # Final checkpoint (b): ours 5-dim, author 4-dim -> bit-identical weights & dot-stripped EMA, only author recorded.
+    res_b = train_parity._compare_ckpt_pair_via_python(_arm(ck5_l), _arm(ck4_r), init_hashes, updates=2)
+    assert res_b["bit_identical_final_weights"] is True
+    assert res_b["bit_identical_ema"] is True
+    assert "aimip" not in res_b["layout_canonicalized_by_arm"]
+    assert full_key in res_b["layout_canonicalized_by_arm"]["author"]
+    assert res_b["ema_layout_canonicalized_by_arm"] == {"author": [ema_key]}
+
+    # Final checkpoint (c): 1-ULP element change -> non-identical weights & EMA with finite L2 difference (not None).
+    res_c = train_parity._compare_ckpt_pair_via_python(_arm(ck5_l), _arm(ck4_mut), init_hashes, updates=2)
+    assert res_c["bit_identical_final_weights"] is False
+    assert full_key in res_c["mismatched_keys"]
+    assert res_c["bit_identical_ema"] is False
+    assert ema_key in res_c["mismatched_ema_keys"]
+    assert isinstance(res_c["ema_differences_l2"][ema_key], float) and res_c["ema_differences_l2"][ema_key] > 0.0
+
+    # In-memory `_compare_ema_maps` with dot-stripped EMA keys: 5-dim vs 4-dim equal; 1-ULP change -> False + finite L2.
+    ema_mem_eq = train_parity._compare_ema_maps(
+        {"ema_params": {ema_key: w5_final}, "num_updates": torch.tensor(2)},
+        {"ema_params": {ema_key: w4_final}, "num_updates": torch.tensor(2)},
+    )
+    assert ema_mem_eq["bit_identical_ema"] is True
+    assert ema_mem_eq["ema_layout_canonicalized_by_arm"] == {"author": [ema_key]}
+    ema_mem_mut = train_parity._compare_ema_maps(
+        {"ema_params": {ema_key: w5_final}, "num_updates": torch.tensor(2)},
+        {"ema_params": {ema_key: w4_final_mut}, "num_updates": torch.tensor(2)},
+    )
+    assert ema_mem_mut["bit_identical_ema"] is False
+    assert ema_key in ema_mem_mut["mismatched_ema_keys"]
+    assert isinstance(ema_mem_mut["ema_differences_l2"][ema_key], float) and ema_mem_mut["ema_differences_l2"][ema_key] > 0.0
+
+    # Smoke `compare_weights` matches canonicalized step-0 receipt for 4-dim checkpoints.
+    receipt_path = tmp_path / "smoke-initial.json"
+    receipt_path.write_text(
+        json.dumps({"trainable": {full_key: init_sha}, "base_parameters_checked": 1}),
+        encoding="utf-8",
+    )
+    assert train_exec.compare_weights(str(receipt_path), str(ck4_init))["tensors_changed"] == 0
+    assert train_exec.compare_weights(str(receipt_path), str(ck4_l))["tensors_changed"] == 1
+
+
+def test_ckpt_compare_scripts_handle_zero_dim_tensor_ema_num_updates(tmp_path: Path) -> None:
+    """0-d Tensor ema.num_updates in FME and Lightning checkpoints converts to int and serializes cleanly."""
+    torch = pytest.importorskip("torch")
+    from aimip import train_exec
+
+    w_init = torch.tensor([1.0, 2.0], dtype=torch.float32)
+    w_fin = torch.tensor([1.5, 2.5], dtype=torch.float32)
+    init_sha = train_exec._tensor_digest(w_init)
+
+    # FME checkpoints with 0-d Tensor ema.num_updates
+    def _save_fme(path: Path, n_upd: int) -> Path:
+        torch.save(
+            {
+                "num_batches_seen": 2,
+                "optimization": {"optimizer_state_dict": {"state": {0: {"step": torch.tensor(2.0)}}}},
+                "stepper": {"module": {"w": w_fin}},
+                "ema": {"ema_params": {"w": w_fin.clone()}, "num_updates": torch.tensor(n_upd)},
+            },
+            str(path),
+        )
+        return path
+
+    f_l = _save_fme(tmp_path / "fme_l.tar", 2)
+    f_r = _save_fme(tmp_path / "fme_r.tar", 2)
+    f_bad = _save_fme(tmp_path / "fme_bad.tar", 3)
+
+    res_ok = train_parity._compare_ckpt_pair_via_python(
+        {"ckpt_path": str(f_l), "ckpt_kind": "fme", "python": sys.executable},
+        {"ckpt_path": str(f_r), "ckpt_kind": "fme", "python": sys.executable},
+        {"0.w": init_sha},
+        updates=2,
+    )
+    assert res_ok["bit_identical_ema"] is True
+    assert res_ok["compared_ema_tensors"] == 1
+    assert res_ok["ema_num_updates"] == [2, 2]
+    assert all(isinstance(v, int) for v in res_ok["ema_num_updates"])
+
+    res_bad = train_parity._compare_ckpt_pair_via_python(
+        {"ckpt_path": str(f_l), "ckpt_kind": "fme", "python": sys.executable},
+        {"ckpt_path": str(f_bad), "ckpt_kind": "fme", "python": sys.executable},
+        {"0.w": init_sha},
+        updates=2,
+    )
+    assert res_bad["bit_identical_ema"] is False
+    assert "ema.num_updates" in res_bad["mismatched_ema_keys"]
+    assert res_bad["ema_num_updates"] == [2, 3]
+
+    # Lightning checkpoints with 0-d Tensor ema.num_updates
+    for fname in ("lt_l.ckpt", "lt_r.ckpt"):
+        torch.save(
+            {
+                "global_step": 2,
+                "state_dict": {"w": w_fin},
+                "ema": {"ema_params": {"w": w_fin.clone()}, "num_updates": torch.tensor(2)},
+            },
+            str(tmp_path / fname),
+        )
+    res_lt = train_parity._compare_ckpt_pair_via_python(
+        {"ckpt_path": str(tmp_path / "lt_l.ckpt"), "ckpt_kind": "lightning", "python": sys.executable},
+        {"ckpt_path": str(tmp_path / "lt_r.ckpt"), "ckpt_kind": "lightning", "python": sys.executable},
+        {"w": init_sha},
+        updates=2,
+    )
+    assert res_lt["bit_identical_ema"] is True
+    assert res_lt["ema_num_updates"] == [2, 2]
+
+
+def test_ema_num_updates_scalar_normalization_and_layout_canonicalized_by_arm_torch_free() -> None:
+    """Torch-free check: 0-d scalar num_updates normalizes to JSON int; per-arm layout_canonicalized surfaces in report."""
+    compile(train_parity._CKPT_COMPARE_SCRIPT, "<ckpt-compare>", "exec")
+    compile(train_parity._FME_CKPT_COMPARE_SCRIPT, "<fme-ckpt-compare>", "exec")
+
+    class _Scalar0D:
+        def __init__(self, value: int) -> None:
+            self._v = value
+
+        def numel(self) -> int:
+            return 1
+
+        def item(self) -> int:
+            return self._v
+
+    class _NonScalar:
+        def numel(self) -> int:
+            return 2
+
+    ok = train_parity._compare_ema_maps(
+        {"ema_params": {"w": [1.0, 2.0]}, "num_updates": _Scalar0D(2)},
+        {"ema_params": {"w": [1.0, 2.0]}, "num_updates": _Scalar0D(2)},
+    )
+    assert ok["bit_identical_ema"] is True
+    assert ok["ema_num_updates"] == [2, 2]
+    assert json.loads(json.dumps(ok))["ema_num_updates"] == [2, 2]
+
+    diff = train_parity._compare_ema_maps(
+        {"ema_params": {"w": [1.0, 2.0]}, "num_updates": _Scalar0D(2)},
+        {"ema_params": {"w": [1.0, 2.0]}, "num_updates": _Scalar0D(3)},
+    )
+    assert diff["bit_identical_ema"] is False
+    assert "ema.num_updates" in diff["mismatched_ema_keys"]
+    assert diff["ema_num_updates"] == [2, 3]
+
+    with pytest.raises(ExecutionError, match="non-scalar"):
+        train_parity._compare_ema_maps(
+            {"ema_params": {"w": [1.0]}, "num_updates": _NonScalar()},
+            {"ema_params": {"w": [1.0]}, "num_updates": 2},
+        )
+
+    audit = train_parity.diff_configs({"lr": 1e-4}, {"lr": 1e-4}, user_keys=[])
+    arm_a = {
+        **_arm_payload(init_vals=[1.0], final_vals=[2.0], losses=[1.0, 0.5]),
+        "layout_canonicalized": ["0.blocks.0.filter.filter.weight"],
+    }
+    arm_b = {
+        **_arm_payload(init_vals=[1.0], final_vals=[2.0], losses=[1.0, 0.5]),
+        "layout_canonicalized": ["0.blocks.0.filter.filter.weight"],
+    }
+    cmp_res = train_parity.compare_parity_arms(arm_a, arm_b, updates=2, config_audit=audit)
+    assert cmp_res["verdict"] == "bit-identical"
+    assert cmp_res["layout_canonicalized"] == ["0.blocks.0.filter.filter.weight"]
+    assert cmp_res["layout_canonicalized_by_arm"] == {
+        "aimip": ["0.blocks.0.filter.filter.weight"],
+        "author": ["0.blocks.0.filter.filter.weight"],
+    }
+
+    from aimip import train_exec
+
+    class _Fake4D:
+        ndim = 4
+
+        def detach(self) -> "_Fake4D":
+            return self
+
+        def unsqueeze(self, dim: int) -> "_Fake4D":
+            assert dim == 0
+            return self
+
+        def permute(self, *dims: int) -> tuple[int, ...]:
+            return dims
+
+    for filter_key in ("blocks.0.filter.filter.weight", "0moduleconditional_modelblocks0filterfilterweight"):
+        perm_p, flag_p = train_parity.canonicalize_fme_parameter(filter_key, _Fake4D())
+        perm_e, flag_e = train_exec._canonicalize_fme_tensor(filter_key, _Fake4D())
+        assert flag_p is True and flag_e is True
+        assert perm_p == (0, 3, 2, 1, 4) and perm_e == (0, 3, 2, 1, 4)
+    _, flag_other = train_parity.canonicalize_fme_parameter("blocks.0.mlp.weight", _Fake4D())
+    assert flag_other is False
 
 
 def test_sdyff_frozen_interpolator_kept_beside_authors_checkpoints() -> None:
@@ -2662,13 +3039,175 @@ def test_samudra24_reference_parity_routing_sitecustomize_and_ckpt_compare() -> 
     assert "n_forward_steps=2" not in runner_src
 
 
-def test_review_446_ace_records_against_yaml_and_sdyff_in_memory_interpolator_checks() -> None:
-    src = Path(train_parity.__file__).read_text(encoding="utf-8")
-    assert 'if model in ("hiro-acev2", "ace2s", "hiro-ace"):' in src
-    assert '"against": "authors\' YAML"' in src
-    assert 'raise RuntimeError("aimip parity: frozen interpolator changed during the authors\' run")' in src
+def test_review_446_ace_records_against_yaml_and_sdyff_in_memory_interpolator_checks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import yaml
+
+    from aimip import train_plan, train_site
     from aimip.train_backends import sdyff
 
+    src_dir = tmp_path / "ace-src"
+    src_dir.mkdir()
+    ckpt_file = tmp_path / "shared.tar"
+    ckpt_file.write_bytes(b"ckpt")
+
+    for model_name in ("ace2-shield", "hiro-acev2"):
+        out_path = tmp_path / f"out-{model_name}"
+        train_dir = tmp_path / f"data-{model_name}" / "train"
+        valid_dir = tmp_path / f"data-{model_name}" / "valid"
+        train_dir.mkdir(parents=True)
+        valid_dir.mkdir(parents=True)
+        (train_dir / "data.nc").write_bytes(b"train")
+        (valid_dir / "data.nc").write_bytes(b"valid")
+
+        valid_block = {
+            "dataset": {"data_path": "/paper/valid", "engine": "netcdf4"},
+            "batch_size": 16,
+            "num_data_workers": 4,
+            "prefetch_factor": 2,
+        }
+        paper_doc: dict[str, object] = {
+            "experiment_dir": "/paper/exp",
+            "stepper": {},
+            "stepper_training": {
+                "n_forward_steps": 4 if model_name == "hiro-acev2" else 2,
+                "loss": {"type": "MSE"},
+            },
+            "optimization": {"optimizer_type": "AdamW", "lr": 1e-4},
+            "logging": {"log_to_wandb": True, "log_to_screen": True, "log_to_file": True},
+            "train_loader": {
+                "dataset": {"data_path": "/paper/train", "engine": "netcdf4"},
+                "batch_size": 16,
+                "num_data_workers": 4,
+                "prefetch_factor": 2,
+                "time_buffer": 1,
+            },
+            "inference": {"n_forward_steps": 10},
+        }
+        if model_name == "hiro-acev2":
+            paper_doc["validation"] = {"loader": valid_block}
+        else:
+            paper_doc["validation_loader"] = valid_block
+
+        cfg_file = tmp_path / f"{model_name}-paper.yaml"
+        cfg_file.write_text(yaml.safe_dump(paper_doc), encoding="utf-8")
+
+        def _fake_write_train_run(
+            plan: dict[str, object],
+            _m: str = model_name,
+            _tdir: Path = train_dir,
+            _vdir: Path = valid_dir,
+        ) -> None:
+            run_dir = Path(str(plan["run_dir"]))
+            run_dir.mkdir(parents=True, exist_ok=True)
+            ours_doc: dict[str, object] = {
+                "experiment_dir": str(run_dir / "train"),
+                "seed": 42,
+                "max_epochs": 1,
+                "segment_epochs": 1,
+                "log_train_every_n_batches": 1,
+                "checkpoint_every_n_batches": 2,
+                "train_evaluation_samples": 1,
+                "inference": [] if _m == "hiro-acev2" else None,
+                "stepper": {},
+                "stepper_training": {
+                    "n_forward_steps": 1 if _m == "hiro-acev2" else 2,
+                    "loss": {"type": "MSE"},
+                    "parameter_init": {"weights_path": str(ckpt_file)},
+                },
+                "optimization": {"optimizer_type": "AdamW", "lr": 1e-4},
+                "logging": {"log_to_wandb": False, "log_to_screen": True, "log_to_file": True},
+                "train_loader": {
+                    "dataset": {"data_path": str(_tdir), "engine": "netcdf4", "file_pattern": "*.nc"},
+                    "batch_size": 1,
+                    "num_data_workers": 0,
+                    "sample_with_replacement": 2,
+                    "time_buffer": 0 if _m == "hiro-acev2" else 1,
+                },
+            }
+            ours_valid = {
+                "dataset": {"data_path": str(_vdir), "engine": "netcdf4", "file_pattern": "*.nc"},
+                "batch_size": 1,
+                "num_data_workers": 0,
+                "sample_with_replacement": 1,
+            }
+            if _m == "hiro-acev2":
+                ours_doc["validation"] = {"loader": ours_valid}
+            else:
+                ours_doc["validation_loader"] = ours_valid
+            (run_dir / "train-config.yaml").write_text(yaml.safe_dump(ours_doc), encoding="utf-8")
+
+        monkeypatch.setattr(
+            train_parity, "_resolve_author_source_and_config", lambda *_a, _c=cfg_file, **_k: (src_dir, _c)
+        )
+        monkeypatch.setattr(train_parity, "_resolve_fme_pythonpath", lambda *_a, **_k: (str(src_dir), False))
+        monkeypatch.setattr(train_parity, "_verify_pinned_commit_source_tree", lambda *_a, **_k: {"ok": True})
+        monkeypatch.setattr(train_site, "load_train_site", lambda *_a, **_k: (str(tmp_path / "site.yaml"), {}))
+        monkeypatch.setattr(
+            train_plan,
+            "build_train_plan",
+            lambda _tdir=train_dir, _vdir=valid_dir, **kw: {
+                "run_dir": kw["run_dir"],
+                "init": {"checkpoint_path": str(ckpt_file)},
+                "data": {"train": {"path": str(_tdir)}, "valid": {"path": str(_vdir)}},
+                "fme_version": "2026.5.1",
+            },
+        )
+        monkeypatch.setattr(train_plan, "write_train_run", _fake_write_train_run)
+        monkeypatch.setattr(train_parity, "_prepare_smoke_data_for_plan", lambda _plan: None)
+        monkeypatch.setattr(
+            train_parity.subprocess,
+            "run",
+            lambda *_a, **_k: types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"equal": True, "paper_stepper": {}, "stepper_training_keys": []}),
+                stderr="",
+            ),
+        )
+
+        model_ref = {
+            "source": {"repo": "ai2cm/ace", "ref": "a" * 40, "archive_sha256": "b" * 64},
+            "config": {"path": "train.yaml", "sha256": "c" * 64},
+            "user_keys": [
+                "experiment_dir",
+                "seed",
+                "max_epochs",
+                "segment_epochs",
+                "log_train_every_n_batches",
+                "checkpoint_every_n_batches",
+                "train_evaluation_samples",
+                "train_loader/batch_size",
+                "train_loader/num_data_workers",
+                "validation_loader/batch_size",
+                "validation_loader/num_data_workers",
+                "validation/loader/batch_size",
+                "validation/loader/num_data_workers",
+            ],
+        }
+        _, config_audit, _ = train_parity._build_ace_live_runner(
+            model_name,
+            updates=2,
+            gpus=1,
+            seed=42,
+            out_path=out_path,
+            model_ref=model_ref,
+            author_source=None,
+            author_config=None,
+        )
+        assert config_audit["counts"]["x"] == 0
+        vs_yaml = config_audit["vs_untouched_authors_yaml"]
+        assert vs_yaml, f"{model_name} must record shared edits against the untouched authors' YAML"
+        assert all(rec["against"] == "authors' YAML" for rec in vs_yaml)
+        recorded_keys = {rec["key"] for rec in vs_yaml}
+        assert {"train_loader/dataset", "train_loader/prefetch_factor", "inference"} <= recorded_keys
+        if model_name == "hiro-acev2":
+            assert {"stepper_training/n_forward_steps", "train_loader/time_buffer"} <= recorded_keys
+
+    src = Path(train_parity.__file__).read_text(encoding="utf-8")
+    assert 'raise RuntimeError("aimip parity: frozen interpolator changed during the authors\' run")' in src
     backend = Path(sdyff.__file__).read_text(encoding="utf-8")
     assert "self._ipol_digest0 = _state_dict_digest(pl_module.model.interpolator.state_dict())" in backend
     assert 'raise ExecutionError("Frozen interpolator changed during this training segment.")' in backend
@@ -2833,3 +3372,503 @@ def test_review_448_dlesym_and_samudra_audit_actual_launch_overrides() -> None:
     )
     assert any(r["key"] == "lr" for r in sm_bad_vs["unexplained"])
     assert any(r["key"] == "lr" for r in sm_bad_arm["unexplained"])
+
+
+def test_sdyff_declares_apex_and_num_workers_environment_shims_for_both_arms() -> None:
+    """spherical-dyffusion declares its FusedLayerNorm and num_workers>=1 shims in parity meta for both arms."""
+    import inspect
+    from aimip.train_backends import sdyff
+
+    runner_src = inspect.getsource(train_parity._build_sdyff_live_runner)
+    assert '"environment_shims": [' in runner_src
+    assert "FusedLayerNorm -> torch.nn.LayerNorm" in runner_src
+    assert "datamodule.num_workers >= 1" in runner_src
+
+    parity_src = Path(train_parity.__file__).read_text(encoding="utf-8")
+    # Both arms install the same Apex shim and pass datamodule.num_workers=1 in parity.
+    assert "FusedLayerNorm = _torch.nn.LayerNorm" in parity_src
+    assert "FusedLayerNorm = torch.nn.LayerNorm" in inspect.getsource(sdyff._install_apex_shim)
+    assert '"datamodule.num_workers=1"' in inspect.getsource(train_parity._build_sdyff_author_overrides)
+    assert "f\"datamodule.num_workers={num_workers}\"" in inspect.getsource(sdyff.build_hydra_overrides)
+    sdyff_block = parity_src.split('elif not lora and model == "spherical-dyffusion":', 1)[1].split("elif not lora", 1)[0]
+    assert '"environment_shims": live_meta.get("environment_shims", [])' in sdyff_block
+
+
+def test_ema_comparison_nonfinite_rejection_and_strict_update_counters() -> None:
+    """EMA tensors + num_updates, newly non-finite state rejection, and strict optimizer step counters."""
+    audit = train_parity.diff_configs({"lr": 1e-4}, {"lr": 1e-4}, user_keys=[])
+
+    # 1. Both comparator scripts compile cleanly and enforce non-empty optimizer step counters, finiteness, and EMA.
+    compile(train_parity._CKPT_COMPARE_SCRIPT, "<ckpt-compare>", "exec")
+    compile(train_parity._FME_CKPT_COMPARE_SCRIPT, "<fme-ckpt-compare>", "exec")
+    assert "Missing optimizer update counter" in train_parity._CKPT_COMPARE_SCRIPT
+    assert "Missing optimizer step counters" in train_parity._FME_CKPT_COMPARE_SCRIPT
+    assert "EMA presence mismatch" in train_parity._CKPT_COMPARE_SCRIPT
+    assert "EMA presence mismatch" in train_parity._FME_CKPT_COMPARE_SCRIPT
+    assert "Non-finite numeric state" in train_parity._CKPT_COMPARE_SCRIPT
+    assert "Non-finite numeric state" in train_parity._FME_CKPT_COMPARE_SCRIPT
+
+    # 2. Matching EMA params + num_updates -> bit-identical with compared_ema_tensors reported.
+    base_a = _arm_payload(init_vals=[1.0], final_vals=[2.0], losses=[1.0, 0.5])
+    base_b = _arm_payload(init_vals=[1.0], final_vals=[2.0], losses=[1.0, 0.5])
+    ema_ok = {"num_updates": 2, "ema_params": {"w": [1.9, 2.0]}}
+    res_ok = train_parity.compare_parity_arms(
+        {**base_a, "ema": ema_ok},
+        {**base_b, "ema": ema_ok},
+        updates=2,
+        config_audit=audit,
+    )
+    assert res_ok["verdict"] == "bit-identical"
+    assert res_ok["compared_ema_tensors"] == 1
+    assert res_ok["bit_identical_ema"] is True
+    assert res_ok["ema_num_updates"] == [2, 2]
+
+    # 3. Divergent EMA tensor or num_updates -> failed.
+    ema_diff = {"num_updates": 2, "ema_params": {"w": [1.8, 2.0]}}
+    res_diff = train_parity.compare_parity_arms(
+        {**base_a, "ema": ema_ok},
+        {**base_b, "ema": ema_diff},
+        updates=2,
+        config_audit=audit,
+    )
+    assert res_diff["verdict"] == "failed"
+    assert res_diff["bit_identical_ema"] is False
+    assert "w" in res_diff["mismatched_ema_keys"]
+
+    ema_bad_n = {"num_updates": 1, "ema_params": {"w": [1.9, 2.0]}}
+    res_bad_n = train_parity.compare_parity_arms(
+        {**base_a, "ema": ema_ok},
+        {**base_b, "ema": ema_bad_n},
+        updates=2,
+        config_audit=audit,
+    )
+    assert res_bad_n["verdict"] == "failed"
+    assert "ema.num_updates" in res_bad_n["mismatched_ema_keys"]
+
+    # 4. One arm has EMA and the other does not -> fails closed.
+    with pytest.raises(ExecutionError, match="EMA presence mismatch"):
+        train_parity.compare_parity_arms({**base_a, "ema": ema_ok}, base_b, updates=2, config_audit=audit)
+
+    # 5. Identically-NaN buffer in both arms is rejected unless explicitly masked.
+    nan_a = _arm_payload(init_vals=[1.0], final_vals=[2.0], losses=[1.0, 0.5], buffers={"stat": [float("nan")]})
+    nan_b = _arm_payload(init_vals=[1.0], final_vals=[2.0], losses=[1.0, 0.5], buffers={"stat": [float("nan")]})
+    with pytest.raises(ExecutionError, match="Non-finite numeric state"):
+        train_parity.compare_parity_arms(nan_a, nan_b, updates=2, config_audit=audit)
+    masked_ok = train_parity.compare_parity_arms(
+        {**nan_a, "allowed_nonfinite_buffers": ["stat"]},
+        {**nan_b, "allowed_nonfinite_buffers": ["stat"]},
+        updates=2,
+        config_audit=audit,
+    )
+    assert masked_ok["verdict"] == "bit-identical"
+
+
+def test_lora_live_runner_routing_and_frozen_weight_verification() -> None:
+    """`aimip train parity <model> --lora R` routes to live two-run reproducibility runner with frozen-weight checks."""
+    import inspect
+
+    parity_src = Path(train_parity.__file__).read_text(encoding="utf-8")
+    assert "if lora:\n            arm_runner, live_audit, live_meta = _build_lora_live_runner(" in parity_src
+    lora_src = inspect.getsource(train_parity._build_lora_live_runner)
+    assert "aimip.train_exec" in lora_src
+    assert '"frozen_initial": frozen_init' in lora_src
+    assert '"ckpt_kind": "fme"' in lora_src
+    assert '"require_batch_times": True' in lora_src
+    # _FME_CKPT_COMPARE_SCRIPT checks frozen_left/frozen_right against the final FME state_dict.
+    assert "frozen_left" in train_parity._FME_CKPT_COMPARE_SCRIPT
+    assert "Frozen parameter" in train_parity._FME_CKPT_COMPARE_SCRIPT
+
+
+def test_list_selects_newest_by_created_utc_and_md_cvae_and_ace_paper_audits(tmp_path) -> None:
+    """--list selects newest created_utc (not path sort), md audit parses upstream md/cvae.py, ACE audits vs untouched YAML."""
+    import inspect
+
+    # 1. --list / load_measured_parity_statuses: newer failed run-10 MUST beat older passing run-9.
+    p_dir = tmp_path / "parity"
+    old_pass = p_dir / "run-9" / "ace2-era5" / "parity.json"
+    new_fail = p_dir / "run-10" / "ace2-era5" / "parity.json"
+    old_pass.parent.mkdir(parents=True)
+    new_fail.parent.mkdir(parents=True)
+    old_pass.write_text(
+        json.dumps(
+            {
+                "schema": train_parity.PARITY_SCHEMA,
+                "model": "ace2-era5",
+                "machine": "levante",
+                "verdict": "bit-identical",
+                "deterministic_mode": True,
+                "created_utc": "2026-11-28T10:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    new_fail.write_text(
+        json.dumps(
+            {
+                "schema": train_parity.PARITY_SCHEMA,
+                "model": "ace2-era5",
+                "machine": "levante",
+                "verdict": "failed",
+                "deterministic_mode": True,
+                "created_utc": "2026-11-29T02:00:00Z",
+            }
+        ),
+        encoding="utf-8",
+    )
+    measured = train_parity.load_measured_parity_statuses(p_dir)
+    assert measured["ace2-era5"]["levante"]["verdict"] == "failed"
+    assert measured["ace2-era5"]["levante"]["created_utc"] == "2026-11-29T02:00:00Z"
+    assert len(measured["ace2-era5"]["levante"]["reports"]) == 2
+    listed = {r["model"]: r for r in train_parity.list_train_references(parity_dir=p_dir)}
+    assert listed["ace2-era5"]["status"] == "failed"
+
+    # 2. _md_cvae_defaults reads weight_decay and do_diffusion_every_n from pinned upstream md/cvae.py.
+    fake_cvae = tmp_path / "cvae.py"
+    fake_cvae.write_text(
+        "class CVAE:\n"
+        "    def train_model(self, train, val, lr=1e-3, num_epochs=10, batch_size=4, do_diffusion_every_n=20):\n"
+        "        opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-4)\n"
+        "        return opt\n",
+        encoding="utf-8",
+    )
+    parsed = train_parity._md_cvae_defaults(fake_cvae)
+    assert parsed == {"optimizer": "AdamW", "weight_decay": 1e-4, "do_diffusion_every_n": 20}
+    # If upstream changes do_diffusion_every_n to 10, diff against md.DENOISE_EVERY (20) catches it as unexplained!
+    fake_cvae_drift = tmp_path / "cvae_drift.py"
+    fake_cvae_drift.write_text(
+        fake_cvae.read_text(encoding="utf-8").replace("do_diffusion_every_n=20", "do_diffusion_every_n=10"),
+        encoding="utf-8",
+    )
+    drifted = train_parity._md_cvae_defaults(fake_cvae_drift)
+    md_diff = train_parity.diff_configs(
+        drifted,
+        {"optimizer": "AdamW", "weight_decay": 1e-4, "do_diffusion_every_n": 20},
+        user_keys=train_parity.get_train_reference("md-1.5")["user_keys"],
+    )
+    assert md_diff["counts"]["x"] == 1
+    assert md_diff["unexplained"][0]["key"] == "do_diffusion_every_n"
+
+    # 3. _build_ace_live_runner records shared parity overrides against the untouched authors' YAML for ALL ACE models.
+    ace_src = inspect.getsource(train_parity._build_ace_live_runner)
+    assert '"vs_untouched_authors_yaml"' in ace_src
+    assert '"train_loader/dataset"' in ace_src
+    assert '"train_loader/prefetch_factor"' in ace_src
+    assert '"train_loader/sample_with_replacement"' in ace_src
+
+
+def test_fme_2024_checkpoint_sibling_ema_and_missing_ema_produce_failed_parity_json(tmp_path: Path) -> None:
+    """2024-shaped FME ckpt['ema'] (metadata only: decay, num_updates, faster_decay_at_start, module_name_to_ema_name)
+    loads weights from sibling EMA checkpoint or emits parity.json with ema_not_comparable (never treating decay as param)."""
+    torch = pytest.importorskip("torch")
+    from aimip import train_exec
+
+    key = "blocks.0.filter.filter.weight"
+    full_key = f"0.{key}"
+    ema_key = "0moduleblocks0filterfilterweight"
+
+    w4_init = torch.arange(3 * 4 * 5 * 2, dtype=torch.float32).reshape(3, 4, 5, 2)
+    w5_init = w4_init.unsqueeze(0).permute(0, 3, 2, 1, 4).contiguous()
+    init_sha = train_exec._tensor_digest(w5_init)
+
+    w4_final = w4_init + 1.0
+    w5_final = w4_final.unsqueeze(0).permute(0, 3, 2, 1, 4).contiguous()
+    ema4_final = w4_init + 0.25
+    ema5_final = ema4_final.unsqueeze(0).permute(0, 3, 2, 1, 4).contiguous()
+
+    # Exact 2024 fme EMATracker.get_state() payload (excludes ema_params; carries 0-d Tensor decay & num_updates).
+    ema_2024_meta = {
+        "decay": torch.tensor(0.999, dtype=torch.float32),
+        "num_updates": torch.tensor(2, dtype=torch.int32),
+        "faster_decay_at_start": True,
+        "module_name_to_ema_name": {full_key: "0blocks0filterfilterweight"},
+    }
+
+    ours_dir = tmp_path / "ours_ckpts"
+    ours_dir.mkdir()
+    ours_ckpt = ours_dir / "ckpt.tar"
+    torch.save(
+        {
+            "num_batches_seen": 2,
+            "optimization": {"optimizer_state_dict": {"state": {0: {"step": torch.tensor(2.0)}}}},
+            "stepper": {"module": {key: w5_final, "module.label_encoding": None}},
+            "ema": {
+                "decay": torch.tensor(0.999, dtype=torch.float32),
+                "num_updates": torch.tensor(2, dtype=torch.int32),
+                "faster_decay_at_start": True,
+                "module_name_to_ema_name": {f"0.module.{key}": ema_key},
+                "ema_params": {ema_key: ema5_final},
+            },
+        },
+        str(ours_ckpt),
+    )
+
+    # Case A1: 2024 ckpt.tar (metadata-only ckpt['ema']) + sibling ema_ckpt.tar -> compared_ema_tensors == 1, [2, 2].
+    auth_with_ema_ckpt = tmp_path / "auth_with_ema_ckpt"
+    auth_with_ema_ckpt.mkdir()
+    auth_ckpt_ema = auth_with_ema_ckpt / "ckpt.tar"
+    torch.save(
+        {
+            "num_batches_seen": 2,
+            "epoch": 2,
+            "best_validation_loss": 0.4,
+            "optimization": {"optimizer_state_dict": {"state": {0: {"step": torch.tensor(2.0)}}}},
+            "stepper": {"module": {key: w4_final}},
+            "ema": dict(ema_2024_meta),
+        },
+        str(auth_ckpt_ema),
+    )
+    torch.save(
+        {
+            "num_batches_seen": 2,
+            "stepper": {"module": {key: ema4_final}},
+        },
+        str(auth_with_ema_ckpt / "ema_ckpt.tar"),
+    )
+    cmp_a1 = train_parity._compare_ckpt_pair_via_python(
+        {"ckpt_path": str(ours_ckpt), "ckpt_kind": "fme", "python": sys.executable},
+        {"ckpt_path": str(auth_ckpt_ema), "ckpt_kind": "fme", "python": sys.executable},
+        {full_key: init_sha},
+        updates=2,
+    )
+    assert cmp_a1["compared_ema_tensors"] == 1
+    assert cmp_a1["bit_identical_ema"] is True
+    assert cmp_a1["ema_num_updates"] == [2, 2]
+    assert cmp_a1["ema_source_by_arm"] == {"aimip": "ckpt.ema", "author": "ema_ckpt.tar"}
+    assert "ema_not_comparable" not in cmp_a1
+
+    # Case A2: 2024 ckpt.tar (metadata-only ckpt['ema']) + step-2 sibling best_ckpt.tar with EMA weights.
+    auth_with_best = tmp_path / "auth_with_best"
+    auth_with_best.mkdir()
+    auth_ckpt_a = auth_with_best / "ckpt.tar"
+    torch.save(
+        {
+            "num_batches_seen": 2,
+            "epoch": 2,
+            "best_validation_loss": 0.4,
+            "optimization": {"optimizer_state_dict": {"state": {0: {"step": torch.tensor(2.0)}}}},
+            "stepper": {"module": {key: w4_final}},
+            "ema": dict(ema_2024_meta),
+        },
+        str(auth_ckpt_a),
+    )
+    torch.save(
+        {
+            "num_batches_seen": 2,
+            "epoch": 2,
+            "best_validation_loss": 0.4,
+            "optimization": {"optimizer_state_dict": {"state": {0: {"step": torch.tensor(2.0)}}}},
+            "stepper": {"module": {key: ema4_final}},
+        },
+        str(auth_with_best / "best_ckpt.tar"),
+    )
+
+    cmp_a = train_parity._compare_ckpt_pair_via_python(
+        {"ckpt_path": str(ours_ckpt), "ckpt_kind": "fme", "python": sys.executable},
+        {"ckpt_path": str(auth_ckpt_a), "ckpt_kind": "fme", "python": sys.executable},
+        {full_key: init_sha},
+        updates=2,
+    )
+    assert cmp_a["compared_ema_tensors"] == 1
+    assert cmp_a["bit_identical_ema"] is True
+    assert cmp_a["ema_num_updates"] == [2, 2]
+    assert cmp_a["ema_source_by_arm"] == {"aimip": "ckpt.ema", "author": "best_ckpt.tar"}
+    assert "ema_not_comparable" not in cmp_a
+
+    # Case B: 2024 ckpt.tar (metadata-only ckpt['ema']) with NO step-2 sibling EMA (best_ckpt.tar stale at step 1 != 2).
+    auth_no_ema = tmp_path / "auth_no_ema"
+    auth_no_ema.mkdir()
+    auth_ckpt_b = auth_no_ema / "ckpt.tar"
+    torch.save(
+        {
+            "num_batches_seen": 2,
+            "epoch": 2,
+            "best_validation_loss": 0.3,
+            "optimization": {"optimizer_state_dict": {"state": {0: {"step": torch.tensor(2.0)}}}},
+            "stepper": {"module": {key: w4_final + 1e-5}},
+            "ema": dict(ema_2024_meta),
+        },
+        str(auth_ckpt_b),
+    )
+    torch.save(
+        {
+            "num_batches_seen": 1,
+            "epoch": 1,
+            "best_validation_loss": 0.3,
+            "optimization": {"optimizer_state_dict": {"state": {0: {"step": torch.tensor(1.0)}}}},
+            "stepper": {"module": {key: ema4_final}},
+        },
+        str(auth_no_ema / "best_ckpt.tar"),
+    )
+
+    def _mk_arm(ckpt_p: Path, torch_ver: str, fme_ver: str, losses: list[float], strict: bool) -> dict[str, object]:
+        return {
+            "initial": {full_key: init_sha},
+            "frozen_initial": {},
+            "determinism_flags": _OK_DET_FLAGS if strict else _WARN_DET_FLAGS,
+            "runtime": {
+                "torch_version": torch_ver,
+                "cuda_version": "12.6",
+                "numpy_version": "1.26.4",
+                "fme_version": fme_ver,
+            },
+            "losses": losses,
+            "batch_times": [["2020-01-01T00:00:00"], ["2020-01-01T06:00:00"]],
+            "require_batch_times": True,
+            "ckpt_path": str(ckpt_p),
+            "ckpt_kind": "fme",
+            "python": sys.executable,
+        }
+
+    def _runner(arm_name: str, _env: dict[str, str], ctx: dict[str, object]) -> dict[str, object]:
+        if ctx.get("repeat") is None:
+            raise RuntimeError("avg_pool3d_backward_cuda does not have a deterministic implementation")
+        if arm_name == "aimip":
+            return _mk_arm(ours_ckpt, "2.14.0+cu130", "2026.5.1", [1.0, 0.5], strict=False)
+        return _mk_arm(auth_ckpt_b, "2.4.1+cu121", "0.1.0", [1.000001, 0.500001], strict=False)
+
+    out_dir = tmp_path / "run_shield_2024"
+    audit = train_parity.diff_configs({"lr": 1e-4}, {"lr": 1e-4}, user_keys=[])
+    doc = train_parity.run_parity(
+        "ace2-shield",
+        updates=2,
+        out_dir=out_dir,
+        machine="levante-a100-80gb",
+        arm_runner=_runner,
+        author_cfg_dict={"lr": 1e-4},
+        aimip_cfg_dict={"lr": 1e-4},
+    )
+    assert (out_dir / "parity.json").is_file()
+    assert doc["verdict"] == "failed"
+    assert doc["compared_ema_tensors"] == 0
+    assert doc["bit_identical_ema"] is False
+    assert "EMA not comparable" in doc["ema_not_comparable"]
+    assert "EMA not comparable" in doc["reason"]
+    assert "torch aimip=2.14.0+cu130 vs author=2.4.1+cu121" in doc["reason"]
+    assert audit["counts"]["x"] == 0
+
+    # Case C: step-2 tracker metadata in ckpt['ema'], no ema_ckpt.tar, and a stepper-only ema_ckpt_1.tar
+    # (plus best_ckpt.tar) recording NO num_batches_seen -> rejected (never compared as step-2 EMA).
+    auth_stepless_sib = tmp_path / "auth_stepless_sib"
+    auth_stepless_sib.mkdir()
+    auth_ckpt_c = auth_stepless_sib / "ckpt.tar"
+    torch.save(
+        {
+            "num_batches_seen": 2,
+            "epoch": 2,
+            "best_validation_loss": 0.3,
+            "optimization": {"optimizer_state_dict": {"state": {0: {"step": torch.tensor(2.0)}}}},
+            "stepper": {"module": {key: w4_final}},
+            "ema": dict(ema_2024_meta),
+        },
+        str(auth_ckpt_c),
+    )
+    torch.save(
+        {"stepper": {"module": {key: ema4_final}}},
+        str(auth_stepless_sib / "ema_ckpt_1.tar"),
+    )
+    torch.save(
+        {"stepper": {"module": {key: ema4_final}}},
+        str(auth_stepless_sib / "best_ckpt.tar"),
+    )
+
+    def _runner_stepless(arm_name: str, _env: dict[str, str], _ctx: dict[str, object]) -> dict[str, object]:
+        if arm_name == "aimip":
+            return _mk_arm(ours_ckpt, "2.14.0+cu130", "2026.5.1", [1.0, 0.5], strict=True)
+        return _mk_arm(auth_ckpt_c, "2.4.1+cu121", "0.1.0", [1.0, 0.5], strict=True)
+
+    out_dir_c = tmp_path / "run_shield_stepless_sib"
+    doc_c = train_parity.run_parity(
+        "ace2-shield",
+        updates=2,
+        out_dir=out_dir_c,
+        machine="levante-a100-80gb",
+        arm_runner=_runner_stepless,
+        author_cfg_dict={"lr": 1e-4},
+        aimip_cfg_dict={"lr": 1e-4},
+    )
+    assert (out_dir_c / "parity.json").is_file()
+    assert doc_c["verdict"] == "failed"
+    assert doc_c["compared_ema_tensors"] == 0
+    assert doc_c["bit_identical_ema"] is False
+    assert "ema_num_updates" not in doc_c
+    assert "ema_ckpt_1.tar records no num_batches_seen" in doc_c["ema_not_comparable"]
+    assert "best_ckpt.tar records no num_batches_seen" in doc_c["ema_not_comparable"]
+    assert "EMA not comparable" in doc_c["reason"]
+
+
+def test_ema_not_comparable_and_cross_runtime_nondet_never_pass_torch_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Torch-free check: one-sided FME checkpoint EMA produces failed verdict + ema_not_comparable instead of crashing."""
+    fake_cmp = {
+        "compared_parameters": 2,
+        "compared_state_dict_keys": 2,
+        "compared_buffers": 0,
+        "compared_ema_tensors": 0,
+        "changed_tensors": [2, 2],
+        "bit_identical_final_weights": True,
+        "bit_identical_buffers": True,
+        "bit_identical_ema": False,
+        "bit_identical_state_dict": False,
+        "weight_difference_l2": 0.0,
+        "reference_weight_l2": 1.0,
+        "relative_weight_difference_l2": 0.0,
+        "mismatched_keys": [],
+        "mismatched_buffer_keys": [],
+        "buffer_differences_l2": {},
+        "mismatched_ema_keys": ["ema"],
+        "ema_differences_l2": {"ema": None},
+        "ema_not_comparable": "EMA presence mismatch / EMA not comparable: author FME checkpoint has no EMA state",
+        "ema_source_by_arm": {"aimip": "ckpt.ema", "author": None},
+    }
+    monkeypatch.setattr(train_parity, "_compare_ckpt_pair_via_python", lambda *_a, **_k: dict(fake_cmp))
+
+    audit = train_parity.diff_configs({"lr": 1e-4}, {"lr": 1e-4}, user_keys=[])
+    init_map = {"w": "a" * 64}
+    arm_l = {
+        "initial": init_map,
+        "determinism_flags": _WARN_DET_FLAGS,
+        "runtime": {"torch_version": "2.14.0+cu130", "fme_version": "2026.5.1"},
+        "losses": [1.0, 0.5],
+        "ckpt_path": "/tmp/l.tar",
+        "ckpt_kind": "fme",
+        "python": sys.executable,
+    }
+    arm_r = {
+        "initial": init_map,
+        "determinism_flags": _WARN_DET_FLAGS,
+        "runtime": {"torch_version": "2.4.1+cu121", "fme_version": "0.1.0"},
+        "losses": [1.0, 0.5],
+        "ckpt_path": "/tmp/r.tar",
+        "ckpt_kind": "fme",
+        "python": sys.executable,
+    }
+    res = train_parity.compare_parity_arms(
+        arm_l,
+        arm_r,
+        updates=2,
+        config_audit=audit,
+        deterministic_mode=False,
+        nondeterministic_op="avg_pool3d_backward_cuda",
+        repeat_arms=(dict(arm_l), dict(arm_r)),
+    )
+    assert res["verdict"] == "failed"
+    assert "EMA not comparable" in res["ema_not_comparable"]
+    assert "EMA not comparable" in res["reason"]
+    assert "torch aimip=2.14.0+cu130 vs author=2.4.1+cu121" in res["reason"]
+
+    # Metadata scalars (`decay`, `faster_decay_at_start`, `module_name_to_ema_name`) are never treated as EMA params.
+    meta_filtered = train_parity._compare_ema_maps(
+        {
+            "decay": 0.999,
+            "num_updates": 2,
+            "faster_decay_at_start": True,
+            "module_name_to_ema_name": {"0.w": "0w"},
+            "0w": [1.5, 2.5],
+        },
+        {
+            "ema_params": {"0w": [1.5, 2.5]},
+            "num_updates": 2,
+        },
+    )
+    assert meta_filtered["compared_ema_tensors"] == 1
+    assert meta_filtered["bit_identical_ema"] is True
+    assert meta_filtered["ema_num_updates"] == [2, 2]
