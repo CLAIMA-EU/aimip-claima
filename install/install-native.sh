@@ -1,8 +1,8 @@
 #!/bin/bash
 # aimip-claima native installer (no container). Creates virtual environments, writes the site profile and the `aimip` command.
-#   ./install/install-native.sh --prefix DIR [--site levante|generic-slurm|local]
+#   ./install/install-native.sh --prefix DIR [--site levante|generic-slurm|local|mn5|lumi] [--torch cuda|rocm]
 #       [--partition P] [--account A|none] [--gres G|none] [--run-root R]
-#       [--with-emu] [--with-camulator] [--with-sdyff] [--python python3.12] [--dry-run]
+#       [--with-emu] [--with-camulator] [--with-sdyff] [--python python3.12] [--dry-run] [--wheelhouse DIR]
 # Afterwards:  DIR/bin/aimip setup --models all     (downloads models + data, verifies aimip.lock)
 set -u
 umask 022
@@ -10,13 +10,15 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 VERSION=$(tr -d '[:space:]' < "$REPO/container/VERSION")
 PREFIX=""; SITE=generic-slurm; PART=""; ACC=""; GRES=""; RUNROOT=""
-WITH_EMU=0; WITH_CAMULATOR=0; WITH_SDYFF=0; PY_REQ=""; DRY_RUN=0
+WITH_EMU=0; WITH_CAMULATOR=0; WITH_SDYFF=0; PY_REQ=""; DRY_RUN=0; TORCH_BACKEND=""; WHEELHOUSE=""
 die() { echo "install-native: $*" >&2; exit 2; }
 need_val() { [ "$1" -ge 2 ] && [ -n "${2:-}" ] || die "option $3 requires a value"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix) need_val $# "${2:-}" "$1"; PREFIX=$2; shift 2;;
     --site) need_val $# "${2:-}" "$1"; SITE=$2; shift 2;;
+    --torch) need_val $# "${2:-}" "$1"; TORCH_BACKEND=$2; shift 2;;
+    --wheelhouse) need_val $# "${2:-}" "$1"; WHEELHOUSE=$2; shift 2;;
     --partition) need_val $# "${2:-}" "$1"; PART=$2; shift 2;;
     --account) need_val $# "${2:-}" "$1"; ACC=$2; shift 2;;
     --gres) need_val $# "${2:-}" "$1"; GRES=$2; shift 2;;
@@ -30,10 +32,29 @@ while [ $# -gt 0 ]; do
     *) die "unknown option $1";;
   esac
 done
+case "$SITE" in
+  lumi|mn5)
+    expected=cuda; [ "$SITE" = lumi ] && expected=rocm
+    [ "${TORCH_BACKEND:-$expected}" = "$expected" ] || die "$SITE requires --torch $expected"
+    [ "$WITH_EMU$WITH_CAMULATOR$WITH_SDYFF" = 000 ] || die "$SITE installs the native fme training profile"
+    ;;
+  *) [ -z "$TORCH_BACKEND$WHEELHOUSE" ] || die "--torch and --wheelhouse are supported by the lumi and mn5 profiles";;
+esac
 [ -n "$PREFIX" ] || die "--prefix is required"
 case "$PREFIX" in /*) ;; *) PREFIX=$(pwd)/$PREFIX;; esac
 case "$PREFIX" in *[!A-Za-z0-9._/+-]*|*..*) die "prefix must be a plain absolute path";; esac
 [ -f "$HERE/presets/$SITE.json" ] || die "no preset $SITE (have: $(ls "$HERE/presets" | sed 's/\.json$//' | tr '\n' ' '))"
+
+# The partner install uses a fresh venv and a real, shared run root.
+if [ "$SITE" = lumi ] || [ "$SITE" = mn5 ]; then
+  if [ -e "$PREFIX/venv" ] || [ -e "$PREFIX/site.json" ]; then
+    die "use a fresh training prefix; an installation already exists under $PREFIX"
+  fi
+  if [ -n "$RUNROOT" ]; then
+    case "$RUNROOT" in /*) ;; *) die "--run-root must be an absolute path";; esac
+    case "$RUNROOT" in *[!A-Za-z0-9._/+-]*|*..*) die "--run-root must be a plain absolute path";; esac
+  fi
+fi
 
 # ---- Python >= 3.12 check
 if [ -n "$PY_REQ" ]; then
@@ -191,6 +212,20 @@ LAUNCHER
   ensure_world_readable "$PREFIX/bin" "$PREFIX/site.json" "$PREFIX/VERSION"
 }
 
+if [ "$SITE" = lumi ] || [ "$SITE" = mn5 ]; then
+  . "$HERE/train-native.sh" || die "cannot load the native training recipe"
+  install_train_runtime || die "training profile installation failed"
+  kit="$PREFIX/share/train-kit"
+  mkdir -p "$kit/install/presets" "$kit/container" \
+    && cp "$HERE"/{install-native,train-native,train-wheels,train-partner}.sh "$kit/install/" \
+    && cp "$HERE"/presets/{mn5,lumi}.json "$kit/install/presets/" \
+    && cp "$REPO"/container/{VERSION,constraints.txt} "$kit/container/" \
+    && cp "$REPO"/{pyproject.toml,LICENSE,THIRD_PARTY.md,THIRD_PARTY-PACKAGES.md} "$kit/" \
+    || die "cannot install the training kit templates"
+  write_launcher_and_version
+  exit 0
+fi
+
 if [ "$DRY_RUN" = 1 ]; then
   write_launcher_and_version
   cat <<EOF
@@ -269,7 +304,7 @@ if [ "$WITH_EMU" = 1 ]; then
       "earth2studio @ https://github.com/NVIDIA/earth2studio/archive/8fa7acb28b082e83a0718e8d2ed137fd375a11fe.tar.gz#sha256=db814396dff3fe021d9af70bf10a6f80577694416eeb8b70b8b504685df4ff20" \
       "nvidia-physicsnemo @ https://github.com/NVIDIA/physicsnemo/archive/1dacf8d691bb0ab987e8832debacab2dbe0043bb.tar.gz#sha256=ee6a06672258bbb7f20a4554725a5f22b9c504d67f57b4f49561d9cc577f09ae" \
       omegaconf hydra-core lightning tensordict timm diffusers lovely-tensors lovely-numpy matplotlib torchmetrics einops cftime netCDF4 pyyaml torch_harmonics \
-      axial-attention fasteners \
+      axial-attention fasteners cartopy \
     && rm -rf "$PREFIX/build/cuda-build" \
     && "$PREFIX/venv-emu/bin/pip" install --target "$PREFIX/build/cuda-build" \
       "nvidia-cuda-nvcc==13.0.88" "nvidia-cuda-crt==13.0.88" "nvidia-cuda-cccl==13.0.85" "nvidia-cuda-runtime==13.0.96" "nvidia-nvvm==13.0.88" \

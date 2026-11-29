@@ -1,0 +1,860 @@
+{
+  "schema": "aimip-train-references v1",
+  "notes": "Authors' training reference registry (data only). Static registry status is 'not-yet' (or 'aimip-extension' for LoRA); measured per-machine statuses come exclusively from parity.json artifacts. user_keys are exact leaf keys only — never whole subtrees and never precision.",
+  "models": {
+    "ace2-era5": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "70c966ed5b8843806c2af022dd41872e0de76fa8",
+        "archive_sha256": "4d7271a573dbc3915fbd86720dc35e2d7a8acb10d481d1d0b0c3d01569c72e3d"
+      },
+      "config": {
+        "path": "configs/ace-train-config.yaml",
+        "sha256": "58a5c6bbdf72c50269743155d009069cff4482e60358d56193de293174bce259"
+      },
+      "entry": "python -m fme.ace.train {config}",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "checkpoint_every_n_batches",
+        "log_train_every_n_batches",
+        "train_evaluation_samples",
+        "logging/log_to_wandb",
+        "logging/log_to_screen",
+        "logging/log_to_file",
+        "train_loader/dataset/data_path",
+        "train_loader/dataset/file_pattern",
+        "train_loader/dataset/engine",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "train_loader/sample_with_replacement",
+        "validation_loader/dataset/data_path",
+        "validation_loader/dataset/file_pattern",
+        "validation_loader/dataset/engine",
+        "validation_loader/batch_size",
+        "validation_loader/num_data_workers",
+        "validation_loader/sample_with_replacement",
+        "stepper_training/parameter_init/weights_path"
+      ],
+      "status": "not-yet",
+      "reported_loss_diff_cause": {
+        "summary": "fme 2026.1.1 (70c966ed) reduces MSE inside fused aten::mse_loss(reduction='mean'), whereas fme 2026.5.1 computes unreduced MSELoss(reduction='none') and reduces via LossOutput.total() -> self._loss.mean(). Forward FP32 reduction order differs by ~1e-7 while elementwise MSE gradients (2*(pred-target)/N), optimizer updates, weights, and buffers remain bit-identical.",
+        "author_source_lines": [
+          "fme/core/loss.py:402 (torch.nn.MSELoss(reduction='mean'))",
+          "fme/core/loss.py:471 (StepLoss.forward returns scalar * step_weight)",
+          "fme/core/loss.py:527-530 (StepLossConfig.build passes reduction='mean')",
+          "fme/ace/stepper/single_module.py:1629-1632 (accumulates scalar step_loss directly)"
+        ],
+        "aimip_source_lines": [
+          "fme/core/loss.py:52-75 (LossOutput.total reduces via self._loss.mean())",
+          "fme/core/loss.py:151-157,554-559 (WeightedMappingLoss/StepLoss wrap unreduced tensor in LossOutput)",
+          "fme/core/loss.py:485,615-618 (StepLossConfig.build passes reduction='none' to torch.nn.MSELoss)",
+          "fme/ace/stepper/single_module.py:1661 (step_total_loss = step_loss.total())"
+        ]
+      },
+      "notes": "AIMIP Phase-1 ACE2.1-ERA5 recipe (ai2cm/ACE2.1-ERA5-AIMIP v0.1). Baseline config in ai2cm/ace@4ca6589b5189e82b89ea3c500862871a703d0ded: configs/baselines/era5/ace-train-config.yaml (sha256 b2e3013d9b30fd6f07d6d7d8673ea6892d283a21ac4cac7e6c1da7176d122dbe)."
+    },
+    "ace2-som": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "af79580d046e68f5271f4a297a56939952a5bcde",
+        "archive_sha256": "87f55d2770fae9cf185cad6215932656b4f2a8d683837d0e66eff28a482564ec"
+      },
+      "config": {
+        "path": "ACE2-SOM-experiments/base-config-multi-climate.yaml",
+        "sha256": "98ec885297f51a30908ce3e8138d2882c1060875c5d7fe4ffcfd471dcf42c62f"
+      },
+      "entry": "python -m fme.ace.train {config}",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "checkpoint_every_n_batches",
+        "log_train_every_n_batches",
+        "train_evaluation_samples",
+        "logging/log_to_wandb",
+        "logging/log_to_screen",
+        "logging/log_to_file",
+        "train_loader/dataset/data_path",
+        "train_loader/dataset/file_pattern",
+        "train_loader/dataset/engine",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "train_loader/sample_with_replacement",
+        "validation_loader/dataset/data_path",
+        "validation_loader/dataset/file_pattern",
+        "validation_loader/dataset/engine",
+        "validation_loader/batch_size",
+        "validation_loader/num_data_workers",
+        "validation_loader/sample_with_replacement",
+        "stepper_training/parameter_init/weights_path"
+      ],
+      "status": "not-yet",
+      "notes": "Released allenai/ACE2-SOM checkpoint was trained from ai2cm/ace2-som-paper@58c4fac43b8b (tarball sha256 7d7e474f7cf951a99bcad35336690ff58d19acc58fc03f35d7abcc8e66fa076a) ACE2-SOM-experiments/base-config-multi-climate.yaml on ai2cm/ace@af79580d046e (train_on_multiple_climates.py:13, 2024-07-19; no total_energy_budget_correction or 3D radiative heating outputs). Later ai2cm/ace@4ca6589b configs/baselines/shield-som/ace-train-config.yaml (added 2025-07-25) differs in wrapped_step corrector and out_names and is rejected by the architecture guard. Authors' arm runs in reference-only 2024 fme venv (--author-python, torch 2.4.1+cu121 vs AIMIP torch 2.9)."
+    },
+    "ace2-shield": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "c8336903ecc6651fb304f36e19fda4a2b37e4aea",
+        "archive_sha256": "5f28af87d3692b137aeed60552d5e6fdcaa4315f1159e8007e2f9889feeb2efe"
+      },
+      "config": {
+        "path": "experiments/training-shield-amip/base-config.yaml",
+        "sha256": "655099298d940548c86edabd0d2e684c7cf1ef788d96ec23fcec86b421d16f2b"
+      },
+      "entry": "python -m fme.ace.train {config}",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "checkpoint_every_n_batches",
+        "log_train_every_n_batches",
+        "train_evaluation_samples",
+        "logging/log_to_wandb",
+        "logging/log_to_screen",
+        "logging/log_to_file",
+        "train_loader/dataset/data_path",
+        "train_loader/dataset/file_pattern",
+        "train_loader/dataset/engine",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "train_loader/sample_with_replacement",
+        "validation_loader/dataset/data_path",
+        "validation_loader/dataset/file_pattern",
+        "validation_loader/dataset/engine",
+        "validation_loader/batch_size",
+        "validation_loader/num_data_workers",
+        "validation_loader/sample_with_replacement",
+        "stepper_training/parameter_init/weights_path"
+      ],
+      "status": "not-yet",
+      "notes": "Released allenai/ACE2-SHiELD checkpoint was trained from ai2cm/ace2-paper@4d080c490e80 (tarball sha256 491b5a018597d5156e759eb53e1723f828c3bfb2cde9a9d25ec516f7aa2c71a3) experiments/training-shield-amip/base-config.yaml on ai2cm/ace@c8336903ecc6 (run.py:13, 2024-08-20). Later ai2cm/ace@4ca6589b configs/baselines/amip-c96-shield/train-ace2.yaml (added 2025-10-16 in 8184b60d) uses post-refactor single_module vs the checkpoint's legacy flat/migrated multi_call stepper and is rejected by the architecture guard. Authors' arm runs in reference-only 2024 fme venv (--author-python, torch 2.4.1+cu121 vs AIMIP torch 2.9)."
+    },
+    "ace2s-shield-plus": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "4ca6589b5189e82b89ea3c500862871a703d0ded",
+        "archive_sha256": "f6a4b46887292323de9117024c1e7c67db52aa6a237a4e63b5bf07dd99f1d0e0"
+      },
+      "config": {
+        "path": "one-step-pre-train-config-full.yaml",
+        "sha256": "e27a611a541ba9f9ae5d6d1737979b6c43b4aae2269a174c2f0d9b9fb5eabb23"
+      },
+      "entry": "python -m fme.ace.train {config}",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "checkpoint_every_n_batches",
+        "log_train_every_n_batches",
+        "train_evaluation_samples",
+        "logging/log_to_wandb",
+        "logging/log_to_screen",
+        "logging/log_to_file",
+        "train_loader/dataset/data_path",
+        "train_loader/dataset/file_pattern",
+        "train_loader/dataset/engine",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "train_loader/sample_with_replacement",
+        "validation_loader/dataset/data_path",
+        "validation_loader/dataset/file_pattern",
+        "validation_loader/dataset/engine",
+        "validation_loader/batch_size",
+        "validation_loader/num_data_workers",
+        "validation_loader/sample_with_replacement",
+        "stepper_training/parameter_init/weights_path"
+      ],
+      "status": "not-yet",
+      "notes": "One-step pre-training recipe from ACE2S-SHiELD+ paper (ai2cm/ace@4ca6589b5189); pending deterministic parity.json."
+    },
+    "hiro-acev2": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "fme==2026.10.0",
+        "pin_kind": "release-package",
+        "package_name": "fme",
+        "package_version": "2026.10.0",
+        "archive_sha256": null
+      },
+      "config": {
+        "path": "configs/ace/fine-tune-xshield.yaml",
+        "sha256": "09dd0ff196f0e10d3e122a4e87c13693cb18109a12d6902a1275907952bc7fa4"
+      },
+      "entry": "python -m fme.ace.train {config}",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "checkpoint_every_n_batches",
+        "log_train_every_n_batches",
+        "train_evaluation_samples",
+        "logging/log_to_wandb",
+        "logging/log_to_screen",
+        "logging/log_to_file",
+        "train_loader/dataset/data_path",
+        "train_loader/dataset/file_pattern",
+        "train_loader/dataset/engine",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "train_loader/sample_with_replacement",
+        "validation/loader/dataset/data_path",
+        "validation/loader/dataset/file_pattern",
+        "validation/loader/dataset/engine",
+        "validation/loader/batch_size",
+        "validation/loader/num_data_workers",
+        "validation/loader/sample_with_replacement",
+        "stepper_training/parameter_init/weights_path"
+      ],
+      "status": "not-yet",
+      "notes": "Fine-tune X-SHiELD config from hiro-acev2-manuscript (paper names no commit; fme 2026.10.0 overlay). Pending pinned source archive_sha256 and deterministic parity.json."
+    },
+    "ace2-eamv3": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "4ca6589b5189e82b89ea3c500862871a703d0ded",
+        "archive_sha256": "f6a4b46887292323de9117024c1e7c67db52aa6a237a4e63b5bf07dd99f1d0e0"
+      },
+      "config": {
+        "path": null,
+        "sha256": null
+      },
+      "entry": "python -m fme.ace.train {config}",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "train_loader/dataset/data_path",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "validation_loader/dataset/data_path",
+        "logging/log_to_wandb"
+      ],
+      "status": "no-public-trainer",
+      "notes": "No authors' training config for the released allenai/ACE2-EAMv3 checkpoint is published: checked 2026-11-28 in the full tree of ai2cm/ace@b6eb1d3b90d342d3673e75f0e4ff5bf79ce9c06d (main; E3SM entries are data-processing configs only, scripts/data_process/configs/e3sm-1deg-8layer*.yaml) and in the HF repo file list (ace2_EAMv3_ckpt.tar, forcing and initial-condition files, no training YAML). The fme trainer itself is public; the recipe of this checkpoint is not, so there is no authors' run to compare against."
+    },
+    "hiro-ace": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "82aa5536d543b832b9b2d999d5b7ea4c20fb58dc",
+        "archive_sha256": "679a8e5499d06b6328622c3bf77e29221b8aea8edb4e9bd2da34471cd0ac46e4",
+        "tree_sha256": "3f16ae2e0746b32fd2c4c65547d1b9367f50074ce7cfc31713e18b5e713b9bd4",
+        "tree_sha256_format": "rel-nul-sha256"
+      },
+      "config": {
+        "path": "configs/experiments/2025-11-15-ace2s-x-shield/train-x-shield-multi-step-fine-tuning.yaml",
+        "sha256": "773704bdcf6969c11bb1de5e8101379714515ffdf344566b67653a5ab638a7fa"
+      },
+      "entry": "python -m fme.ace.train {config}",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "checkpoint_every_n_batches",
+        "log_train_every_n_batches",
+        "train_evaluation_samples",
+        "logging/log_to_wandb",
+        "logging/log_to_screen",
+        "logging/log_to_file",
+        "train_loader/dataset/data_path",
+        "train_loader/dataset/file_pattern",
+        "train_loader/dataset/engine",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "train_loader/sample_with_replacement",
+        "validation_loader/dataset/data_path",
+        "validation_loader/dataset/file_pattern",
+        "validation_loader/dataset/engine",
+        "validation_loader/batch_size",
+        "validation_loader/num_data_workers",
+        "validation_loader/sample_with_replacement",
+        "stepper_training/parameter_init/weights_path"
+      ],
+      "status": "not-yet",
+      "notes": "Released ACE2S.ckpt of allenai/HiRO-ACE was trained with ai2cm/ace@82aa5536d543 (commit: Add training configs for ACE2S used in HiRO - ACE manuscript, #710; fme 2026.1.0): the stepper config stored in the checkpoint equals the stepper of configs/experiments/2025-11-15-ace2s-x-shield/train-x-shield-multi-step-fine-tuning.yaml on all 162 shared keys except the four statistics paths (None in the checkpoint, whose statistics are embedded); probe 2026-11-28 on Levante. Second stage of the authors' recipe (after pretrain-1-step-era5.yaml); fine-tuning from the released checkpoint compares against it. fme 2026.1.0 keeps loss, ensemble and forward-step schedule in stepper:, parity promotes them to stepper_training for the comparison only. ace2s and hiro-ace train the same ACE2S network of the HiRO-ACE release."
+    },
+    "ace2s": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "82aa5536d543b832b9b2d999d5b7ea4c20fb58dc",
+        "archive_sha256": "679a8e5499d06b6328622c3bf77e29221b8aea8edb4e9bd2da34471cd0ac46e4",
+        "tree_sha256": "3f16ae2e0746b32fd2c4c65547d1b9367f50074ce7cfc31713e18b5e713b9bd4",
+        "tree_sha256_format": "rel-nul-sha256"
+      },
+      "config": {
+        "path": "configs/experiments/2025-11-15-ace2s-x-shield/train-x-shield-multi-step-fine-tuning.yaml",
+        "sha256": "773704bdcf6969c11bb1de5e8101379714515ffdf344566b67653a5ab638a7fa"
+      },
+      "entry": "python -m fme.ace.train {config}",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "checkpoint_every_n_batches",
+        "log_train_every_n_batches",
+        "train_evaluation_samples",
+        "logging/log_to_wandb",
+        "logging/log_to_screen",
+        "logging/log_to_file",
+        "train_loader/dataset/data_path",
+        "train_loader/dataset/file_pattern",
+        "train_loader/dataset/engine",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "train_loader/sample_with_replacement",
+        "validation_loader/dataset/data_path",
+        "validation_loader/dataset/file_pattern",
+        "validation_loader/dataset/engine",
+        "validation_loader/batch_size",
+        "validation_loader/num_data_workers",
+        "validation_loader/sample_with_replacement",
+        "stepper_training/parameter_init/weights_path"
+      ],
+      "status": "not-yet",
+      "notes": "Released ACE2S.ckpt of allenai/HiRO-ACE was trained with ai2cm/ace@82aa5536d543 (commit: Add training configs for ACE2S used in HiRO - ACE manuscript, #710; fme 2026.1.0): the stepper config stored in the checkpoint equals the stepper of configs/experiments/2025-11-15-ace2s-x-shield/train-x-shield-multi-step-fine-tuning.yaml on all 162 shared keys except the four statistics paths (None in the checkpoint, whose statistics are embedded); probe 2026-11-28 on Levante. Second stage of the authors' recipe (after pretrain-1-step-era5.yaml); fine-tuning from the released checkpoint compares against it. fme 2026.1.0 keeps loss, ensemble and forward-step schedule in stepper:, parity promotes them to stepper_training for the comparison only. ace2s and hiro-ace train the same ACE2S network of the HiRO-ACE release."
+    },
+    "samudrace-cm4": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "1beed63512e307ef4c66b579eedc940e196451a1",
+        "archive_sha256": null
+      },
+      "config": {
+        "path": null,
+        "sha256": null
+      },
+      "entry": "python -m fme.coupled.train {config}",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "checkpoint_every_n_batches",
+        "log_train_every_n_batches",
+        "train_evaluation_samples",
+        "logging/log_to_wandb",
+        "logging/log_to_screen",
+        "logging/log_to_file",
+        "train_loader/dataset/ocean/data_path",
+        "train_loader/dataset/ocean/file_pattern",
+        "train_loader/dataset/ocean/engine",
+        "train_loader/dataset/atmosphere/data_path",
+        "train_loader/dataset/atmosphere/file_pattern",
+        "train_loader/dataset/atmosphere/engine",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "validation_loader/dataset/ocean/data_path",
+        "validation_loader/dataset/ocean/file_pattern",
+        "validation_loader/dataset/ocean/engine",
+        "validation_loader/dataset/atmosphere/data_path",
+        "validation_loader/dataset/atmosphere/file_pattern",
+        "validation_loader/dataset/atmosphere/engine",
+        "validation_loader/batch_size",
+        "validation_loader/num_data_workers",
+        "stepper_training/parameter_init/checkpoint_path"
+      ],
+      "status": "no-public-trainer",
+      "notes": "No faithful authors' training config is published for the Sep/Oct 2025 released checkpoint (allenai/SamudrACE-CM4-piControl, fme>=2025.10.0 = 1beed63512e3): ai2cm/SamudrACE-CM4-piControl-GRL@4e8c3558 contains only figure notebooks and runs.yaml (no training YAML), and ai2cm/ace configs/baselines/cm4-piControl/ was added 6 months later (2026-04-08, 65b4836b PR #898) with a different atmosphere corrector and crps_training schema (rejected by the architecture guard). The one other coupled training config, ai2cm/ace configs/experiments/2025-03-06-coupled-ocean-fraction/coupled-train-config.yaml, is not this checkpoint either: probe 2026-11-28 on Levante against the checkpoint stepper config, ocean_fraction_prediction.sea_ice_fraction_name is ocean_sea_ice_fraction in the checkpoint and sea_ice_fraction in the YAML, and only 26 of 376 YAML leaves are shared."
+    },
+    "samudrace-e3smv3": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "4ca6589b5189e82b89ea3c500862871a703d0ded",
+        "archive_sha256": "f6a4b46887292323de9117024c1e7c67db52aa6a237a4e63b5bf07dd99f1d0e0"
+      },
+      "config": {
+        "path": null,
+        "sha256": null
+      },
+      "entry": "python -m fme.coupled.train {config}",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "train_loader/dataset/ocean/data_path",
+        "train_loader/dataset/atmosphere/data_path",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "validation_loader/dataset/ocean/data_path",
+        "validation_loader/dataset/atmosphere/data_path",
+        "logging/log_to_wandb"
+      ],
+      "status": "no-public-trainer",
+      "notes": "No authors' coupled training config for the released allenai/SamudrACE-E3SMv3 checkpoints is published: checked 2026-11-28 in the full tree of ai2cm/ace@b6eb1d3b90d342d3673e75f0e4ff5bf79ce9c06d (main; E3SMv3 entries are data-processing configs only, scripts/data_process/configs/E3SMv3-piControl-*.yaml and e3smv3-coupled-atm-1deg.yaml; the one coupled training config, configs/experiments/2025-03-06-coupled-ocean-fraction/coupled-train-config.yaml, reads CM4 piControl data) and in the HF repo file list (three checkpoint tars, inference-config.yaml, forcing and initial conditions, no training YAML)."
+    },
+    "archesweather": {
+      "source": {
+        "repo": "INRIA/geoarches",
+        "ref": "4d0c77a1cd48f3cbc0dc1b367a20abec495c2196",
+        "archive_sha256": "71fda70b4454639dc1f1d6f75096e1a50a5a829aca3f11a2bb3a72684e5c69a1",
+        "tree_sha256": "0bac016742260e3213e6ee1d2e03c93c16182e523c317d0acb709493114f8688"
+      },
+      "config": {
+        "path": "geoarches/configs/experiment/aimip_archesweather.yaml",
+        "sha256": "7ae5cb0c8c7c060f7fbe5334b872bc02c7d4ff504e6ba3db51934cc3b42bb72a"
+      },
+      "entry": "python -m geoarches.main_hydra experiment=aimip_archesweather",
+      "user_keys": [
+        "experiment",
+        "exp_dir",
+        "name",
+        "seed",
+        "cluster",
+        "cluster/batch_size",
+        "cluster/cpus",
+        "cluster/gpus",
+        "max_steps",
+        "save_step_frequency",
+        "dataloader/dataset/path",
+        "dataloader/dataset/forcings_path",
+        "dataloader/dataset/forcings_stats_path",
+        "stats/module/norm_file",
+        "limit_val_batches",
+        "log",
+        "load_ckpt"
+      ],
+      "status": "not-yet",
+      "notes": "Runs authors' geoarches.main_hydra directly; authors' arm is plain `python -m geoarches.main_hydra experiment=aimip_archesweather` with exact leaf user_keys only."
+    },
+    "archesweathergen": {
+      "source": {
+        "repo": "INRIA/geoarches",
+        "ref": "4d0c77a1cd48f3cbc0dc1b367a20abec495c2196",
+        "archive_sha256": "71fda70b4454639dc1f1d6f75096e1a50a5a829aca3f11a2bb3a72684e5c69a1",
+        "tree_sha256": "0bac016742260e3213e6ee1d2e03c93c16182e523c317d0acb709493114f8688"
+      },
+      "config": {
+        "path": "geoarches/configs/experiment/aimip_archesweathergen.yaml",
+        "sha256": "2adc4e708a5730a86f8c38f54d63617623fa110aa0fe46ccbcb726dbf7d80605"
+      },
+      "entry": "python -m geoarches.main_hydra experiment=aimip_archesweathergen",
+      "user_keys": [
+        "experiment",
+        "exp_dir",
+        "name",
+        "seed",
+        "cluster",
+        "cluster/batch_size",
+        "cluster/cpus",
+        "cluster/gpus",
+        "max_steps",
+        "save_step_frequency",
+        "module/module/load_deterministic_model",
+        "module/compute_state_scaler_args/residual_stats_path",
+        "stats/module/residual_stats_path",
+        "dataloader/dataset/path",
+        "dataloader/dataset/forcings_path",
+        "dataloader/dataset/forcings_stats_path",
+        "stats/module/norm_file",
+        "limit_val_batches",
+        "log",
+        "load_ckpt"
+      ],
+      "status": "not-yet",
+      "notes": "Runs authors' geoarches.main_hydra directly; dataloader.dataset.pred_path=null (on-the-fly 4-seed Mx4 under 16-mixed, permitted by archesweathergen-aimip.yaml:18) is audited explicitly as a named difference, not hidden in user_keys."
+    },
+    "archesclimate-ssp": {
+      "source": {
+        "repo": "grahamclyne/ArchesClimate-SSP",
+        "ref": "06ce82dca2414db4f1b3d6940b61c5cd723f4620",
+        "archive_sha256": "e56e082040f375e851a9e1928f959de0e2d5a1b97e145424be4e6d1fba5735e4",
+        "tree_sha256": "5cd1d90a0be28d65088e8162764c4ddc57a697f09eceddc89b88c429275d9006",
+        "tree_sha256_format": "arches-tree"
+      },
+      "config": {
+        "path": "configs/module/archesclimate-ssp-deterministic.yaml",
+        "sha256": "e5f0a4048f97181dfb28a1bad5f619c9eda39c02fd04b9a196bced0cb4d4a25d"
+      },
+      "entry": "python main_hydra.py module=archesclimate-ssp-deterministic cluster=external",
+      "user_keys": [
+        "module",
+        "cluster",
+        "cluster/data_root",
+        "exp_dir",
+        "model_dir",
+        "name",
+        "module/module/name",
+        "seed",
+        "cluster/batch_size",
+        "cluster/cpus",
+        "cluster/gpus",
+        "cluster/launcher/nodes",
+        "max_steps",
+        "max_epochs",
+        "dataloader/dataset/path",
+        "dataloader/dataset/forcings_path",
+        "limit_val_batches",
+        "log",
+        "warmstart_ckpt_path"
+      ],
+      "status": "not-yet",
+      "notes": "Runs authors' main_hydra.py with module=archesclimate-ssp-deterministic cluster=external directly; compile=False (configs/config.yaml:41) and warmstart_strict=False (weights-only init from published checkpoint) are audited explicitly as named (s) differences, not hidden in user_keys. Upstream ArchesClimate-SSP carries no licence; caller supplies pinned checkout via AIMIP_ARCHES_CODE or $AIMIP_DATA/code/ArchesClimate-SSP."
+    },
+    "md-1.5": {
+      "source": {
+        "repo": "kjhall01/monthly-diffusion",
+        "ref": "b077d3bcbf602a6b363d5a9da28cf1dc3583c4fb",
+        "archive_sha256": "a11ce4d8c5434653d19426a0a45346b2cf0aa43338167514ed55c8fec09fdded",
+        "tree_sha256": "3fb285946e40a72b2dfd1e806601c95cda6cf285392834726c5bf03ec0a96f28",
+        "tree_sha256_format": "sha256sum"
+      },
+      "config": {
+        "path": "scripts/train_conditional_pvae_on_era5.py",
+        "sha256": "93989ecad86fa292bf1b3e9ca0cca343438e3dbbf79ba245caf69e290cbec41a"
+      },
+      "entry": "python scripts/train_conditional_pvae_on_era5.py",
+      "user_keys": [
+        "data_dir",
+        "output_dir",
+        "batch_size",
+        "max_steps",
+        "seed",
+        "num_workers"
+      ],
+      "status": "not-yet",
+      "notes": "Pinned kjhall01/monthly-diffusion@b077d3bcbf60; pending deterministic parity.json."
+    },
+    "cbottle-3d": {
+      "source": {
+        "repo": "NVlabs/cBottle",
+        "ref": "f0f519987589cc0b368ab892a1adfb2fb30a5587",
+        "archive_sha256": "904e2e2e563b0c035f961e235d4081c4800fc4b1ab2767a507016ae2f2144fc1",
+        "tree_sha256": "273cb2aeddd419dcd233cf81be8139b664f48366e308db66f98fe06529cd71ce"
+      },
+      "config": {
+        "path": "scripts/train_coarse.py",
+        "sha256": "ef07fc4394a06ea6e415ffe27ff19ec8947bd1a5c4ab3277bf9bbb39b07503c3"
+      },
+      "entry": "python scripts/train_coarse.py",
+      "user_keys": [
+        "run_dir",
+        "seed",
+        "batch_size",
+        "batch_gpu",
+        "total_ticks",
+        "steps_per_tick",
+        "state_dump_ticks",
+        "snapshot_ticks",
+        "dataloader_num_workers"
+      ],
+      "status": "not-yet",
+      "notes": "Pinned NVlabs/cBottle@f0f519987589 subclassing hash-pinned scripts/train_coarse.py:TrainingLoop directly (inheriting learning_rate, get_optimizer, get_loss_fn, _curry_net, setup_sigma_bins, and train_step verbatim; overriding only I/O, synthetic data loader, validate no-op, and checkpoint-derived ModelConfigV1 get_network); low-noise specialist bounds (noise_distribution=log_uniform, sigma_max=10.0) and the five checkpoint-derived architecture fields (use_labels, monthly_sst_input, ibtracs_input, network/model_channels, network/include_legacy_calendar_bug) are audited explicitly as named (s) differences, not user_keys."
+    },
+    "camulator": {
+      "source": {
+        "repo": "WillyChap/miles-credit",
+        "ref": "d0eb9add439f09bd25883f4393296f3266b5876d",
+        "archive_sha256": "be2a070ca9233a24ebd2baa5a644d10ef4780726394f6a7f37d2577f47106abb",
+        "tree_sha256": "c560d3bf679f5651b7e47341ca564caac9225ed701ec020a57b1680253ff577b",
+        "tree_sha256_format": "sha256sum"
+      },
+      "config": {
+        "path": "climate/camulator_config.yml",
+        "sha256": "b8b0e53b26bfa8b013468bfac22bae2c028a18e4a28fd3e10ebdf4154ab26743"
+      },
+      "entry": "python applications/train.py -c {config}",
+      "user_keys": [
+        "save_loc",
+        "seed",
+        "data/save_loc",
+        "data/save_loc_surface",
+        "data/save_loc_dynamic_forcing",
+        "data/save_loc_diagnostic",
+        "data/save_loc_static",
+        "data/save_loc_physics",
+        "data/mean_path",
+        "data/std_path",
+        "data/valid_years",
+        "model/post_conf/tracer_fixer/mean_path",
+        "model/post_conf/tracer_fixer/std_path",
+        "model/post_conf/global_mass_fixer/mean_path",
+        "model/post_conf/global_mass_fixer/std_path",
+        "model/post_conf/global_mass_fixer/save_loc_physics",
+        "model/post_conf/global_water_fixer/mean_path",
+        "model/post_conf/global_water_fixer/std_path",
+        "model/post_conf/global_water_fixer/save_loc_physics",
+        "model/post_conf/global_energy_fixer_updown/mean_path",
+        "model/post_conf/global_energy_fixer_updown/std_path",
+        "model/post_conf/global_energy_fixer_updown/save_loc_physics",
+        "loss/latitude_weights",
+        "trainer/mode",
+        "trainer/train_batch_size",
+        "trainer/valid_batch_size",
+        "trainer/batches_per_epoch",
+        "trainer/valid_batches_per_epoch",
+        "trainer/thread_workers",
+        "trainer/valid_thread_workers",
+        "trainer/skip_validation",
+        "trainer/epochs",
+        "trainer/num_epoch",
+        "trainer/start_epoch",
+        "trainer/reload_epoch",
+        "trainer/load_weights",
+        "trainer/save_every_epoch",
+        "trainer/save_backup_weights",
+        "trainer/save_best_weights"
+      ],
+      "status": "not-yet",
+      "notes": "Pinned WillyChap/miles-credit@d0eb9add439f applications/train.py -c climate/camulator_config.yml; preserves authors' FP32 amp=False, lr=1e-4, weight_decay=0, grad_max_norm=1.0, forecast_len=2, and conservation_loss_weight=0.05; pending cluster parity.json."
+    },
+    "spherical-dyffusion": {
+      "source": {
+        "repo": "Rose-STL-Lab/spherical-dyffusion",
+        "ref": "a10b3e7f1ae529193537a128c86b531adb45f23b",
+        "archive_sha256": "ec3b96dec5c3648441199903651883e6485dd0a3e385ee4e7f17119a094fa6d7",
+        "tree_sha256": "21c0c611999d10c5d8904b4d3f828320677ee9628a062f9fc1e31a4e5944106a",
+        "tree_sha256_format": "sha256sum"
+      },
+      "config": {
+        "path": "src/configs/experiment/fv3gfs_dyffusion.yaml",
+        "sha256": "f7f2fb9bdc2dfbc3f016b0be3f1b82f2adf63e8322791c64c8662770ca6a2b36"
+      },
+      "entry": "python run.py experiment=fv3gfs_dyffusion",
+      "user_keys": [
+        "experiment",
+        "work_dir",
+        "ckpt_dir",
+        "log_dir",
+        "name",
+        "seed",
+        "datamodule/data_dir",
+        "datamodule/data_dir_stats",
+        "datamodule/batch_size",
+        "datamodule/eval_batch_size",
+        "datamodule/num_workers",
+        "trainer/devices",
+        "trainer/num_nodes",
+        "trainer/max_epochs",
+        "trainer/max_steps",
+        "trainer/limit_val_batches",
+        "trainer/num_sanity_val_steps",
+        "diffusion/interpolator_run_id",
+        "diffusion/interpolator_local_checkpoint_path",
+        "diffusion/interpolator_local_config_path",
+        "logger",
+        "print_config"
+      ],
+      "staged_config_patch": {
+        "cause": "upstream-defaults-override-keyword (fv3gfs.yaml:9)",
+        "file": "src/configs/experiment/fv3gfs.yaml",
+        "first_default_source": "src/configs/module/_base_experiment_config.yaml:5",
+        "original_sha256": "83e333278a703e784fdd69de6d9c0a633c3e5c042426f9d83822880bcf7ad0a4"
+      },
+      "staged_config_patches": [
+        {
+          "cause": "upstream-defaults-override-keyword (fv3gfs.yaml:9)",
+          "file": "src/configs/experiment/fv3gfs.yaml",
+          "first_default_source": "src/configs/module/_base_experiment_config.yaml:5",
+          "original_sha256": "83e333278a703e784fdd69de6d9c0a633c3e5c042426f9d83822880bcf7ad0a4"
+        },
+        {
+          "cause": "upstream-missing-base-dyffusion (diffusion/dyffusion.yaml:4)",
+          "file": "src/configs/diffusion/dyffusion.yaml",
+          "original_sha256": "6aa55ae262dcb81f75141bd5fcf135fe6f722e424a1ae6054f75c567a7b7b18f"
+        }
+      ],
+      "provenance": {
+        "upstream_composable_as_is": false,
+        "comparison_scope": "same-patched-config",
+        "staged_patch_count": 2,
+        "note": "authors' published tree at a10b3e7f cannot compose as-is (two staged patches: upstream-defaults-override-keyword (fv3gfs.yaml:9) and upstream-missing-base-dyffusion (diffusion/dyffusion.yaml:4 deleted)); verdict compares our trainer against the authors' trainer on the same patched config, not against a runnable authors' setup"
+      },
+      "status": "not-yet",
+      "notes": "Authors' published tree at a10b3e7f cannot compose as-is (two staged patches: upstream-defaults-override-keyword (fv3gfs.yaml:9, overriding module/_base_experiment_config.yaml:5) and upstream-missing-base-dyffusion (diffusion/dyffusion.yaml:4 deleted)); parity compares our trainer against the authors' trainer on the same per-run patched config without modifying the pinned tree, not against a runnable authors' setup. Released interpolator stays frozen with authors' optimizer/EMA/precision(16)/clip(0.5); callbacks=default, module.optimizer.name=adamw (fv3gfs.yaml:19), diffusion.hack_for_imprecise_interpolation=True (ckpts_from_huggingface_10years.yaml:29), and smoke validation horizons are audited explicitly as named (s) differences."
+    },
+    "samudra-om4": {
+      "source": {
+        "repo": "M2LInES/Samudra",
+        "ref": "85474ae697f42a9902f714bfd0a72cf077a53ff9",
+        "archive_sha256": "e89997c07e3ae3d3e15c2fc0ee6cfba2f922e0d434e16b969fe8073c9660e0bf",
+        "tree_sha256": "0f98338b3babd02272d7b0d12cd3ad9d2e246ea19b0205bd2acb6150b70899f5"
+      },
+      "config": {
+        "path": "configs/exp/train_unet_global_3D_all_hfds_anom_1975.yaml",
+        "sha256": "a3f0b8c7afb750c7544d9c63b35b99b6a763dc68c64d98a3797d95ece7746f48"
+      },
+      "entry": "python submitit_hydra.py compute=local exp=train_unet_global_3D_all_hfds_anom_1975",
+      "user_keys": [
+        "output_dir",
+        "nets_dir",
+        "base_output_dir",
+        "experiment_dir",
+        "name",
+        "data_dir",
+        "data_zarr",
+        "data_means_zarr",
+        "data_stds_zarr",
+        "wet_file",
+        "grid_file",
+        "rand_seed",
+        "epochs",
+        "num_workers",
+        "resume_ckpt_path"
+      ],
+      "status": "not-yet",
+      "notes": "Released samudra_thermo_dynamic_seed1.pt comes from the authors' 2024 run (wandb_name 2024-09-09-convnextunet_v021_hist1_hfds_anom_1975//batch_size=4,epochs=70,hist=1,rand_seed=15,region=global_3D,scheduler=True,unet.ch_width=[157,200,250,300,400],wandb.mode=online, epoch 55, CosineAnnealingWarmRestarts T=70, 158->154 ConvNeXt UNet; 2026 preset at 187a0c0f takes 162 channels and cannot load these weights). Matching code is M2LInES/Samudra@85474ae697f4 src/train_3D.py + configs/exp/train_unet_global_3D_all_hfds_anom_1975.yaml (+ unet_3D_all.yaml sha256 36506bf8...). Release overrides from wandb_name (batch_size=4, hist=1, region=global_3D, scheduler=True, unet.ch_width=[157->158,...], n_out=154, T=70) and parity sample slicing (N_samples, N_val) are audited explicitly as named (s) differences; OM4_wetmask and Grid_New.nc are materialized verbatim from the public OSN OM4 store's wetmask and areacello coordinates."
+    },
+    "dlesym-v1.0": {
+      "source": {
+        "repo": "NVIDIA/physicsnemo",
+        "ref": "1dacf8d691bb0ab987e8832debacab2dbe0043bb",
+        "archive_sha256": null
+      },
+      "config": {
+        "path": null,
+        "sha256": null
+      },
+      "entry": "python examples/weather/dlwp_healpix/train.py",
+      "user_keys": [
+        "output_dir",
+        "seed",
+        "data/path",
+        "trainer/max_epochs",
+        "trainer/batch_size",
+        "trainer/num_workers"
+      ],
+      "status": "no-public-trainer",
+      "notes": "No training recipe for the released DLESyM v1.0 networks is published: the release package (checkpoints/v1.0/config.yaml and config.yaml, four atmos and four ocean .mdlus files) holds the inference configuration only (variables, input/output times, scaling); NVIDIA/physicsnemo@1dacf8d691bb examples/weather/dlwp_healpix ships example hpx32 configs, not the release recipe; AtmosSci-DLESM/DLESyM@91ffcbe83f74 publishes the resolved Hydra configs of its own v0 models (models/dlwp, models/dlom), not of v1.0. Checked 2026-11-28. The trainers are public; the recipe of this release is not, so there is no authors run to compare against."
+    },
+    "dlesym-v1.1": {
+      "source": {
+        "repo": "NVIDIA/physicsnemo",
+        "ref": "1dacf8d691bb0ab987e8832debacab2dbe0043bb",
+        "archive_sha256": null
+      },
+      "config": {
+        "path": null,
+        "sha256": null
+      },
+      "entry": "python examples/weather/dlwp_healpix/train.py",
+      "user_keys": [
+        "output_dir",
+        "seed",
+        "data/path",
+        "trainer/max_epochs",
+        "trainer/batch_size",
+        "trainer/num_workers"
+      ],
+      "status": "not-yet",
+      "notes": "Public trainers exist (NVIDIA/physicsnemo@1dacf8d691bb examples/weather/dlwp_healpix and AtmosSci-DLESM/DLESyM@91ffcbe83f74 scripts/train.py); released model training configs and data description are not published yet."
+    },
+    "dlesym-v0-isccp": {
+      "source": {
+        "repo": "AtmosSci-DLESM/DLESyM",
+        "ref": "91ffcbe83f74ff69255ed3c7a5b44c3953c2639b",
+        "archive_sha256": "3d1f1420b98897030711444d9b51e935d81d02d2493ec5327cda09e4ae3941e6",
+        "tree_sha256": "1979ece67aa62d4d9f1cbf74f5b91afc0b36bd612b93f9801eb9b1d969118080"
+      },
+      "config": {
+        "path": "models/dlwp/.hydra/config.yaml",
+        "sha256": "4450e142be81c3ef2fd107420927af7ebf59aef7aaaf1e6c227f1a667880f618"
+      },
+      "entry": "python scripts/train.py --config-path <dir> --config-name config",
+      "user_keys": [
+        "output_dir",
+        "seed",
+        "num_workers",
+        "checkpoint_name",
+        "load_weights_only",
+        "data/src_directory",
+        "data/dst_directory",
+        "data/dataset_name",
+        "data/splits/train_date_start",
+        "data/splits/train_date_end",
+        "data/splits/val_date_start",
+        "data/splits/val_date_end",
+        "data/splits/test_date_start",
+        "data/splits/test_date_end",
+        "data/module/src_directory",
+        "data/module/dst_directory",
+        "data/module/dataset_name",
+        "data/module/splits/train_date_start",
+        "data/module/splits/train_date_end",
+        "data/module/splits/val_date_start",
+        "data/module/splits/val_date_end",
+        "data/module/splits/test_date_start",
+        "data/module/splits/test_date_end",
+        "data/module/num_workers",
+        "trainer/max_epochs",
+        "trainer/output_dir"
+      ],
+      "status": "not-yet",
+      "notes": "Atmosphere network trained via AtmosSci-DLESM/DLESyM@91ffcbe83f74 training/dlwp/trainer/trainer.py:Trainer subclass using the released Git LFS Hydra config models/dlwp/.hydra/config.yaml (sha256 4450e142..., experiment hpx64_coupled-dlwp-olr_seed0: HEALPixRecUNet, WeightedMSE, Adam lr=2e-4, batch_size=14, CosineAnnealingLR T_max=max_epochs eta_min=4e-5, amp_mode=fp16, max_norm=0.25, CoupledTimeSeriesDataModule with ConstantCoupler). Parity compares our Trainer subclass against plain scripts/train.py on the same synthetic Zarr split and released atmos_model_0.mdlus warm-start weights."
+    },
+    "dlesym-aimip": {
+      "source": {
+        "repo": "AtmosSci-DLESM/DLESyM",
+        "ref": "91ffcbe83f74ff69255ed3c7a5b44c3953c2639b",
+        "archive_sha256": "3d1f1420b98897030711444d9b51e935d81d02d2493ec5327cda09e4ae3941e6",
+        "tree_sha256": "1979ece67aa62d4d9f1cbf74f5b91afc0b36bd612b93f9801eb9b1d969118080"
+      },
+      "config": {
+        "path": "models/dlwp/.hydra/config.yaml",
+        "sha256": "4450e142be81c3ef2fd107420927af7ebf59aef7aaaf1e6c227f1a667880f618"
+      },
+      "entry": "python scripts/train.py --config-path <dir> --config-name config",
+      "user_keys": [
+        "output_dir",
+        "seed",
+        "num_workers",
+        "checkpoint_name",
+        "load_weights_only",
+        "data/src_directory",
+        "data/dst_directory",
+        "data/dataset_name",
+        "data/splits/train_date_start",
+        "data/splits/train_date_end",
+        "data/splits/val_date_start",
+        "data/splits/val_date_end",
+        "data/splits/test_date_start",
+        "data/splits/test_date_end",
+        "data/module/src_directory",
+        "data/module/dst_directory",
+        "data/module/dataset_name",
+        "data/module/splits/train_date_start",
+        "data/module/splits/train_date_end",
+        "data/module/splits/val_date_start",
+        "data/module/splits/val_date_end",
+        "data/module/splits/test_date_start",
+        "data/module/splits/test_date_end",
+        "data/module/num_workers",
+        "trainer/max_epochs",
+        "trainer/output_dir"
+      ],
+      "status": "not-yet",
+      "notes": "Shares the identical v0 atmosphere network and released training recipe with dlesym-v0-isccp (AtmosSci-DLESM/DLESyM@91ffcbe83f74, Git LFS models/dlwp/.hydra/config.yaml sha256 4450e142..., experiment hpx64_coupled-dlwp-olr_seed0); prescribed SST is an inference-time AIMIP protocol difference only. Parity compares our Trainer subclass against plain scripts/train.py on the same synthetic Zarr split and released atmos_model_0.mdlus warm-start weights."
+    },
+    "lora": {
+      "source": {
+        "repo": "aimip-claima",
+        "ref": "aimip-extension",
+        "archive_sha256": null
+      },
+      "config": {
+        "path": null,
+        "sha256": null
+      },
+      "entry": "aimip train new <model> --lora RANK[:ALPHA]",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "lora/rank",
+        "lora/alpha"
+      ],
+      "status": "aimip-extension",
+      "notes": "No authors' LoRA trainer exists; parity runs two deterministic LoRA runs and checks bit-identical losses, adapter weights, buffers, and frozen base weights."
+    }
+  }
+}

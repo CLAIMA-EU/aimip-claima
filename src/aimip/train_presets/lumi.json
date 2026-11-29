@@ -1,0 +1,24 @@
+{
+  "schema": "aimip-train-site v1",
+  "site": "lumi",
+  "arch": "x86_64",
+  "accelerator": "rocm",
+  "image_variant": "rocm-x86_64",
+  "gpu": {"model": "MI250X-GCD", "per_node": 8, "mem_gb": 64, "devices_per_card": 2},
+  "node": {"usable_cores": 56, "mem": "0"},
+  "slurm": {
+    "partition": "small-g", "account": "CHANGE_ME", "qos": "", "max_time": "72:00:00",
+    "max_nodes": 1, "max_segments": 100, "exclusive": false,
+    "gpu_request": "gpus_per_node", "gres_template": "",
+    "cpus_per_gpu": 7, "mem_per_gpu": "56G", "constraint": "", "reservation": "",
+    "hint_nomultithread": false, "signal_grace_seconds": 120
+  },
+  "launch": {"single_node": "ranks_in_container", "multi_node": "none", "device_select": "local_rank"},
+  "container": {"gpu_flag": "--rocm", "unpack_once_per_node": false, "extra_binds": []},
+  "storage": {"login_node_internet": true, "compute_node_internet": false},
+  "status": {
+    "verified_on_machine": false,
+    "source": "https://docs.lumi-supercomputer.eu/runjobs/scheduled-jobs/partitions/",
+    "notes": "small-g permits a single GCD for a smoke test and a three-day wall time. Use the native ROCm installer. Partner GPU validation pending."
+  }
+}

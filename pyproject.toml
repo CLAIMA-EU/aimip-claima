@@ -44,7 +44,7 @@ where = ["src"]
 include = ["aimip*"]
 
 [tool.setuptools.package-data]
-aimip = ["*.json", "*.lock", "ui/static/*"]
+aimip = ["*.json", "*.lock", "ui/static/*", "train_presets/*.json", "train_presets/*.yaml"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

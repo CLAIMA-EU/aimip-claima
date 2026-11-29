@@ -229,6 +229,14 @@ case "$cc_out" in *"AIMIP_DATA="*) ok "container-cmd shows the environment";; *)
 for hc in submit cancel watch status logs ls chat ui; do
   "$P/bin/aimip" container-cmd $hc x >/dev/null 2>&1 && bad "container-cmd $hc accepted" || ok "container-cmd refuses $hc"
 done
+mkdir -p "$W/runs/r_train_cc"
+printf '#!/bin/bash\n# aimip-train-generated v1\nexec "%s/bin/aimip" exec-train "%s/runs/r_train_cc"\n' "$P" "$W" > "$W/runs/r_train_cc/train.sbatch"
+: > "$FAKE_LOG"
+rm -f "$FAKE_LOG.argv"
+cc_ts_out=$("$P/bin/aimip" container-cmd train submit "$W/runs/r_train_cc" 2>&1); cc_ts_rc=$?
+[ $cc_ts_rc != 0 ] && ok "container-cmd refuses train submit" || bad "container-cmd train submit accepted (rc=$cc_ts_rc out=$cc_ts_out)"
+[ ! -s "$FAKE_LOG" ] && ok "container-cmd train submit never called sbatch" || bad "container-cmd train submit called sbatch"
+[ ! -e "$FAKE_LOG.argv" ] && ok "container-cmd train submit never called runtime" || bad "container-cmd train submit called runtime"
 GEMINI_API_KEY=SYNTHETIC_SECRET_123 "$P/bin/aimip" container-cmd models 2>&1 | grep -q SYNTHETIC_SECRET_123 && bad "container-cmd printed a key" || ok "container-cmd prints no key"
 rm -f "$FAKE_LOG.argv"; "$P/bin/aimip" container-shell </dev/null >/dev/null 2>&1
 [ "$(sed -n 2p "$FAKE_LOG.argv" 2>/dev/null)" = shell ] && grep -qx -- "$P/img.sif" "$FAKE_LOG.argv" && grep -qx -- "$P/data:$P/data:rw" "$FAKE_LOG.argv" && ok "container-shell opens a shell in the image with writable data mount" || bad "container-shell argv: $(tr '\n' ' ' < "$FAKE_LOG.argv" 2>/dev/null)"

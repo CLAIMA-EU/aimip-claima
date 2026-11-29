@@ -1898,6 +1898,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Start the local aimip-claima web UI on 127.0.0.1 with a per-session token.",
     )
 
+    # Training parsers and handlers live in train_cli.py.
+    from .train_cli import add_train_parsers
+
+    add_train_parsers(subparsers)
+
     return parser
 
 
@@ -2006,6 +2011,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _cmd_site_init(args)
             if args.site_command == "show":
                 return _cmd_site_show(args)
+        if args.command in ("train", "exec-train"):
+            from .train_cli import dispatch as _train_dispatch
+
+            return _train_dispatch(args)
     except AimipError as exc:
         enrich_error(exc)
         print(f"aimip error: {exc}", file=sys.stderr)
