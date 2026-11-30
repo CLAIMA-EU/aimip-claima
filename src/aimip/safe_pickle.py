@@ -527,10 +527,13 @@ def compute_sha256sum_tree_digest(
     *,
     label: str = "source tree",
     chunk_size: int = 4 * 1024 * 1024,
+    allow_in_tree_symlinks: bool = False,
 ) -> tuple[str, int]:
     """Compute `(tree_sha256, file_count)` matching `LC_ALL=C find . -type f | sort | xargs sha256sum | sha256sum`.
 
-    Refuses symlinks, foreign owners, and group- or world-writable directories or files.
+    Refuses symlinks (unless `allow_in_tree_symlinks=True`, which permits only relative symlinks
+    whose resolved target stays strictly inside `root_dir`), foreign owners, and group- or
+    world-writable directories or files.
     Skips a top-level `.git` directory only; nested `.git` entries are refused.
     """
     safe_root = validate_safe_path(root_dir, label=label)
@@ -538,6 +541,15 @@ def compute_sha256sum_tree_digest(
         raise ValidationError(f"{label} is missing, not a directory, or symlinked: {safe_root}")
     owners = _trusted_owners_for_path(safe_root)
     _verify_directory_permissions(safe_root, label=label, owners=owners, allow_sticky=False)
+    root_real = os.path.realpath(safe_root)
+
+    def _validate_in_tree_symlink(link_path: str) -> None:
+        link_target = os.readlink(link_path)
+        if os.path.isabs(link_target):
+            raise ValidationError(f"Refusing absolute symlink inside {label}: {link_path} -> {link_target}")
+        resolved_target = os.path.realpath(os.path.join(os.path.dirname(link_path), link_target))
+        if resolved_target != root_real and not resolved_target.startswith(root_real + os.sep):
+            raise ValidationError(f"Refusing escaping symlink inside {label}: {link_path} -> {link_target}")
 
     entries: list[tuple[str, str]] = []
     for walk_root, dirs, files in os.walk(safe_root, topdown=True, followlinks=False):
@@ -551,12 +563,23 @@ def compute_sha256sum_tree_digest(
         dirs.sort()
         files.sort()
         _verify_directory_permissions(walk_root, label=label, owners=owners, allow_sticky=False)
+        kept_dirs: list[str] = []
         for dname in dirs:
             dpath = os.path.join(walk_root, dname)
+            if os.path.islink(dpath):
+                if allow_in_tree_symlinks:
+                    _validate_in_tree_symlink(dpath)
+                    continue
+                raise ValidationError(f"Refusing symlinked directory inside {label}: {dpath}")
             _verify_directory_permissions(dpath, label=label, owners=owners, allow_sticky=False)
+            kept_dirs.append(dname)
+        dirs[:] = kept_dirs
         for fname in files:
             fpath = os.path.join(walk_root, fname)
             if os.path.islink(fpath):
+                if allow_in_tree_symlinks:
+                    _validate_in_tree_symlink(fpath)
+                    continue
                 raise ValidationError(f"Refusing symlinked file inside {label}: {fpath}")
             rel = os.path.relpath(fpath, safe_root).replace(os.sep, "/")
             entries.append((f"./{rel}", fpath))

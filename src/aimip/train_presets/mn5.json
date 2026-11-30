@@ -1,0 +1,24 @@
+{
+  "schema": "aimip-train-site v1",
+  "site": "mn5",
+  "arch": "x86_64",
+  "accelerator": "cuda",
+  "image_variant": "cuda-x86_64",
+  "gpu": {"model": "H100-64GB", "per_node": 4, "mem_gb": 64, "devices_per_card": 1},
+  "node": {"usable_cores": 80, "mem": "0"},
+  "slurm": {
+    "partition": "acc", "account": "CHANGE_ME", "qos": "acc_ehpc", "max_time": "72:00:00",
+    "max_nodes": 1, "max_segments": 100, "exclusive": false,
+    "gpu_request": "gres", "gres_template": "gpu:{n}",
+    "cpus_per_gpu": 20, "mem_per_gpu": "96G", "constraint": "", "reservation": "",
+    "hint_nomultithread": false, "signal_grace_seconds": 120
+  },
+  "launch": {"single_node": "ranks_in_container", "multi_node": "none", "device_select": "slurm_bind"},
+  "container": {"gpu_flag": "--nv", "unpack_once_per_node": false, "extra_binds": []},
+  "storage": {"login_node_internet": false, "compute_node_internet": false},
+  "status": {
+    "verified_on_machine": false,
+    "source": "BSC MareNostrum 5 guide; EuroHPC Federation ACC example (--qos=acc_ehpc --gres=gpu:1).",
+    "notes": "EuroHPC production QoS allows 72 hours. Check the allocation with bsc_queues; BSC departmental QoS (e.g. acc_bsces) and acc_debug have different limits. Not yet run on MareNostrum 5."
+  }
+}

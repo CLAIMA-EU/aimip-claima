@@ -11,7 +11,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 VERSION=$(tr -d '[:space:]' < "$REPO/container/VERSION")
 PREFIX=""; SITE=generic-slurm; RT=auto; PART=""; ACC=""; GRES=""; RUNROOT=""
-IMAGE_REF="ghcr.io/clidyn/aimip-claima:$VERSION"; BUILD=0; USER_SET_IMAGE=0; UNSQ_OPT=auto
+IMAGE_REF="ghcr.io/claima-eu/aimip-claima:$VERSION"; BUILD=0; USER_BUILD=0; USER_SET_IMAGE=0; UNSQ_OPT=auto
 die() { echo "install-container: $*" >&2; exit 2; }
 need_val() { [ "$1" -ge 2 ] && [ -n "${2:-}" ] || die "option $3 requires a value"; }
 while [ $# -gt 0 ]; do
@@ -24,7 +24,7 @@ while [ $# -gt 0 ]; do
     --gres) need_val $# "${2:-}" "$1"; GRES=$2; shift 2;;
     --run-root) need_val $# "${2:-}" "$1"; RUNROOT=$2; shift 2;;
     --image) need_val $# "${2:-}" "$1"; IMAGE_REF=$2; USER_SET_IMAGE=1; shift 2;;
-    --build) BUILD=1; shift;;
+    --build) BUILD=1; USER_BUILD=1; shift;;
     --unsquash) need_val $# "${2:-}" "$1"; UNSQ_OPT=$2; shift 2;;
     -h|--help) sed -n 2,7p "$0"; exit 0;;
     *) die "unknown option $1";;
@@ -73,10 +73,14 @@ case "$RT" in
 esac
 [ -x "$RTB" ] || die "runtime binary $RTB not executable"
 echo "install-container: version $VERSION, runtime $RT ($RTB), site $SITE, prefix $PREFIX"
+HAVE_EXISTING_SIF=0
+case "$RT" in
+  apptainer|singularity) [ -e "$PREFIX/images/aimip-$VERSION.sif" ] && HAVE_EXISTING_SIF=1;;
+esac
 ARCH=$(uname -m); BASE_ARG=""
 if [ "$ARCH" = aarch64 ] || [ "$ARCH" = arm64 ]; then
   BASE_ARG="python:3.12.11-bookworm"
-  if [ "$BUILD" = 0 ] && [ "$USER_SET_IMAGE" = 0 ]; then
+  if [ "$BUILD" = 0 ] && [ "$USER_SET_IMAGE" = 0 ] && [ "$HAVE_EXISTING_SIF" = 0 ]; then
     BUILD=1
     echo "install-container: $ARCH host — the published image is x86_64 only; switching to --build automatically (base $BASE_ARG)"
   else
@@ -94,12 +98,32 @@ case "$UNSQ_OPT" in
   auto) case "$RT" in apptainer|singularity) case "$ARCH" in aarch64|arm64) UNSQ=1;; esac;; esac;;
 esac
 [ "$UNSQ" = 1 ] && echo "install-container: the aimip command will unpack the image for each call (--unsquash; about 9 s and 15 GB in \$APPTAINER_TMPDIR, default /tmp, on GH200): on GH200 nodes cuFFT fails when its library is read from the mounted SIF. --unsquash no turns this off"
+case "$VERSION" in
+  *.dev*)
+    if [ "$BUILD" = 0 ] && [ "$USER_SET_IMAGE" = 0 ] && [ "$HAVE_EXISTING_SIF" = 0 ]; then
+      die "this is a development version; no published image exists — re-run with --build"
+    fi;;
+esac
 mkdir -p "$PREFIX"/{bin,images,data,build} || die "cannot create $PREFIX"
-rm -f "$PREFIX/bin/aimip" "$PREFIX/bin/aimip.new" "$PREFIX/VERSION"
-[ -e "$PREFIX/images/aimip-$VERSION.sif" ] && echo "install-container: an image for $VERSION already exists in $PREFIX — verifying and reusing it (delete $PREFIX/images to rebuild)"
+rm -f "$PREFIX/bin/aimip.new" "$PREFIX/VERSION.new" "$PREFIX/site.json.new" "$PREFIX/image.ref.new" "$PREFIX/image.sha256.new"
+CLEAN_APPTAINER_TMP=""
+SIF_INCOMING=""
+cleanup_install_tmp() {
+  [ -n "$CLEAN_APPTAINER_TMP" ] && rm -rf "$CLEAN_APPTAINER_TMP"
+  [ -n "$SIF_INCOMING" ] && rm -f "$SIF_INCOMING"
+  rm -rf "$PREFIX/build/ctx" "$PREFIX/bin/aimip.new" "$PREFIX/VERSION.new" "$PREFIX/site.json.new" "$PREFIX/image.ref.new" "$PREFIX/image.sha256.new"
+}
+trap 'cleanup_install_tmp' EXIT
+if [ "$HAVE_EXISTING_SIF" = 1 ]; then
+  if [ "$BUILD" = 1 ]; then
+    echo "install-container: rebuilding $PREFIX/images/aimip-$VERSION.sif (--build); keeping existing image until verified"
+  else
+    echo "install-container: an image for $VERSION already exists in $PREFIX — verifying and reusing it (pass --build to rebuild)"
+  fi
+fi
 
-# ---- site profile (written and checked BEFORE the long image build so missing options fail immediately)
-python3 - "$HERE/presets/$SITE.json" "$PREFIX/site.json" "$PART" "$ACC" "$GRES" "$RUNROOT" "$RT" <<'PY' || die "site.json failed"
+# ---- site profile (staged and checked BEFORE the long image build so missing options fail immediately without touching an existing install)
+python3 - "$HERE/presets/$SITE.json" "$PREFIX/site.json.new" "$PART" "$ACC" "$GRES" "$RUNROOT" "$RT" <<'PY' || die "site.json failed"
 import json, sys
 p = json.load(open(sys.argv[1])); part, acc, gres, rr, rt = sys.argv[3:8]
 if part: p["sbatch"]["partition"] = part
@@ -113,12 +137,15 @@ bad = [k for k, v in p.get("sbatch", {}).items() if v == "CHANGE_ME"]
 if bad: sys.exit(f"site preset needs --{' --'.join(bad)}")
 json.dump(p, open(sys.argv[2], "w"), indent=2)
 PY
-SCHED=$(python3 -c "import json;print(json.load(open('$PREFIX/site.json'))['scheduler'])") || die "cannot read scheduler from $PREFIX/site.json"
-RROOT=$(python3 -c "import json;print(json.load(open('$PREFIX/site.json'))['run_root'])") || die "cannot read run_root from $PREFIX/site.json"
-EXTRA=$(python3 -c "import json;print(' '.join(json.load(open('$PREFIX/site.json')).get('extra_ro_binds',[])))") || die "cannot read extra_ro_binds from $PREFIX/site.json"
+SCHED=$(python3 -c "import json;print(json.load(open('$PREFIX/site.json.new'))['scheduler'])") || die "cannot read scheduler from $PREFIX/site.json.new"
+RROOT=$(python3 -c "import json;print(json.load(open('$PREFIX/site.json.new'))['run_root'])") || die "cannot read run_root from $PREFIX/site.json.new"
+EXTRA=$(python3 -c "import json;print(' '.join(json.load(open('$PREFIX/site.json.new')).get('extra_ro_binds',[])))") || die "cannot read extra_ro_binds from $PREFIX/site.json.new"
 
 check_sif_version() {
   "$RTB" -s exec --containall --cleanenv --no-home "$1" python -I -B -c 'import aimip, sys; sys.exit(0 if aimip.__version__ == sys.argv[1] else 1)' "$VERSION"
+}
+check_sif_train() {
+  "$RTB" -s exec --containall --cleanenv --no-home "$1" aimip train --help >/dev/null 2>&1
 }
 
 # ---- build
@@ -127,44 +154,58 @@ LOG=$PREFIX/build/build-$VERSION.log
 case "$RT" in
   apptainer|singularity)
     SIF=$PREFIX/images/aimip-$VERSION.sif
-    if [ ! -e "$SIF" ] && [ "$BUILD" = 0 ]; then
-      # The published image: converted to a SIF here, no root and no compiler needed.
-      export APPTAINER_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/aimip-pull.XXXXXX")
-      export SINGULARITY_TMPDIR=$APPTAINER_TMPDIR; trap 'rm -rf "$APPTAINER_TMPDIR" "$SIF.incoming"' EXIT
-      export APPTAINER_CACHEDIR=${APPTAINER_CACHEDIR:-$PREFIX/build/cache} SINGULARITY_CACHEDIR=${SINGULARITY_CACHEDIR:-$PREFIX/build/cache}
-      echo "install-container: fetching docker://$IMAGE_REF into $SIF (log $LOG)"
-      nice "$RTB" build --mksquashfs-args "-processors ${AIMIP_BUILD_THREADS:-4}" "$SIF.incoming" "docker://$IMAGE_REF" > "$LOG" 2>&1 \
-        || { rm -f "$SIF.incoming"; tail -20 "$LOG" >&2; die "could not fetch $IMAGE_REF (a private image needs '$RTB registry login docker://$REG_HOST'; or build it here with --build)"; }
-      check_sif_version "$SIF.incoming" \
-        || { rm -f "$SIF.incoming"; die "the image $IMAGE_REF does not hold aimip-claima $VERSION (check out the matching release of this repository)"; }
-      mv "$SIF.incoming" "$SIF" || die "cannot move $SIF.incoming to $SIF"
-      printf '%s\n' "docker://$IMAGE_REF" > "$PREFIX/image.ref"
-    elif [ ! -e "$SIF" ]; then
+    SIF_INCOMING=$SIF.incoming
+    if [ "$BUILD" = 1 ]; then
       python3 "$REPO/container/gen_apptainer_def.py" "$REPO/container/Dockerfile" "$PREFIX/build/apptainer.def" "$BASE_ARG" || die "def generation failed"
       rm -rf "$PREFIX/build/ctx" && mkdir -p "$PREFIX/build/ctx" || die "cannot stage build context"
       cp -R "$REPO/pyproject.toml" "$REPO/LICENSE" "$REPO/THIRD_PARTY.md" "$REPO/THIRD_PARTY-PACKAGES.md" "$REPO/README.md" "$REPO/src" "$REPO/tests" "$REPO/docs" "$REPO/container" "$REPO/install" "$PREFIX/build/ctx/" || die "cannot copy build context"
       find "$PREFIX/build/ctx" \( -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cache" \) -exec rm -rf {} + 2>/dev/null || true
       cd "$PREFIX/build/ctx" || exit 2
-      export APPTAINER_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/aimip-build.XXXXXX")
-      export SINGULARITY_TMPDIR=$APPTAINER_TMPDIR; trap 'rm -rf "$APPTAINER_TMPDIR" "$PREFIX/build/ctx" "$SIF.incoming"' EXIT
+      CLEAN_APPTAINER_TMP=$(mktemp -d "${TMPDIR:-/tmp}/aimip-build.XXXXXX")
+      export APPTAINER_TMPDIR=$CLEAN_APPTAINER_TMP SINGULARITY_TMPDIR=$CLEAN_APPTAINER_TMP
       # Keep layer cache next to the build rather than under $HOME where HPC quotas are small.
       export APPTAINER_CACHEDIR=${APPTAINER_CACHEDIR:-$PREFIX/build/cache} SINGULARITY_CACHEDIR=${SINGULARITY_CACHEDIR:-$PREFIX/build/cache}
       echo "install-container: building $SIF (20-40 min; log $LOG)"
       # Bound mksquashfs worker threads so shared login nodes do not hit per-user thread limits.
+      rm -f "$SIF.incoming"
       nice "$RTB" build --mksquashfs-args "-processors ${AIMIP_BUILD_THREADS:-4}" "$SIF.incoming" "$PREFIX/build/apptainer.def" > "$LOG" 2>&1 \
         || { rm -f "$SIF.incoming"; tail -20 "$LOG" >&2; die "image build failed"; }
       check_sif_version "$SIF.incoming" \
         || { rm -f "$SIF.incoming"; die "built image does not hold aimip-claima $VERSION"; }
-      mv "$SIF.incoming" "$SIF" || die "cannot move $SIF.incoming to $SIF"
+      check_sif_train "$SIF.incoming" \
+        || { rm -f "$SIF.incoming"; die "built image does not include 'aimip train' (check out a training-enabled revision and rebuild)"; }
+      mv -f "$SIF.incoming" "$SIF" || die "cannot move $SIF.incoming to $SIF"
       cd "$REPO" && rm -rf "$PREFIX/build/ctx"
-      printf '%s\n' "local-build:$VERSION" > "$PREFIX/image.ref"
+      printf '%s\n' "local-build:$VERSION" > "$PREFIX/image.ref.new"
+    elif [ ! -e "$SIF" ]; then
+      # The published image: converted to a SIF here, no root and no compiler needed.
+      CLEAN_APPTAINER_TMP=$(mktemp -d "${TMPDIR:-/tmp}/aimip-pull.XXXXXX")
+      export APPTAINER_TMPDIR=$CLEAN_APPTAINER_TMP SINGULARITY_TMPDIR=$CLEAN_APPTAINER_TMP
+      export APPTAINER_CACHEDIR=${APPTAINER_CACHEDIR:-$PREFIX/build/cache} SINGULARITY_CACHEDIR=${SINGULARITY_CACHEDIR:-$PREFIX/build/cache}
+      echo "install-container: fetching docker://$IMAGE_REF into $SIF (log $LOG)"
+      rm -f "$SIF.incoming"
+      nice "$RTB" build --mksquashfs-args "-processors ${AIMIP_BUILD_THREADS:-4}" "$SIF.incoming" "docker://$IMAGE_REF" > "$LOG" 2>&1 \
+        || { rm -f "$SIF.incoming"; tail -20 "$LOG" >&2; die "could not fetch $IMAGE_REF (a private image needs '$RTB registry login docker://$REG_HOST'; or build it here with --build)"; }
+      check_sif_version "$SIF.incoming" \
+        || { rm -f "$SIF.incoming"; die "the image $IMAGE_REF does not hold aimip-claima $VERSION (check out the matching release of this repository)"; }
+      check_sif_train "$SIF.incoming" \
+        || { rm -f "$SIF.incoming"; die "the image $IMAGE_REF does not include 'aimip train' (rebuild from this checkout with --build)"; }
+      mv -f "$SIF.incoming" "$SIF" || die "cannot move $SIF.incoming to $SIF"
+      printf '%s\n' "docker://$IMAGE_REF" > "$PREFIX/image.ref.new"
     else
       check_sif_version "$SIF" \
-        || die "existing image $SIF does not hold aimip-claima $VERSION (delete $SIF to rebuild or check out the matching release)"
-      [ -f "$PREFIX/image.ref" ] || printf '%s\n' "existing-sif:$SIF" > "$PREFIX/image.ref"
+        || die "existing image $SIF does not hold aimip-claima $VERSION (re-run with --build to rebuild or check out the matching release)"
+      check_sif_train "$SIF" \
+        || die "existing image $SIF does not include 'aimip train' (re-run with --build to rebuild from this checkout)"
+      if [ -f "$PREFIX/image.ref" ]; then
+        cp "$PREFIX/image.ref" "$PREFIX/image.ref.new" || die "cannot stage $PREFIX/image.ref.new"
+      else
+        printf '%s\n' "existing-sif:$SIF" > "$PREFIX/image.ref.new"
+      fi
     fi
     grep -E "AIMIP_IMAGE_OK|passed" "$LOG" 2>/dev/null | tail -2 || true
-    ( cd "$PREFIX/images" && sha256_file "aimip-$VERSION.sif" | awk '{print $1}' ) > "$PREFIX/image.sha256" || die "cannot hash $SIF"
+    ( cd "$PREFIX/images" && sha256_file "aimip-$VERSION.sif" | awk '{print $1}' ) > "$PREFIX/image.sha256.new" || die "cannot hash $SIF"
+    mv -f "$PREFIX/image.sha256.new" "$PREFIX/image.sha256" && mv -f "$PREFIX/image.ref.new" "$PREFIX/image.ref" || die "cannot write $PREFIX/image.sha256"
     rm -f "$PREFIX/image.stat"
     IMAGE=$SIF;;
   docker|podman)
@@ -175,11 +216,13 @@ case "$RT" in
         || { tail -20 "$LOG" >&2; die "could not pull $IMAGE (a private image needs '$RTB login $REG_HOST'; or build it here with --build)"; }
       "$RTB" run --rm --entrypoint python "$IMAGE" -I -B -c 'import aimip, sys; sys.exit(0 if aimip.__version__ == sys.argv[1] else 1)' "$VERSION" \
         || die "the image $IMAGE does not hold aimip-claima $VERSION (check out the matching release of this repository)"
+      "$RTB" run --rm "$IMAGE" train --help >/dev/null 2>&1 \
+        || die "the image $IMAGE does not include 'aimip train' (rebuild from this checkout with --build)"
       REPO_DIGEST=$("$RTB" image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" 2>/dev/null || true)
       if [ -n "$REPO_DIGEST" ] && [ "$REPO_DIGEST" != "$IMAGE_REF" ]; then
-        printf '%s\n%s\n' "$IMAGE_REF" "$REPO_DIGEST" > "$PREFIX/image.ref"
+        printf '%s\n%s\n' "$IMAGE_REF" "$REPO_DIGEST" > "$PREFIX/image.ref.new"
       else
-        printf '%s\n' "$IMAGE_REF" > "$PREFIX/image.ref"
+        printf '%s\n' "$IMAGE_REF" > "$PREFIX/image.ref.new"
       fi
     else
       IMAGE=aimip:$VERSION
@@ -188,11 +231,14 @@ case "$RT" in
       "$RTB" build ${BA[@]+"${BA[@]}"} -f "$REPO/container/Dockerfile" -t "$IMAGE" "$REPO" > "$LOG" 2>&1 || { tail -20 "$LOG" >&2; die "image build failed"; }
       "$RTB" run --rm --entrypoint python "$IMAGE" -I -B -c 'import aimip, sys; sys.exit(0 if aimip.__version__ == sys.argv[1] else 1)' "$VERSION" \
         || die "built image $IMAGE does not hold aimip-claima $VERSION"
-      printf '%s\n' "local-build:$IMAGE" > "$PREFIX/image.ref"
+      "$RTB" run --rm "$IMAGE" train --help >/dev/null 2>&1 \
+        || die "built image $IMAGE does not include 'aimip train' (check out a training-enabled revision and rebuild)"
+      printf '%s\n' "local-build:$IMAGE" > "$PREFIX/image.ref.new"
     fi
     IMG_ID=$("$RTB" image inspect --format '{{.Id}}' "$IMAGE" | sed 's/^sha256://' | tr -d '[:space:]')
     [ -n "$IMG_ID" ] || die "cannot inspect $IMAGE"
-    printf '%s\n' "$IMG_ID" > "$PREFIX/image.sha256" || die "cannot write $PREFIX/image.sha256"
+    printf '%s\n' "$IMG_ID" > "$PREFIX/image.sha256.new" || die "cannot write $PREFIX/image.sha256.new"
+    mv -f "$PREFIX/image.sha256.new" "$PREFIX/image.sha256" && mv -f "$PREFIX/image.ref.new" "$PREFIX/image.ref" || die "cannot write $PREFIX/image.sha256"
     IMAGE="sha256:$IMG_ID";;
 esac
 
@@ -200,8 +246,11 @@ esac
 sed -e "s#@PREFIX@#$PREFIX#" -e "s#@RUNTIME@#$RT#" -e "s#@RUNTIME_BIN@#$RTB#" -e "s#@IMAGE@#$IMAGE#" \
     -e "s#@SCHEDULER@#$SCHED#" -e "s#@RUN_ROOT@#$RROOT#" -e "s#@EXTRA_RO@#$EXTRA#" -e "s#@UNSQUASH@#$UNSQ#" "$REPO/container/aimip-wrapper.in" > "$PREFIX/bin/aimip.new" \
   && chmod 755 "$PREFIX/bin/aimip.new" \
-  && mv "$PREFIX/bin/aimip.new" "$PREFIX/bin/aimip" \
-  && cp "$REPO/container/VERSION" "$PREFIX/VERSION" \
+  && cp "$REPO/container/VERSION" "$PREFIX/VERSION.new" \
+  && chmod 644 "$PREFIX/VERSION.new" \
+  && mv -f "$PREFIX/site.json.new" "$PREFIX/site.json" \
+  && mv -f "$PREFIX/VERSION.new" "$PREFIX/VERSION" \
+  && mv -f "$PREFIX/bin/aimip.new" "$PREFIX/bin/aimip" \
   || die "cannot write $PREFIX/bin/aimip"
 ensure_world_readable() {
   find "$@" \

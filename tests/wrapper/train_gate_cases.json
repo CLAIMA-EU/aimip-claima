@@ -1,0 +1,305 @@
+[
+  {
+    "name": "valid_levante_gres_script",
+    "accept": true,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --job-name=aimip-train-ace2-era5",
+      "#SBATCH --partition=gpu",
+      "#SBATCH --account=proj_gpu",
+      "#SBATCH --nodes=1",
+      "#SBATCH --ntasks-per-node=1",
+      "#SBATCH --gres=gpu:a100_80:4",
+      "#SBATCH --cpus-per-task=128",
+      "#SBATCH --hint=nomultithread",
+      "#SBATCH --mem=256G",
+      "#SBATCH --time=12:00:00",
+      "#SBATCH --array=1-3%1",
+      "#SBATCH --signal=B:TERM@120",
+      "#SBATCH --output={RUN_DIR}/slurm-%A_%a.out",
+      "#SBATCH --error={RUN_DIR}/slurm-%A_%a.err",
+      "",
+      "set -euo pipefail",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "valid_lumi_gpus_per_node_exclusive",
+    "accept": true,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --job-name=aimip-train-hiro-ace",
+      "#SBATCH --partition=standard-g",
+      "#SBATCH --account=project_465000001",
+      "#SBATCH --nodes=1",
+      "#SBATCH --ntasks-per-node=1",
+      "#SBATCH --gpus-per-node=8",
+      "#SBATCH --cpus-per-task=56",
+      "#SBATCH --mem=0",
+      "#SBATCH --time=24:00:00",
+      "#SBATCH --exclusive",
+      "#SBATCH --array=1-10%1",
+      "#SBATCH --signal=B:TERM@120",
+      "#SBATCH --output={RUN_DIR}/slurm-%A_%a.out",
+      "#SBATCH --error={RUN_DIR}/slurm-%A_%a.err",
+      "",
+      "set -euo pipefail",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "valid_mn5_qos_constraint_reservation",
+    "accept": true,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --job-name=aimip-train-ace2-shield",
+      "#SBATCH --account=ehpc01",
+      "#SBATCH --qos=acc_ehpc",
+      "#SBATCH --nodes=1",
+      "#SBATCH --ntasks-per-node=1",
+      "#SBATCH --gres=gpu:4",
+      "#SBATCH --cpus-per-task=80",
+      "#SBATCH --mem=0",
+      "#SBATCH --time=12:00:00",
+      "#SBATCH --exclusive",
+      "#SBATCH --constraint=h100",
+      "#SBATCH --reservation=test_res",
+      "#SBATCH --array=1-2%1",
+      "#SBATCH --signal=B:TERM@120",
+      "#SBATCH --output={RUN_DIR}/slurm-%A_%a.out",
+      "#SBATCH --error={RUN_DIR}/slurm-%A_%a.err",
+      "",
+      "set -euo pipefail",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_inference_script_in_train_gate",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-generated v1",
+      "#SBATCH --job-name=aimip-ace2-era5",
+      "#SBATCH --partition=gpu",
+      "#SBATCH --output={RUN_DIR}/slurm-%j.out",
+      "#SBATCH --error={RUN_DIR}/slurm-%j.err",
+      "",
+      "set -euo pipefail",
+      "\"{PREFIX}/bin/aimip\" exec-fme \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_bad_shebang",
+    "accept": false,
+    "lines": [
+      "#!/usr/bin/env bash",
+      "# aimip-train-generated v1",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_wrong_header_marker",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# custom training script",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_empty_script",
+    "accept": false,
+    "raw_text": ""
+  },
+  {
+    "name": "refuse_crlf_line_endings",
+    "accept": false,
+    "raw_text": "#!/bin/bash\r\n# aimip-train-generated v1\r\nexec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\"\r\n"
+  },
+  {
+    "name": "refuse_missing_exec_train_line",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "set -euo pipefail"
+    ]
+  },
+  {
+    "name": "refuse_two_exec_train_lines",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "set -euo pipefail",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\"",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_exec_train_without_exec_prefix",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "set -euo pipefail",
+      "\"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_prefix_regex_metachar_mismatch",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "exec \"{WRONG_PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_exec_train_other_dir",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{OTHER_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_injected_shell_command",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "set -euo pipefail",
+      "echo pwned",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_sbatch_wrap_key",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --wrap=id",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_sbatch_dependency_key",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --dependency=afterok:12345",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_sbatch_array_concurrency_gt_1",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --array=1-4%2",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_sbatch_array_not_from_1",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --array=2-4%1",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_sbatch_signal_wrong_format",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --signal=USR1@60",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_sbatch_non_numeric_nodes",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --nodes=one",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_sbatch_output_wrong_template",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --output={RUN_DIR}/slurm-%j.out",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_sbatch_output_outside_run_dir",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --output={OTHER_DIR}/slurm-%A_%a.out",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_sbatch_hint_multithread",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --hint=multithread",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_sbatch_value_dotdot",
+    "accept": false,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --job-name=../evil",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_symlinked_train_slurm_log",
+    "accept": false,
+    "setup": "symlink_train_log",
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --output={RUN_DIR}/slurm-%A_%a.out",
+      "#SBATCH --error={RUN_DIR}/slurm-%A_%a.err",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
+    "name": "refuse_directory_train_slurm_log",
+    "accept": false,
+    "setup": "dir_train_log",
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --output={RUN_DIR}/slurm-%A_%a.out",
+      "#SBATCH --error={RUN_DIR}/slurm-%A_%a.err",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  }
+]

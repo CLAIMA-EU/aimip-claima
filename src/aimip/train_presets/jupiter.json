@@ -1,0 +1,24 @@
+{
+  "schema": "aimip-train-site v1",
+  "site": "jupiter",
+  "arch": "aarch64",
+  "accelerator": "cuda",
+  "image_variant": "cuda-aarch64",
+  "gpu": {"model": "GH200", "per_node": 4, "mem_gb": 96, "devices_per_card": 1},
+  "node": {"usable_cores": 288, "mem": "0"},
+  "slurm": {
+    "partition": "booster", "account": "CHANGE_ME", "qos": "", "max_time": "12:00:00",
+    "max_nodes": 1, "max_segments": 100, "exclusive": true,
+    "gpu_request": "gres", "gres_template": "gpu:{n}",
+    "cpus_per_gpu": 72, "mem_per_gpu": "0", "constraint": "", "reservation": "",
+    "hint_nomultithread": false, "signal_grace_seconds": 120
+  },
+  "launch": {"single_node": "ranks_in_container", "multi_node": "none", "device_select": "slurm_bind"},
+  "container": {"gpu_flag": "--nv", "unpack_once_per_node": true, "extra_binds": []},
+  "storage": {"login_node_internet": true, "compute_node_internet": false},
+  "status": {
+    "verified_on_machine": false,
+    "source": "JSC JUPITER batch-system guide (booster partition, four GPUs per node, 12-hour limit).",
+    "notes": "Not run on JUPITER yet. Confirm partition, time limit and node memory on the machine. The image must be built on the aarch64 node."
+  }
+}

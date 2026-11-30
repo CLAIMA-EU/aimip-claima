@@ -733,6 +733,8 @@ def test_installers_honour_gres_none_and_account_none_through_sbatch_rendering(
             "generic-slurm",
             "--runtime",
             "docker",
+            "--image",
+            f"ghcr.io/claima-eu/aimip-claima:{version}",
             "--partition",
             "gpu_shared",
             "--account",
@@ -1425,10 +1427,12 @@ def test_install_container_version_checks_aarch64_autobuild_image_ref_and_error_
                 # target SIF is second-to-last arg (`build [--mksquashfs-args ...] <dst> <src>`)
                 dst = pathlib.Path(args[-2])
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(b"FAKE_SIF_IMAGE")
+                dst.write_bytes(os.environ.get("FAKE_SIF_CONTENT", "FAKE_SIF_IMAGE").encode("utf-8"))
                 sys.exit(0)
             if args and args[0] == "exec":
-                # Handle both wrapper `--version` self-test and installer `python -I ...` check.
+                # Handle wrapper `--version`, installer `aimip train --help`, and installer `python -I ...` check.
+                if "train" in args and "--help" in args:
+                    sys.exit(2 if os.environ.get("FAKE_NO_TRAIN") == "1" else 0)
                 if "--version" in args:
                     print({real_version!r})
                     sys.exit(0)
@@ -1476,6 +1480,8 @@ def test_install_container_version_checks_aarch64_autobuild_image_ref_and_error_
                     print("sha256:deadbeefcafebabe")
                 sys.exit(0)
             if args[:1] == ["run"]:
+                if "train" in args and "--help" in args:
+                    sys.exit(2 if os.environ.get("FAKE_NO_TRAIN") == "1" else 0)
                 if "--version" in args:
                     print({real_version!r})
                     sys.exit(0)
@@ -1501,7 +1507,7 @@ def test_install_container_version_checks_aarch64_autobuild_image_ref_and_error_
         env = dict(os.environ)
         env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
         env["TMPDIR"] = str(safe_gate_root)
-        for k in ("FAKE_PULL_FAIL", "FAKE_IMAGE_VER", "FAKE_UNAME_ARCH", "FAKE_REPO_DIGEST"):
+        for k in ("FAKE_PULL_FAIL", "FAKE_IMAGE_VER", "FAKE_UNAME_ARCH", "FAKE_REPO_DIGEST", "FAKE_NO_TRAIN", "FAKE_SIF_CONTENT"):
             env.pop(k, None)
         env.update(env_ov)
         return subprocess.run(
@@ -1584,7 +1590,10 @@ def test_install_container_version_checks_aarch64_autobuild_image_ref_and_error_
     assert 'UNSQUASH="0"' in (pfx_ok_app / "bin" / "aimip").read_text(encoding="utf-8")
 
     # 6. Docker wrong-version fails on both pull and `--build` before `bin/aimip`; valid pull uses `python -I` and records RepoDigest in `image.ref`.
-    for mode_args, sub_name in (([], "bad_doc_pull"), (["--build"], "bad_doc_build")):
+    for mode_args, sub_name in (
+        (["--image", f"registry.example.org:5000/org/aimip:{real_version}"], "bad_doc_pull"),
+        (["--build"], "bad_doc_build"),
+    ):
         pfx_bd = safe_gate_root / sub_name
         r_bd = _run_cnt(pfx_bd, ["--runtime", "docker", *mode_args], {"FAKE_IMAGE_VER": "0.9.0"})
         assert r_bd.returncode != 0
@@ -1643,6 +1652,62 @@ def test_install_container_version_checks_aarch64_autobuild_image_ref_and_error_
     r_unsq_bad = _run_cnt(safe_gate_root / "unsq_bad", ["--runtime", "apptainer", "--unsquash", "maybe"], {"FAKE_IMAGE_VER": real_version})
     assert r_unsq_bad.returncode == 2
     assert "auto, yes or no" in r_unsq_bad.stderr
+
+    # 10. Default IMAGE_REF targets ghcr.io/claima-eu/aimip-claima:$VERSION; dev versions without --build/--image/existing SIF
+    #     stop before touching an existing installation, and explicit --build rebuilds and verifies `aimip train --help` before replacing SIF.
+    cnt_txt = INSTALL_CONTAINER_PATH.read_text(encoding="utf-8")
+    assert 'IMAGE_REF="ghcr.io/claima-eu/aimip-claima:$VERSION"' in cnt_txt
+
+    if ".dev" in real_version:
+        pfx_keep = safe_gate_root / "keep_existing_on_dev_pull"
+        (pfx_keep / "bin").mkdir(parents=True)
+        (pfx_keep / "bin" / "aimip").write_text("#!/bin/sh\necho OLD_LAUNCHER\n", encoding="utf-8")
+        (pfx_keep / "VERSION").write_text("1.3.1\n", encoding="utf-8")
+        r_dev_guard = _run_cnt(pfx_keep, ["--runtime", "apptainer"], {})
+        assert r_dev_guard.returncode == 2
+        assert "this is a development version; no published image exists" in r_dev_guard.stderr
+        assert "--build" in r_dev_guard.stderr
+        assert (pfx_keep / "bin" / "aimip").read_text(encoding="utf-8") == "#!/bin/sh\necho OLD_LAUNCHER\n"
+        assert (pfx_keep / "VERSION").read_text(encoding="utf-8") == "1.3.1\n"
+
+    # Existing installation also preserved when an explicit pull fails or lacks `aimip train`.
+    pfx_preserve = safe_gate_root / "preserve_on_failed_pull"
+    (pfx_preserve / "bin").mkdir(parents=True)
+    (pfx_preserve / "images").mkdir(parents=True)
+    old_sif = pfx_preserve / "images" / f"aimip-{real_version}.sif"
+    old_sif.write_bytes(b"OLD_WORKING_SIF")
+    (pfx_preserve / "bin" / "aimip").write_text("#!/bin/sh\necho KEEP_ME\n", encoding="utf-8")
+    (pfx_preserve / "VERSION").write_text(f"{real_version}\n", encoding="utf-8")
+    (pfx_preserve / "site.json").write_text('{"keep": true}\n', encoding="utf-8")
+
+    # Explicit `--build` builds a new SIF even when `old_sif` exists; if `train --help` fails, `old_sif` and `bin/aimip` stay intact.
+    r_notrain = _run_cnt(
+        pfx_preserve,
+        ["--runtime", "apptainer", "--build"],
+        {"FAKE_IMAGE_VER": real_version, "FAKE_SIF_CONTENT": "BROKEN_NO_TRAIN_SIF", "FAKE_NO_TRAIN": "1"},
+    )
+    assert r_notrain.returncode != 0
+    assert "aimip train" in r_notrain.stderr
+    assert old_sif.read_bytes() == b"OLD_WORKING_SIF"
+    assert (pfx_preserve / "bin" / "aimip").read_text(encoding="utf-8") == "#!/bin/sh\necho KEEP_ME\n"
+    assert (pfx_preserve / "site.json").read_text(encoding="utf-8") == '{"keep": true}\n'
+
+    # Explicit `--build` with valid `aimip train --help` replaces `old_sif` atomically with the newly built SIF.
+    r_rebuild = _run_cnt(
+        pfx_preserve,
+        ["--runtime", "apptainer", "--build"],
+        {"FAKE_IMAGE_VER": real_version, "FAKE_SIF_CONTENT": "NEW_TRAIN_SIF"},
+    )
+    assert r_rebuild.returncode == 0, r_rebuild.stderr + r_rebuild.stdout
+    assert old_sif.read_bytes() == b"NEW_TRAIN_SIF"
+
+    # Without `--build`, an existing valid SIF is verified and reused offline without calling `apptainer build`.
+    rt_log.write_text("", encoding="utf-8")
+    r_reuse = _run_cnt(pfx_preserve, ["--runtime", "apptainer"], {"FAKE_IMAGE_VER": real_version})
+    assert r_reuse.returncode == 0, r_reuse.stderr + r_reuse.stdout
+    reuse_calls = rt_log.read_text(encoding="utf-8")
+    assert "APPTAINER build" not in reuse_calls
+    assert "train --help" in reuse_calls
 
 
 def test_apptainer_def_umask_and_dockerfile_chmod_fix_umask_000_exec_fme_failures(

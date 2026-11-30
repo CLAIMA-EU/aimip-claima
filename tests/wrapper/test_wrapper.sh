@@ -229,10 +229,65 @@ case "$cc_out" in *"AIMIP_DATA="*) ok "container-cmd shows the environment";; *)
 for hc in submit cancel watch status logs ls chat ui; do
   "$P/bin/aimip" container-cmd $hc x >/dev/null 2>&1 && bad "container-cmd $hc accepted" || ok "container-cmd refuses $hc"
 done
+mkdir -p "$W/runs/r_train_cc"
+printf '#!/bin/bash\n# aimip-train-generated v1\nexec "%s/bin/aimip" exec-train "%s/runs/r_train_cc"\n' "$P" "$W" > "$W/runs/r_train_cc/train.sbatch"
+: > "$FAKE_LOG"
+rm -f "$FAKE_LOG.argv"
+cc_ts_out=$("$P/bin/aimip" container-cmd train submit "$W/runs/r_train_cc" 2>&1); cc_ts_rc=$?
+[ $cc_ts_rc != 0 ] && ok "container-cmd refuses train submit" || bad "container-cmd train submit accepted (rc=$cc_ts_rc out=$cc_ts_out)"
+[ ! -s "$FAKE_LOG" ] && ok "container-cmd train submit never called sbatch" || bad "container-cmd train submit called sbatch"
+[ ! -e "$FAKE_LOG.argv" ] && ok "container-cmd train submit never called runtime" || bad "container-cmd train submit called runtime"
 GEMINI_API_KEY=SYNTHETIC_SECRET_123 "$P/bin/aimip" container-cmd models 2>&1 | grep -q SYNTHETIC_SECRET_123 && bad "container-cmd printed a key" || ok "container-cmd prints no key"
 rm -f "$FAKE_LOG.argv"; "$P/bin/aimip" container-shell </dev/null >/dev/null 2>&1
 [ "$(sed -n 2p "$FAKE_LOG.argv" 2>/dev/null)" = shell ] && grep -qx -- "$P/img.sif" "$FAKE_LOG.argv" && grep -qx -- "$P/data:$P/data:rw" "$FAKE_LOG.argv" && ok "container-shell opens a shell in the image with writable data mount" || bad "container-shell argv: $(tr '\n' ' ' < "$FAKE_LOG.argv" 2>/dev/null)"
 "$P/bin/aimip" container-shell extra >/dev/null 2>&1 && bad "container-shell accepted arguments" || ok "container-shell takes no arguments"
+# exec-train binds per-run <rundir>/tmp (0700) to /tmp and sets TMPDIR=/tmp; non-train commands do not
+mkdir -p "$W/runs/r_train_tmp"
+rm -f "$FAKE_LOG.argv"
+"$P/bin/aimip" exec-train "$W/runs/r_train_tmp/" >/dev/null 2>&1
+[ -d "$W/runs/r_train_tmp/tmp" ] && [ ! -L "$W/runs/r_train_tmp/tmp" ] && [ "$(ls -ld "$W/runs/r_train_tmp/tmp" | cut -c1-10)" = "drwx------" ] \
+  && ok "exec-train creates 0700 <rundir>/tmp" || bad "exec-train <rundir>/tmp missing or wrong mode"
+awk -v want="$W/runs/r_train_tmp/tmp:/tmp:rw" 'BEGIN {rc=1} prev=="-B" && $0==want {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
+  && ok "exec-train (apptainer) binds <rundir>/tmp:/tmp:rw" || bad "exec-train (apptainer) missing -B <rundir>/tmp:/tmp:rw"
+awk 'BEGIN {rc=1} prev=="--env" && $0=="TMPDIR=/tmp" {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
+  && ok "exec-train (apptainer) sets TMPDIR=/tmp" || bad "exec-train (apptainer) missing --env TMPDIR=/tmp"
+mkdir -p "$W/runs/r_train_tmplink" "$W/victim_tmp"
+ln -s "$W/victim_tmp" "$W/runs/r_train_tmplink/tmp"
+rm -f "$FAKE_LOG.argv"
+"$P/bin/aimip" exec-train "$W/runs/r_train_tmplink" >/dev/null 2>&1 && bad "exec-train accepted symlinked <rundir>/tmp" || ok "exec-train refuses symlinked <rundir>/tmp"
+[ ! -e "$FAKE_LOG.argv" ] && ok "runtime never called on symlinked <rundir>/tmp" || bad "runtime called on symlinked <rundir>/tmp"
+cat > "$W/fakebin/fakedocker" <<'S'
+#!/bin/bash
+if [ "${1:-}" = "image" ] && [ "${2:-}" = "inspect" ]; then
+  cat "$FAKE_DOCKER_SHA"
+  exit 0
+fi
+printf '%s\n' "$@" > "$FAKE_LOG.argv"; env > "$FAKE_LOG.env"; echo FAKEDOCKER_OK
+S
+chmod +x "$W/fakebin/fakedocker"
+DK_SHA=$(awk 'NF{print $1; exit}' "$P/image.sha256")
+sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#docker#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakedocker#" -e "s#@IMAGE@#sha256:$DK_SHA#" \
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-docker"
+chmod +x "$P/bin/aimip-docker"
+rm -f "$FAKE_LOG.argv"
+FAKE_DOCKER_SHA="$P/image.sha256" "$P/bin/aimip-docker" exec-train "$W/runs/r_train_tmp" >/dev/null 2>&1
+awk -v want="$W/runs/r_train_tmp/tmp:/tmp:rw" 'BEGIN {rc=1} prev=="-v" && $0==want {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
+  && ok "exec-train (docker) binds -v <rundir>/tmp:/tmp:rw" || bad "exec-train (docker) missing -v <rundir>/tmp:/tmp:rw"
+awk 'BEGIN {rc=1} prev=="-e" && $0=="TMPDIR=/tmp" {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
+  && ok "exec-train (docker) sets -e TMPDIR=/tmp" || bad "exec-train (docker) missing -e TMPDIR=/tmp"
+for nt_label in exec-fme models train-status; do
+  rm -f "$FAKE_LOG.argv"
+  case "$nt_label" in
+    exec-fme) "$P/bin/aimip" exec-fme "$W/runs/r_sif_ok" >/dev/null 2>&1 ;;
+    models) "$P/bin/aimip" models >/dev/null 2>&1 ;;
+    train-status) "$P/bin/aimip" train status "$W/runs/r_train_tmp" >/dev/null 2>&1 ;;
+  esac
+  if grep -q ':/tmp:' "$FAKE_LOG.argv" || grep -qx 'TMPDIR=/tmp' "$FAKE_LOG.argv"; then
+    bad "$nt_label bound /tmp or set TMPDIR=/tmp"
+  else
+    ok "$nt_label does not bind /tmp or set TMPDIR=/tmp"
+  fi
+done
 echo "WRAPPER_TESTS pass=$pass fail=$fail bash=$BASH_VERSION"
 case "$W" in */aimip-wtest.*) rm -rf "$W";; esac
 [ $fail = 0 ]

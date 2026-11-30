@@ -1,0 +1,24 @@
+{
+  "schema": "aimip-train-site v1",
+  "site": "levante",
+  "arch": "x86_64",
+  "accelerator": "cuda",
+  "image_variant": "cuda-x86_64",
+  "gpu": {"model": "A100-SXM4-80GB", "per_node": 4, "mem_gb": 80, "devices_per_card": 1},
+  "node": {"usable_cores": 128, "mem": "0"},
+  "slurm": {
+    "partition": "gpu", "account": "CHANGE_ME", "qos": "", "max_time": "12:00:00",
+    "max_nodes": 1, "max_segments": 100, "exclusive": false,
+    "gpu_request": "gres", "gres_template": "gpu:a100_80:{n}",
+    "cpus_per_gpu": 32, "mem_per_gpu": "64G", "constraint": "", "reservation": "",
+    "hint_nomultithread": true, "signal_grace_seconds": 120
+  },
+  "launch": {"single_node": "ranks_in_container", "multi_node": "none", "device_select": "slurm_bind"},
+  "container": {"gpu_flag": "--nv", "unpack_once_per_node": false, "extra_binds": []},
+  "storage": {"login_node_internet": true, "compute_node_internet": false},
+  "status": {
+    "verified_on_machine": true,
+    "source": "install/presets/levante.json (partition, gres, 32 cores and 64G per GPU, 12 h) and the aimip-claima Levante runs",
+    "notes": "Phase 1: one node (up to 4 A100). Two-node training is a later step."
+  }
+}

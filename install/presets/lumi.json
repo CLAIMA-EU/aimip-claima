@@ -1,0 +1,15 @@
+{
+  "name": "lumi",
+  "scheduler": "slurm",
+  "sbatch": {
+    "partition": "small-g",
+    "account": "CHANGE_ME",
+    "gres": "gpu:1",
+    "cpus_per_task": 7,
+    "mem": "56G",
+    "max_time": "00:30:00"
+  },
+  "run_root": "${HOME}/aimip-runs",
+  "extra_ro_binds": [],
+  "gpu_check": "rocminfo"
+}

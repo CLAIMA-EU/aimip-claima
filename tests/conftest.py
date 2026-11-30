@@ -32,6 +32,7 @@ def _isolate_aimip_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "AIMIP_PLAYGROUND",
         "AIMIP_DATA",
         "AIMIP_SITE_CONFIG",
+        "AIMIP_TRAIN_SITE_CONFIG",
         "AIMIP_DEFAULT_OUT_ROOT",
         "AIMIP_STATE",
         "AIMIP_TTY_PATH",

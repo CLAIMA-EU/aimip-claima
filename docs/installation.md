@@ -60,7 +60,7 @@ contain only letters, digits and `. _ / + -` (no spaces).
 ## 4. Get the code
 
 ```bash
-git clone https://github.com/CliDyn/aimip-claima.git
+git clone https://github.com/CLAIMA-EU/aimip-claima.git
 cd aimip-claima
 ```
 
@@ -89,7 +89,7 @@ install/install-container.sh \
 | `--partition gpu` | the Slurm partition with GPUs on your cluster (`sinfo` lists them) |
 | `--account myproject` | the account your GPU hours are charged to, or `none` if your cluster has no accounts |
 | `--gres gpu:1` | optional: how to ask for one GPU, if your cluster needs another form (for example `gpu:a100:1`) |
-| `--build` | builds the image on this machine (30–40 minutes, no root needed). Leave it out only for a release version: then the installer downloads the ready image `ghcr.io/clidyn/aimip-claima:<version>` instead |
+| `--build` | builds the image on this machine (30–40 minutes, no root needed). Leave it out only for a release version: then the installer downloads the ready image `ghcr.io/claima-eu/aimip-claima:<version>` instead |
 
 The installer first writes the settings, so a missing option stops it within seconds. It then builds the image (log
 in `/big/disk/aimip/build/build-<version>.log`), writes the command `/big/disk/aimip/bin/aimip` and tests it. It ends
@@ -313,7 +313,7 @@ workstation will do.
    settings are not copied; leave out `--build` for a release version):
 
    ```bash
-   git clone https://github.com/CliDyn/aimip-claima.git
+   git clone https://github.com/CLAIMA-EU/aimip-claima.git
    cd aimip-claima
    install/install-container.sh --prefix /big/disk/aimip --run-root /big/disk/aimip-runs --site local --build
    ```

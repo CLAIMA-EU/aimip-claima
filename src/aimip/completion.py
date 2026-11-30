@@ -31,6 +31,7 @@ TOP_LEVEL_COMMANDS: tuple[str, ...] = (
     "mcp",
     "ui",
     "completion",
+    "train",
 )
 
 PLAN_FLAGS: tuple[str, ...] = (
