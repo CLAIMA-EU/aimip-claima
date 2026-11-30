@@ -1033,6 +1033,12 @@ def _read_split(part: dict[str, Any], extra: dict[str, Any], cfg: dict[str, Any]
 
 
 def _load_module(path: str, device: Any) -> Any:
+    # physicsnemo creates its cache under ~/.cache even for a local checkpoint; in the container $HOME is the
+    # read-only host path (Apptainer does not let the wrapper override HOME), so use the job's writable TMPDIR.
+    if not os.environ.get("LOCAL_CACHE"):
+        import tempfile
+
+        os.environ["LOCAL_CACHE"] = os.path.join(tempfile.gettempdir(), "physicsnemo-cache")
     from physicsnemo import Module
 
     return Module.from_checkpoint(path).to(device)
