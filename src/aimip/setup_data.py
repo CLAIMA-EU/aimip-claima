@@ -2021,7 +2021,27 @@ def ensure_camulator_selected_assets(
     hf_dl = hf_downloader or download_hf_artifact
 
     out: dict[str, dict[str, Any]] = {}
-    for key, rel_path in (("ic", ic_rel), ("forcing", forcing_rel)):
+    cam_pairs = (("ic", ic_rel), ("forcing", forcing_rel))
+    if progress_stream is not None and auto_fetch:
+        cam_missing_bytes = 0
+        cam_present_bytes = 0
+        cam_missing_cnt = 0
+        for _k, rp in cam_pairs:
+            le_c = lock_files.get(rp)
+            sz_c = le_c.get("size") if isinstance(le_c, Mapping) and isinstance(le_c.get("size"), int) else 0
+            if isinstance(le_c, Mapping) and _file_matches_lock_quiet(validated_dest, rp, le_c):
+                cam_present_bytes += sz_c
+            else:
+                cam_missing_cnt += 1
+                cam_missing_bytes += sz_c
+        if cam_missing_cnt > 0:
+            print(
+                f"aimip fetch: [camulator] will download {cam_missing_cnt} files, "
+                f"{cam_missing_bytes / (1024 ** 3):.2f} GiB ({cam_present_bytes / (1024 ** 3):.2f} GiB already present)",
+                file=progress_stream,
+                flush=True,
+            )
+    for key, rel_path in cam_pairs:
         lock_entry = lock_files.get(rel_path)
         if not isinstance(lock_entry, Mapping):
             raise ValidationError(
@@ -2709,34 +2729,134 @@ def run_setup(
         skipped_download_count = 0
 
         if progress_stream is not None:
-            pending_downloads: list[tuple[str, int | None]] = []
+            from . import camulator as _camulator_mod
+            from . import md15 as _md15_mod
+            from . import sdyff as _sdyff_mod
+
+            step1_pending: list[tuple[str, int | None]] = []
+            archive_pending: list[tuple[str, int | None]] = []
             present_sources = 0
+            present_bytes = 0
             for rel_p, sp in catalog.items():
-                if not (set(sp.models_needed) & wanted) or sp.source_kind not in ("hf", "zenodo"):
+                if not (set(sp.models_needed) & wanted) or sp.source_kind not in ("hf", "zenodo", "url"):
                     continue
                 le = lock_files.get(rel_p)
+                sz = le.get("size") if isinstance(le, Mapping) and isinstance(le.get("size"), int) else None
                 if isinstance(le, Mapping) and _file_matches_lock_quiet(resolved_dest, rel_p, le):
                     present_sources += 1
+                    if isinstance(sz, int):
+                        present_bytes += sz
                 else:
-                    sz = le.get("size") if isinstance(le, Mapping) and isinstance(le.get("size"), int) else None
-                    pending_downloads.append((rel_p, sz))
-            known_total = sum(sz for _, sz in pending_downloads if isinstance(sz, int))
+                    step1_pending.append((rel_p, sz))
+
+            if "md-1.5" in wanted:
+                md_three_ok = all(
+                    os.path.isfile(os.path.join(resolved_dest, rp))
+                    and not os.path.islink(os.path.join(resolved_dest, rp))
+                    and sha256_file(os.path.join(resolved_dest, rp)).lower() == ws.lower()
+                    for rp, ws in (
+                        (_md15_mod.MD15_CONFIG_REL_PATH, _md15_mod.MD15_CONFIG_SHA256),
+                        (_md15_mod.MD15_WEIGHTS_REL_PATH, _md15_mod.MD15_WEIGHTS_SHA256),
+                        (_md15_mod.MD15_STATS_REL_PATH, _md15_mod.MD15_STATS_SHA256),
+                    )
+                )
+                md_ovr = (os.environ.get("AIMIP_MD15_CODE") or "").strip()
+                md_staged = False
+                if md_three_ok and md_ovr:
+                    md_staged = os.path.isdir(md_ovr) and not os.path.islink(md_ovr)
+                elif md_three_ok:
+                    try:
+                        _md15_mod.verify_md15_code_dir(resolved_dest)
+                        md_staged = True
+                    except ValidationError:
+                        md_staged = False
+                if md_staged:
+                    present_sources += 1
+                    present_bytes += _md15_mod.MD15_GITHUB_ARCHIVE_SIZE
+                else:
+                    archive_pending.append(
+                        (_md15_mod.MD15_CODE_REL_DIR, _md15_mod.MD15_GITHUB_ARCHIVE_SIZE)
+                    )
+
+            if "archesclimate-ssp" in wanted:
+                ar_staged = False
+                ar_dir = os.path.join(resolved_dest, ARCHES_CODE_REL_DIR)
+                if os.path.isdir(ar_dir) and not os.path.islink(ar_dir):
+                    try:
+                        verify_arches_code_dir(resolved_dest)
+                        ar_staged = True
+                    except ValidationError:
+                        ar_staged = False
+                if ar_staged:
+                    present_sources += 1
+                    present_bytes += ARCHES_ARCHIVE_SIZE
+                else:
+                    archive_pending.append((ARCHES_CODE_REL_DIR, ARCHES_ARCHIVE_SIZE))
+
+            if "camulator" in wanted and not (os.environ.get("AIMIP_CAMULATOR_CODE") or "").strip():
+                cam_staged = False
+                cam_dir = os.path.join(resolved_dest, _camulator_mod.CAMULATOR_CODE_REL_DIR)
+                if os.path.isdir(cam_dir) and not os.path.islink(cam_dir):
+                    try:
+                        _camulator_mod.verify_camulator_code_dir(resolved_dest)
+                        cam_staged = True
+                    except ValidationError:
+                        cam_staged = False
+                if cam_staged:
+                    present_sources += 1
+                    present_bytes += _camulator_mod.CAMULATOR_GITHUB_ARCHIVE_SIZE
+                else:
+                    archive_pending.append(
+                        (_camulator_mod.CAMULATOR_CODE_REL_DIR, _camulator_mod.CAMULATOR_GITHUB_ARCHIVE_SIZE)
+                    )
+
+            if "spherical-dyffusion" in wanted and not (os.environ.get("AIMIP_SDYFF_CODE") or "").strip():
+                sd_staged = False
+                sd_dir = os.path.join(resolved_dest, _sdyff_mod.SDYFF_CODE_REL_DIR)
+                if os.path.isdir(sd_dir) and not os.path.islink(sd_dir):
+                    try:
+                        _sdyff_mod.verify_sdyff_code_dir(resolved_dest)
+                        sd_staged = True
+                    except ValidationError:
+                        sd_staged = False
+                if sd_staged:
+                    present_sources += 1
+                    present_bytes += _sdyff_mod.SDYFF_GITHUB_ARCHIVE_SIZE
+                else:
+                    archive_pending.append(
+                        (_sdyff_mod.SDYFF_CODE_REL_DIR, _sdyff_mod.SDYFF_GITHUB_ARCHIVE_SIZE)
+                    )
+
+            all_pending = step1_pending + archive_pending
+            known_total = sum(sz for _, sz in all_pending if isinstance(sz, int))
+            unknown_sz_count = sum(1 for _, sz in all_pending if not isinstance(sz, int))
+            unknown_clause = (
+                f", size unknown for {unknown_sz_count} file(s)"
+                if unknown_sz_count > 0
+                else ""
+            )
+            missing_gib = known_total / (1024 ** 3)
+            present_gib = present_bytes / (1024 ** 3)
             models_label = ", ".join(selected)
-            if pending_downloads:
+            if all_pending:
                 print(
-                    f"aimip fetch: [{models_label}] downloading {len(pending_downloads)} missing file(s) "
+                    f"aimip fetch: [{models_label}] will download {len(all_pending)} files, "
+                    f"{missing_gib:.2f} GiB{unknown_clause} ({present_gib:.2f} GiB already present); "
+                    f"downloading {len(all_pending)} missing file(s) "
                     f"({_format_bytes(known_total)}, {known_total} B) into {resolved_dest}...",
                     file=progress_stream,
                     flush=True,
                 )
             else:
                 print(
-                    f"aimip fetch: [{models_label}] all {present_sources} source file(s) already staged "
+                    f"aimip fetch: [{models_label}] will download 0 files, "
+                    f"0.00 GiB ({present_gib:.2f} GiB already present); "
+                    f"all {present_sources} source file(s) already staged "
                     f"in {resolved_dest}; verifying against lock...",
                     file=progress_stream,
                     flush=True,
                 )
-            pending_total_count = len(pending_downloads)
+            pending_total_count = len(step1_pending)
         else:
             pending_total_count = 0
 

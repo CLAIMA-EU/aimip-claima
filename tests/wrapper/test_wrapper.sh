@@ -440,6 +440,62 @@ sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakeb
 chmod +x "$P/bin/aimip-fed"
 fed_err=$(HOME="/home/alice@uni.edu" "$P/bin/aimip-fed" ls 2>&1); fed_rc=$?
 [ $fed_rc = 2 ] && case "$fed_err" in *A-Za-z0-9._/+-*--run-root*) ok "federated HOME with @ names allowed chars and --run-root hint";; *) false;; esac || bad "federated HOME error missing hint: rc=$fed_rc err=$fed_err"
+# PREEMPTED Slurm jobs are refreshed on ls/run, step records do not count as allocations, out-of-root targets are never modified on host, and local-exited.txt requires matching launch host
+mkdir -p "$W/runs/r_preempt"; chmod 0700 "$W/runs/r_preempt"
+printf '7777\n' > "$W/runs/r_preempt/slurm.jobid"
+printf '7777|PREEMPTED|00:01:00|0:0\n' > "$W/runs/r_preempt/sacct.txt"
+chmod 0600 "$W/runs/r_preempt/slurm.jobid" "$W/runs/r_preempt/sacct.txt"
+cat > "$W/fakebin/sacct" <<'S'
+#!/bin/bash
+[ "${FAKE_SACCT_EMPTY:-0}" = "1" ] && exit 0
+if [ "${FAKE_SACCT_STEP_ONLY:-0}" = "1" ]; then
+  printf '7777.0|COMPLETED|00:01:00|0:0\n'
+  exit 0
+fi
+printf '7777|RUNNING|00:02:00|0:0\n'
+S
+chmod +x "$W/fakebin/sacct"
+"$P/bin/aimip" ls >/dev/null 2>&1
+grep -q '7777|RUNNING|' "$W/runs/r_preempt/sacct.txt" && ok "PREEMPTED sacct.txt refreshed when job requeues to RUNNING" || bad "PREEMPTED sacct.txt was not refreshed"
+FAKE_SACCT_STEP_ONLY=1 "$P/bin/aimip" run -m ace2-era5 --start 1979-01-01 --steps 4 --name r_preempt --replace >/dev/null 2>&1
+[ ! -e "$W/runs/r_preempt/sacct.txt" ] && ok "step-only sacct output (7777.0) does not satisfy allocation 7777 on --replace" || bad "step-only sacct output kept sacct.txt"
+printf '7777|TIMEOUT|00:02:00|0:15\n' > "$W/runs/r_preempt/sacct.txt"; chmod 0600 "$W/runs/r_preempt/sacct.txt"
+FAKE_SACCT_EMPTY=1 "$P/bin/aimip" run -m ace2-era5 --start 1979-01-01 --steps 4 --name r_preempt --replace >/dev/null 2>&1
+[ ! -e "$W/runs/r_preempt/sacct.txt" ] && ok "unresolved sacct clears stale sacct.txt before --replace" || bad "stale sacct.txt kept on unresolved --replace"
+mkdir -p "$W/outside_runs/old_run"; chmod 0700 "$W/outside_runs" "$W/outside_runs/old_run"
+printf '7777\n' > "$W/outside_runs/old_run/slurm.jobid"
+printf 'KEEP_OUTSIDE_SACCT\n' > "$W/outside_runs/old_run/sacct.txt"
+( exit 0 ) &
+out_dead_pid=$!
+wait "$out_dead_pid" 2>/dev/null || true
+printf '%s\n' "$out_dead_pid" > "$W/outside_runs/old_run/local.pid"
+this_host=$(uname -n 2>/dev/null | tr -d '\r\n,; ' || echo unknown)
+printf '{"state":"submitted_local","local_host":"%s","local_pid":%s}\n' "$this_host" "$out_dead_pid" > "$W/outside_runs/old_run/submit-intent.json"
+chmod 0600 "$W/outside_runs/old_run/slurm.jobid" "$W/outside_runs/old_run/sacct.txt" "$W/outside_runs/old_run/local.pid" "$W/outside_runs/old_run/submit-intent.json"
+"$P/bin/aimip" run -m ace2-era5 --start 1979-01-01 --steps 4 --out "$W/outside_runs/old_run" --replace >/dev/null 2>&1
+[ "$(cat "$W/outside_runs/old_run/sacct.txt" 2>/dev/null)" = "KEEP_OUTSIDE_SACCT" ] && [ ! -e "$W/outside_runs/old_run/local-exited.txt" ] \
+  && ok "out-of-root --out target is not modified on host before containment check" || bad "wrapper modified out-of-root --out directory"
+"$P/bin/aimip" run -m ace2-era5 --start 1979-01-01 --steps 4 --out "$W/no_such_parent/sub/old_run" --replace >/dev/null 2>&1 \
+  && bad "--replace with a missing parent accepted" || true
+[ ! -e "$W/no_such_parent" ] && ok "--replace creates no directories outside the run root" || bad "--replace created $W/no_such_parent"
+rm -f "$W/fakebin/sacct"
+rr_rep_err=$("$P/bin/aimip" run -m ace2-era5 --start 1979-01-01 --steps 4 --out "$W/runs" --replace 2>&1); rr_rep_rc=$?
+[ $rr_rep_rc = 2 ] && case "$rr_rep_err" in *"run root itself"*) ok "exact RUN_ROOT refused on --replace";; *) false;; esac || bad "exact RUN_ROOT --replace not refused: rc=$rr_rep_rc err=$rr_rep_err"
+mkdir -p "$W/runs/r_deadloc"; chmod 0700 "$W/runs/r_deadloc"
+( exit 0 ) &
+dead_pid=$!
+wait "$dead_pid" 2>/dev/null || true
+printf '%s\n' "$dead_pid" > "$W/runs/r_deadloc/local.pid"
+printf '{"state":"submitted_local","local_host":"%s","local_pid":%s}\n' "$this_host" "$dead_pid" > "$W/runs/r_deadloc/submit-intent.json"
+chmod 0600 "$W/runs/r_deadloc/local.pid" "$W/runs/r_deadloc/submit-intent.json"
+"$P/bin/aimip" status r_deadloc >/dev/null 2>&1
+[ -f "$W/runs/r_deadloc/local-exited.txt" ] && grep -q "pid=$dead_pid host=$this_host" "$W/runs/r_deadloc/local-exited.txt" && ok "dead host local.pid on launch host writes local-exited.txt" || bad "dead host local.pid did not write local-exited.txt"
+mkdir -p "$W/runs/r_otherhost"; chmod 0700 "$W/runs/r_otherhost"
+printf '%s\n' "$dead_pid" > "$W/runs/r_otherhost/local.pid"
+printf '{"state":"submitted_local","local_host":"remote-login-node-99","local_pid":%s}\n' "$dead_pid" > "$W/runs/r_otherhost/submit-intent.json"
+chmod 0600 "$W/runs/r_otherhost/local.pid" "$W/runs/r_otherhost/submit-intent.json"
+"$P/bin/aimip" status r_otherhost >/dev/null 2>&1
+[ ! -e "$W/runs/r_otherhost/local-exited.txt" ] && ok "local.pid from another launch host does not write local-exited.txt" || bad "cross-host local.pid wrote local-exited.txt"
 echo "WRAPPER_TESTS pass=$pass fail=$fail bash=$BASH_VERSION"
 case "$W" in */aimip-wtest.*) rm -rf "$W";; esac
 [ $fail = 0 ]

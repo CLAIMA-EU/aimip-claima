@@ -41,6 +41,7 @@ Every error message of aimip-claima says what was wrong, and most end with a `ne
 | `Some files of these models are not here yet` (`aimip bundle`) | download them first with `aimip fetch -m <model>` |
 | `path must be absolute`, `refusing path` | use absolute paths with only letters, digits and `. _ / + -`; no spaces, no `~`, no `..` |
 | `run/output paths must live under <run root>` | `--out` points outside your run root: use `--name` instead, or a path under the run root |
+| `Refusing to overwrite ... run directory` | a run with that `--name` (or `--out`) already finished, failed, timed out or was cancelled: add `--replace` to move the old directory to `<name>.replaced-<timestamp>` and prepare a fresh run, or choose another `--name` (if the run is still queued or running, cancel it first with `aimip cancel <name>`) |
 | `path will not be visible inside the container` | your `--ic` or `--lora` file is outside the run root and the installation: copy it into your run root |
 | `Model '<model>' is not downloaded yet` from `aimip ic list` | `ic list` reads the NetCDF IC files of downloaded models: download the model first (`aimip fetch -m <model>`), or use `aimip show <model>` for its published start dates |
 
@@ -48,6 +49,7 @@ Every error message of aimip-claima says what was wrong, and most end with a `ne
 
 | what you see | what to do |
 |---|---|
+| `already submitted` | a job was already started from this run directory: check `aimip status <name>`; if it timed out, failed, finished or was cancelled, prepare a replacement with `aimip run ... --name <name> --replace` |
 | `not an aimip-generated script`, `unexpected line` | `job.sbatch` was edited. aimip-claima submits only the scripts it wrote: prepare the run again with the options you need (`--time`, `--partition`, ...) |
 | `run directory is group- or world-writable` | `chmod go-w <run directory>` |
 | `a parent directory is writable by others without sticky bit` | choose a `--run-root` whose parents are not group-writable (a personal scratch directory); or, if it sits under a shared `setgid` (`2775`) project directory whose group members you trust, re-run the installer with `--allow-group-parents` ([installation.md](installation.md#one-installation-for-a-whole-group)) |
@@ -59,7 +61,7 @@ Every error message of aimip-claima says what was wrong, and most end with a `ne
 | what you see | what to do |
 |---|---|
 | `State: failed` | `aimip logs <name>` shows the end of the logs; the full logs are `slurm-<jobid>.err`, `slurm-<jobid>.out` and `inference_out.log` (without Slurm: `local-run.log`) in the run directory |
-| the job ends as `TIMEOUT` | the run was longer than the job time: prepare it again with a larger `--time`, or split it into [segments](user-guide.md#continuing-a-run) |
+| the job ends as `TIMEOUT` | the run was longer than the job time: prepare it again with a larger `--time` (add `--replace` to reuse the same `--name`; the old directory is kept as `<name>.replaced-<timestamp>`), or split it into [segments](user-guide.md#continuing-a-run) |
 | `aimip warning: output file output_... without X` at the end of the job | the model has no variable `X` (a typing error, or another name): `ncdump -h monthly_mean_predictions.nc` lists the model's names |
 | exit code 5, and `unstable_from` in `aimip-manifest.json` | the model became unstable (values out of range); aimip-claima stopped it and kept the months before. This is a property of the model ([models.md](models.md)), not an installation problem |
 | `cuFFT error: CUFFT_INTERNAL_ERROR` at the first step (GH200, aarch64) | the image is read from a mounted file: install again with the current version, which unpacks it, or `export APPTAINER_UNSQUASH=1` ([aarch64](installation.md#special-situations)) |

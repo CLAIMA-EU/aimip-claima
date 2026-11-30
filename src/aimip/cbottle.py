@@ -623,10 +623,15 @@ def _write_cbottle_monthly_netcdf(
                 v_time[t_idx] = day_offset
                 for m_idx in range(n_members):
                     v_vt[m_idx, t_idx] = day_offset
-                    v_cnt[m_idx, t_idx] = int(monthly_counts[(m_idx, ym)])
-                    arr = monthly_fields[(m_idx, ym)]
-                    for v_i, vname in enumerate(var_names):
-                        nc_vars[vname][m_idx, t_idx, :, :] = arr[v_i]
+                    cnt = int(monthly_counts.get((m_idx, ym), 0))
+                    v_cnt[m_idx, t_idx] = cnt
+                    if (m_idx, ym) in monthly_fields:
+                        arr = monthly_fields[(m_idx, ym)]
+                        for v_i, vname in enumerate(var_names):
+                            nc_vars[vname][m_idx, t_idx, :, :] = arr[v_i]
+                    else:
+                        for v_i, vname in enumerate(var_names):
+                            nc_vars[vname][m_idx, t_idx, :, :] = np.nan
 
             for ak, av in attrs.items():
                 setattr(ds, ak, av)
@@ -637,6 +642,162 @@ def _write_cbottle_monthly_netcdf(
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def _fsync_path_quiet(path: str) -> None:
+    """Flush file or directory metadata/pages to durable storage when supported by the OS/filesystem."""
+    try:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(path, flags)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+class _CBottleMonthlyAppender:
+    """Linear O(N * K) NetCDF4 monthly writer that appends/updates one `(member, month)` slab per flush."""
+
+    def __init__(
+        self,
+        out_path: str,
+        *,
+        var_names: list[str],
+        lat: Any,
+        lon: Any,
+        n_members: int,
+        attrs: Mapping[str, Any],
+    ) -> None:
+        import numpy as np
+
+        self.out_path = out_path
+        self.var_names = list(var_names)
+        self.lat_arr = np.asarray(lat, dtype=np.float64)
+        self.lon_arr = np.asarray(lon, dtype=np.float64)
+        self.n_members = int(n_members)
+        self.attrs = dict(attrs)
+        self.months_order: list[str] = []
+        self._month_index_by_ym: dict[str, int] = {}
+        self.slabs_written: int = 0
+
+    def write_member_month(
+        self,
+        m_idx: int,
+        ym: str,
+        mean_arr: Any,
+        count: int,
+    ) -> None:
+        """Persist a single `(m_idx, ym)` monthly mean slab without recompressing earlier months."""
+        import netCDF4
+        import numpy as np
+
+        epoch = datetime.date(1970, 1, 1)
+        y_i, m_i = (int(x) for x in ym.split("-"))
+        day_offset = float((datetime.date(y_i, m_i, 1) - epoch).days)
+        parent_dir = os.path.dirname(self.out_path) or "."
+        os.makedirs(parent_dir, exist_ok=True)
+
+        if not os.path.isfile(self.out_path):
+            init_path = f"{self.out_path}.init-{os.getpid()}"
+            try:
+                with netCDF4.Dataset(init_path, "w", format="NETCDF4") as ds:
+                    ds.createDimension("sample", self.n_members)
+                    ds.createDimension("time", None)
+                    ds.createDimension("lat", int(self.lat_arr.size))
+                    ds.createDimension("lon", int(self.lon_arr.size))
+
+                    v_lat = ds.createVariable("lat", "f8", ("lat",))
+                    v_lat[:] = self.lat_arr
+                    v_lat.units = "degrees_north"
+                    v_lat.standard_name = "latitude"
+
+                    v_lon = ds.createVariable("lon", "f8", ("lon",))
+                    v_lon[:] = self.lon_arr
+                    v_lon.units = "degrees_east"
+                    v_lon.standard_name = "longitude"
+
+                    v_time = ds.createVariable("time", "f8", ("time",))
+                    v_time.units = TIME_UNITS
+                    v_time.calendar = "proleptic_gregorian"
+                    v_time.long_name = "first day of the month"
+
+                    v_vt = ds.createVariable("valid_time", "f8", ("sample", "time"))
+                    v_vt.units = TIME_UNITS
+                    v_vt.calendar = "proleptic_gregorian"
+
+                    v_cnt = ds.createVariable("counts", "i4", ("sample", "time"))
+                    v_cnt.long_name = "number of independent conditional draws averaged in month"
+
+                    nc_vars: dict[str, Any] = {}
+                    for vname in self.var_names:
+                        meta = CBOTTLE_VAR_META.get(vname, {})
+                        v = ds.createVariable(
+                            vname,
+                            "f4",
+                            ("sample", "time", "lat", "lon"),
+                            zlib=True,
+                            complevel=1,
+                            shuffle=True,
+                            chunksizes=(1, 1, int(self.lat_arr.size), int(self.lon_arr.size)),
+                        )
+                        for mk, mv in meta.items():
+                            setattr(v, mk, mv)
+                        nc_vars[vname] = v
+
+                    for ak, av in self.attrs.items():
+                        setattr(ds, ak, av)
+
+                    v_time[0] = day_offset
+                    for mi in range(self.n_members):
+                        v_vt[mi, 0] = day_offset
+                        if mi == m_idx:
+                            v_cnt[mi, 0] = int(count)
+                            for v_i, vname in enumerate(self.var_names):
+                                nc_vars[vname][mi, 0, :, :] = mean_arr[v_i]
+                        else:
+                            v_cnt[mi, 0] = 0
+                            for vname in self.var_names:
+                                nc_vars[vname][mi, 0, :, :] = np.nan
+                    ds.sync()
+                _fsync_path_quiet(init_path)
+                os.replace(init_path, self.out_path)
+                _fsync_path_quiet(parent_dir)
+                self._month_index_by_ym[ym] = 0
+                self.months_order.append(ym)
+                self.slabs_written += 1
+            finally:
+                if os.path.exists(init_path):
+                    try:
+                        os.unlink(init_path)
+                    except OSError:
+                        pass
+            return
+
+        with netCDF4.Dataset(self.out_path, "r+") as ds:
+            if ym not in self._month_index_by_ym:
+                t_idx = len(self.months_order)
+                ds.variables["time"][t_idx] = day_offset
+                for mi in range(self.n_members):
+                    ds.variables["valid_time"][mi, t_idx] = day_offset
+                    if mi != m_idx:
+                        ds.variables["counts"][mi, t_idx] = 0
+                        for vname in self.var_names:
+                            ds.variables[vname][mi, t_idx, :, :] = np.nan
+                self._month_index_by_ym[ym] = t_idx
+                self.months_order.append(ym)
+            else:
+                t_idx = self._month_index_by_ym[ym]
+
+            ds.variables["counts"][m_idx, t_idx] = int(count)
+            for v_i, vname in enumerate(self.var_names):
+                ds.variables[vname][m_idx, t_idx, :, :] = mean_arr[v_i]
+            ds.sync()
+        _fsync_path_quiet(self.out_path)
+        self.slabs_written += 1
 
 
 def run_cbottle(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
@@ -720,10 +881,77 @@ def run_cbottle(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
     lat_vals: Any = None
     lon_vals: Any = None
     months_order: list[str] = []
-    monthly_fields: dict[tuple[int, str], Any] = {}
     monthly_counts: dict[tuple[int, str], int] = {}
+    planned_months = list(dict.fromkeys(f"{dt.year:04d}-{dt.month:02d}" for dt in sample_dts))
+    last_sample_idx_for_month: dict[str, int] = {}
+    for s_idx, dt_s in enumerate(sample_dts):
+        last_sample_idx_for_month[f"{dt_s.year:04d}-{dt_s.month:02d}"] = s_idx
+
+    out_nc = os.path.join(validated_out, "monthly_mean_predictions.nc")
+    progress_path = os.path.join(validated_out, "emu-progress.json")
+    for stale_p in (out_nc, progress_path):
+        if os.path.isfile(stale_p) and not os.path.islink(stale_p):
+            try:
+                os.unlink(stale_p)
+            except OSError:
+                pass
+
+    nc_attrs = {
+        "Conventions": "CF-1.8",
+        "source": f"cBottle-3d ({CBOTTLE_CODE_REPO}@{CBOTTLE_CODE_COMMIT[:8]}, earth2studio@{CBOTTLE_E2S_COMMIT[:8]})",
+        "weights_source": f"hf://{CBOTTLE_HF_REPO}@{CBOTTLE_HF_REVISION}",
+        "sst_source_id": "PCMDI-AMIP-1-1-9",
+        "sst_licence": CBOTTLE_DATA_LICENCE,
+        "generator_semantics": (
+            "conditional atmospheric state generator; adjacent days are independent diffusion draws "
+            "conditioned only on (day_of_year, hour_of_day) and monthly mid-point SST (tosbcs)"
+        ),
+        "seed": int(seed),
+        "seed_scheme": CBOTTLE_SEED_SCHEME,
+        "batch_size": int(batch_size),
+        "cadence": cadence,
+        "date_order": CBOTTLE_DATE_ORDER,
+    }
+    appender: _CBottleMonthlyAppender | None = None
+    flush_seconds_total = 0.0
+
+    def _publish_progress() -> None:
+        if not months_order:
+            return
+        full_months = [
+            m for m in months_order if all(monthly_counts.get((mi, m), 0) > 0 for mi in range(members))
+        ]
+        per_member = [
+            sum(1 for m in planned_months if monthly_counts.get((mi, m), 0) > 0) for mi in range(members)
+        ]
+        prog_doc = {
+            "family": "cbottle",
+            "model": "cbottle-3d",
+            "months_completed": len(full_months),
+            "months_written": len(months_order),
+            "months_total": len(planned_months),
+            "last_month": full_months[-1] if full_months else months_order[-1],
+            "months": list(full_months),
+            "members_completed_months": per_member,
+            "members_total": int(members),
+        }
+        tmp_prog = f"{progress_path}.part-{os.getpid()}"
+        try:
+            with open(tmp_prog, "w", encoding="utf-8") as pfh:
+                json.dump(prog_doc, pfh, indent=2)
+                pfh.write("\n")
+            _fsync_path_quiet(tmp_prog)
+            os.replace(tmp_prog, progress_path)
+            _fsync_path_quiet(validated_out)
+        finally:
+            if os.path.exists(tmp_prog):
+                try:
+                    os.unlink(tmp_prog)
+                except OSError:
+                    pass
 
     def _check_and_store_month(m_idx: int, ym: str, sum_arr: Any, count: int, lat_a: Any) -> None:
+        nonlocal appender, flush_seconds_total
         mean_arr = (sum_arr / float(count)).astype(np.float32)
         if not np.isfinite(mean_arr).all():
             bad = [var_names[i] for i in range(len(var_names)) if not np.isfinite(mean_arr[i]).all()]
@@ -743,10 +971,23 @@ def run_cbottle(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
                 flush=True,
             )
             raise SystemExit(EXIT_UNSTABLE)
+
+        t_fl0 = time.monotonic()
+        if appender is None:
+            appender = _CBottleMonthlyAppender(
+                out_nc,
+                var_names=var_names,
+                lat=lat_vals,
+                lon=lon_vals,
+                n_members=members,
+                attrs=nc_attrs,
+            )
+        appender.write_member_month(m_idx, ym, mean_arr, int(count))
         if ym not in months_order:
             months_order.append(ym)
-        monthly_fields[(m_idx, ym)] = mean_arr
         monthly_counts[(m_idx, ym)] = int(count)
+        _publish_progress()
+        flush_seconds_total += time.monotonic() - t_fl0
 
     n_batches = (len(sample_dts) + batch_size - 1) // batch_size
     expected_schedule = build_cbottle_seed_schedule(seed, members, n_batches)
@@ -802,9 +1043,11 @@ def run_cbottle(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
                 lon_vals = np.asarray(da["lon"].values, dtype=np.float64)
 
             for j, dt in enumerate(batch_tt):
+                sample_idx = b_start + j
                 ym = f"{dt.year:04d}-{dt.month:02d}"
                 if cur_ym is not None and ym != cur_ym:
                     _check_and_store_month(m_idx, cur_ym, cur_sum, cur_n, lat_vals)
+                    cur_ym = None
                     cur_sum = None
                     cur_n = 0
                 if cur_sum is None:
@@ -813,6 +1056,11 @@ def run_cbottle(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
                     cur_n = 0
                 cur_sum += vals[j]
                 cur_n += 1
+                if sample_idx == last_sample_idx_for_month.get(ym):
+                    _check_and_store_month(m_idx, ym, cur_sum, cur_n, lat_vals)
+                    cur_ym = None
+                    cur_sum = None
+                    cur_n = 0
 
         if cur_ym is not None and cur_sum is not None and cur_n > 0:
             _check_and_store_month(m_idx, cur_ym, cur_sum, cur_n, lat_vals)
@@ -820,33 +1068,12 @@ def run_cbottle(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
     if device.startswith("cuda") and torch.cuda.is_available():
         torch.cuda.synchronize()
     infer_s = round(time.time() - t0, 3)
-
-    out_nc = os.path.join(validated_out, "monthly_mean_predictions.nc")
-    _write_cbottle_monthly_netcdf(
-        out_nc,
-        var_names=var_names,
-        lat=lat_vals,
-        lon=lon_vals,
-        months=months_order,
-        monthly_fields=monthly_fields,
-        monthly_counts=monthly_counts,
-        n_members=members,
-        attrs={
-            "Conventions": "CF-1.8",
-            "source": f"cBottle-3d ({CBOTTLE_CODE_REPO}@{CBOTTLE_CODE_COMMIT[:8]}, earth2studio@{CBOTTLE_E2S_COMMIT[:8]})",
-            "weights_source": f"hf://{CBOTTLE_HF_REPO}@{CBOTTLE_HF_REVISION}",
-            "sst_source_id": "PCMDI-AMIP-1-1-9",
-            "sst_licence": CBOTTLE_DATA_LICENCE,
-            "generator_semantics": (
-                "conditional atmospheric state generator; adjacent days are independent diffusion draws "
-                "conditioned only on (day_of_year, hour_of_day) and monthly mid-point SST (tosbcs)"
-            ),
-            "seed": int(seed),
-            "seed_scheme": CBOTTLE_SEED_SCHEME,
-            "batch_size": int(batch_size),
-            "cadence": cadence,
-            "date_order": CBOTTLE_DATE_ORDER,
-        },
+    flush_s = round(flush_seconds_total, 3)
+    slabs_written = appender.slabs_written if appender is not None else 0
+    print(
+        f"[aimip.cbottle] wrote {len(months_order)} month(s) x {members} member(s) "
+        f"({slabs_written} slab(s), flush_seconds={flush_s:.3f}s, total_seconds={infer_s:.3f}s)",
+        flush=True,
     )
 
     result = {
@@ -865,6 +1092,8 @@ def run_cbottle(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
         "variables": var_names,
         "verified_experts": verified_experts,
         "inference_seconds": infer_s,
+        "flush_seconds": flush_s,
+        "slabs_written": slabs_written,
     }
     res_path = os.path.join(validated_out, "emu-result.json")
     tmp_res = f"{res_path}.tmp-{os.getpid()}"

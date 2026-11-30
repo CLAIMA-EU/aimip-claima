@@ -15,7 +15,7 @@ import re
 import stat
 from collections.abc import Sequence
 
-from .errors import ValidationError
+from .errors import ConfigError, ValidationError
 
 # Matches `container/aimip-wrapper.in` safe_path(): absolute path, only [A-Za-z0-9._/+-], no `..`.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/+-]+$")
@@ -390,6 +390,87 @@ def validate_run_path(value: str, label: str = "run directory") -> str:
             raise ValidationError(
                 f"Invalid {label} {normalized!r}: {best_r.display_root.rstrip('/')} is a read-only installation/data/bind root; "
                 f"writable run/output paths must live under {roots_shown}."
+            )
+
+    return normalized
+
+
+def validate_replaceable_run_dir(
+    target_dir: str,
+    backup_dir: str | None = None,
+    *,
+    label: str = "run directory",
+) -> str:
+    """Require *target_dir* (and optional *backup_dir*) to reside strictly inside the same writable run root.
+
+    Refuses configured run roots themselves (`disallow_exact=True` on all roots) and verifies both
+    physical (`realpath`) paths lie strictly beneath the same writable non-readonly run root.
+    """
+    normalized = validate_run_path(target_dir, label=label)
+    allowed_roots = get_allowed_run_roots()
+    ro_roots = get_readonly_mount_roots()
+    resolved_allowed = _resolve_configured_roots(
+        allowed_roots, check_forbidden_prefixes=True
+    )
+    resolved_ro = _resolve_configured_roots(
+        ro_roots, check_forbidden_prefixes=False
+    )
+    real_target = _resolve_candidate_realpath(normalized, label=label)
+    norm_slash = normalized.rstrip("/") + "/"
+    real_target_slash = real_target.rstrip("/") + "/"
+
+    all_exact_roots = (
+        {r.rstrip("/") + "/" for r in (*allowed_roots, *ro_roots)}
+        | {e.real_root for e in (*resolved_allowed, *resolved_ro)}
+    )
+    if norm_slash in all_exact_roots or real_target_slash in all_exact_roots:
+        raise ConfigError(
+            f"Refusing --replace on {normalized}: target is a configured run root itself; "
+            f"choose a run subdirectory inside {normalized}.",
+            field=label,
+        )
+
+    strict_writable = [
+        entry
+        for entry in resolved_allowed
+        if _path_under_root(real_target, entry.real_root, disallow_exact=True)
+        and not any(
+            _path_under_root(real_target, ro.real_root, disallow_exact=False)
+            and len(ro.real_root) >= len(entry.real_root)
+            for ro in resolved_ro
+        )
+    ]
+    if not strict_writable:
+        raise ConfigError(
+            f"Refusing --replace on {normalized}: target must reside strictly inside a writable run root.",
+            field=label,
+        )
+
+    best_w = max(strict_writable, key=lambda e: len(e.real_root))
+
+    if backup_dir is not None:
+        norm_backup = validate_safe_path(
+            backup_dir, label=f"{label} replacement backup"
+        )
+        real_backup = _resolve_candidate_realpath(
+            norm_backup, label=f"{label} replacement backup"
+        )
+        real_backup_slash = real_backup.rstrip("/") + "/"
+        if (
+            real_backup == real_target
+            or os.path.dirname(real_backup) != os.path.dirname(real_target)
+            or real_backup_slash in all_exact_roots
+            or not _path_under_root(real_backup, best_w.real_root, disallow_exact=True)
+            or any(
+                _path_under_root(real_backup, ro.real_root, disallow_exact=False)
+                and len(ro.real_root) >= len(best_w.real_root)
+                for ro in resolved_ro
+            )
+        ):
+            raise ConfigError(
+                f"Refusing --replace on {normalized}: replacement destination {norm_backup} "
+                f"escapes writable run root {best_w.display_root.rstrip('/')}.",
+                field=label,
             )
 
     return normalized

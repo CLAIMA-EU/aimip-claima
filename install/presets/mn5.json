@@ -11,5 +11,6 @@
   },
   "run_root": "${HOME}/aimip-runs",
   "extra_ro_binds": [],
-  "gpu_check": "nvidia-smi"
+  "gpu_check": "nvidia-smi",
+  "gpu_model": "h100"
 }

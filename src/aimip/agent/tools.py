@@ -708,6 +708,7 @@ class AgentTools:
             HOURS_PER_JULIAN_YEAR,
             SlurmOptions,
             compute_slurm_walltime_details,
+            resolve_walltime_gpu_safety,
         )
         from ..site_config import load_site_config
 
@@ -755,11 +756,17 @@ class AgentTools:
                 * ACE2_ERA5_GPU_HOURS_PER_MODEL_YEAR
                 for m in runs
             )
+            gpu_factor, _ = resolve_walltime_gpu_safety(
+                site_cfg,
+                gres_override=slurm_opts.gres,
+                constraint_override=slurm_opts.constraint,
+            )
             _, _, capped = compute_slurm_walltime_details(
                 steps=sum(m["steps"] for m in runs),
                 timestep_hours=runs[0]["registry_entry"]["timestep_hours"],
                 n_trajectories=1,
                 max_walltime=site_cfg.max_time,
+                gpu_safety_factor=gpu_factor,
             )
             digest = fingerprint(files)
             card = {

@@ -423,7 +423,7 @@ if [ "$WITH_EMU" = 1 ]; then
     && CUDA_HOME="$PREFIX/build/cuda-build/nvidia/cu13" \
       PATH="$PREFIX/build/cuda-build/nvidia/cu13/bin:$PATH" \
       CPATH="$EMU_SITE/nvidia/cu13/include" \
-      TORCH_CUDA_ARCH_LIST="8.0;9.0+PTX" \
+      TORCH_CUDA_ARCH_LIST="${AIMIP_CUDA_ARCH_LIST:-8.0;8.6;8.9;9.0;10.0;12.0+PTX}" \
       MAX_JOBS=4 \
       "$PREFIX/venv-emu/bin/pip" install --no-build-isolation \
       "earth2grid @ https://github.com/NVlabs/earth2grid/archive/11dcf1b0787a7eb6a8497a3a5a5e1fdcc31232d3.tar.gz#sha256=6ae3c5b020e1c9623a77debca1ef10f6a5127cffd8a084db8c965381f8928581" \
@@ -434,12 +434,14 @@ if [ "$WITH_EMU" = 1 ]; then
     && { "$PREFIX/venv-emu/bin/python" -I "$REPO/src/aimip/geoarches_src.py" verify "$PREFIX/geoarches" \
          || { rm -rf "$PREFIX/geoarches" \
               && "$PREFIX/venv-emu/bin/python" -I "$REPO/src/aimip/geoarches_src.py" install "$PREFIX/geoarches"; }; } \
+    && "$PREFIX/venv-emu/bin/python" -I -c 'import json, platform, sys; print(json.dumps({"variant": f"cuda-{platform.machine()}", "cuda_arch_list": sys.argv[2]}), file=open(sys.argv[1], "w", encoding="utf-8"))' \
+      "$PREFIX/variant.json" "${AIMIP_CUDA_ARCH_LIST:-8.0;8.6;8.9;9.0;10.0;12.0+PTX}" \
     && "$PREFIX/venv-emu/bin/pip" freeze --all > "$PREFIX/installed-inventory-emu.txt"
   } > "$EMU_LOG" 2>&1 || { rm -rf "$PREFIX/build/cuda-build"; tail -30 "$EMU_LOG" >&2; die "venv-emu build failed (see $EMU_LOG); fix the error above or rerun without --with-emu to install the other models"; }
 fi
 
 ensure_world_readable "$PREFIX/venv" "$PREFIX/overlay-fme-2026.10.0"
-[ "$WITH_EMU" = 1 ] && ensure_world_readable "$PREFIX/venv-emu" "$PREFIX/geoarches"
+[ "$WITH_EMU" = 1 ] && ensure_world_readable "$PREFIX/venv-emu" "$PREFIX/geoarches" "$PREFIX/variant.json"
 
 # ---- optional isolated CAMulator venv (torch 2.4.1 + torch_harmonics 0.7.2 + numpy 1.26.4; exact == version pins in
 #      constraints-camulator.txt without --require-hashes, configurable AIMIP_CAMULATOR_TORCH_INDEX, matching venv/venv-emu)

@@ -300,9 +300,10 @@ the GH200 nodes we tested, the fme models failed at their first step with `cuFFT
 image was read from a mounted image file, and worked when it was unpacked. `--unsquash no` (or `yes`) on the installer
 switches this off (or on, on other machines), and `APPTAINER_UNSQUASH=1` (or `0`) overrides it per command.
 
-**GPUs older than A100.** The DLESyM HEALPix kernel is compiled for A100, H100 and GH200 (compute capability 8.0 and
-9.0). For another GPU, add its compute capability to `TORCH_CUDA_ARCH_LIST` in `container/Dockerfile` (then install
-with `--build`) or in `install/install-native.sh`.
+**GPUs older than Ampere.** The DLESyM HEALPix kernel is compiled for compute capabilities `8.0`, `8.6`, `8.9`, `9.0`,
+`10.0` and `12.0+PTX` (A100, A40, L40S, RTX 30/40/50, H100, GH200, B100/B200). For another GPU (such as V100 or T4),
+`aimip doctor` warns that DLESyM falls back to a slower PyTorch path with different numerics; add its compute capability
+to `TORCH_CUDA_ARCH_LIST` in `container/Dockerfile` (then install with `--build`) or in `install/install-native.sh`.
 
 ## Clusters without internet (for example MareNostrum 5)
 

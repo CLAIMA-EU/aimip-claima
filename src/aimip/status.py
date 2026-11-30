@@ -121,8 +121,11 @@ def _parse_sacct_pipe_lines(
     lines: Sequence[str],
     target_job_id: str | None = None,
 ) -> dict[str, str] | None:
-    """Parse pipe-delimited `JobID|State|Elapsed|ExitCode` lines (`sacct -P` / `sacct.txt`)."""
-    fallback: dict[str, str] | None = None
+    """Parse pipe-delimited `JobID|State|Elapsed|ExitCode` lines (`sacct -P` / `sacct.txt`).
+
+    When *target_job_id* is given, requires an exact allocation ID match (`jid == target_job_id`)
+    so job steps such as `123.0` or `123.batch` are never mistaken for allocation `123`.
+    """
     non_step_fallback: dict[str, str] | None = None
     for raw_line in lines:
         line = raw_line.strip()
@@ -140,13 +143,13 @@ def _parse_sacct_pipe_lines(
             "elapsed": parts[2].strip(),
             "exit_code": parts[3].strip(),
         }
-        if target_job_id and jid == target_job_id:
-            return rec
+        if target_job_id is not None:
+            if jid == target_job_id:
+                return rec
+            continue
         if "." not in jid and non_step_fallback is None:
             non_step_fallback = rec
-        if fallback is None:
-            fallback = rec
-    return non_step_fallback or fallback
+    return non_step_fallback
 
 
 def _format_elapsed_value(raw_elapsed: Any) -> str:
@@ -258,9 +261,11 @@ def _parse_sacct_json_file(
         norm = _normalize_sacct_json_job(entry)
         if norm is None:
             continue
-        if target_job_id and norm["job_id"] == target_job_id:
-            return norm
-        if fallback is None:
+        if target_job_id is not None:
+            if norm["job_id"] == target_job_id:
+                return norm
+            continue
+        if "." not in norm["job_id"] and fallback is None:
             fallback = norm
     return fallback
 
@@ -293,6 +298,7 @@ def _query_sacct_with_raw(job_id: str) -> tuple[dict[str, str] | None, str | Non
                 sacct_bin,
                 "-j",
                 validated_id,
+                "--allocations",
                 "--format=JobIDRaw,State,Elapsed,ExitCode",
                 "--noheader",
                 "--parsable2",
@@ -360,6 +366,7 @@ def refresh_sacct_batch(
                     sacct_bin,
                     "-j",
                     ",".join(chunk_ids),
+                    "--allocations",
                     "--format=JobIDRaw,State,Elapsed,ExitCode",
                     "--noheader",
                     "--parsable2",
@@ -578,6 +585,28 @@ def _get_spin_status(
     }
 
 
+def _local_exited_matches_pid(out_dir: str, pid: int) -> bool:
+    """Return True when the launch host's wrapper recorded that local *pid* is no longer running (`local-exited.txt`)."""
+    from .submit import read_local_launch_host
+
+    rec_host = read_local_launch_host(out_dir, pid)
+    if not rec_host:
+        return False
+    marker = os.path.join(out_dir, "local-exited.txt")
+    if not os.path.isfile(marker) or os.path.islink(marker):
+        return False
+    try:
+        st = os.lstat(marker)
+        if st.st_uid != os.getuid() or (st.st_mode & 0o022) != 0:
+            return False
+        with open(marker, encoding="utf-8") as fh:
+            first = fh.readline().strip()
+    except OSError:
+        return False
+    tokens = first.split()
+    return f"pid={int(pid)}" in tokens and f"host={rec_host}" in tokens
+
+
 def get_run_status(
     out_dir: str,
     *,
@@ -656,6 +685,8 @@ def get_run_status(
                 state = "running"
             else:
                 state = "cancelled" if has_cancel_marker else "failed"
+        elif _local_exited_matches_pid(validated_out, local_pid):
+            state = "cancelled" if has_cancel_marker else "failed"
         else:
             state = "cancel_requested" if has_cancel_marker else "running"
     elif manifest.get("started_utc"):
@@ -689,7 +720,52 @@ def get_run_status(
         )
     }
 
-    return {
+    progress_info: dict[str, Any] | None = None
+    prog_file = os.path.join(validated_out, "emu-progress.json")
+    if os.path.isfile(prog_file) and not os.path.islink(prog_file):
+        artifacts["emu-progress.json"] = True
+        try:
+            with open(prog_file, encoding="utf-8") as pfh:
+                pdoc = json.load(pfh)
+            if (
+                isinstance(pdoc, dict)
+                and isinstance(pdoc.get("months_completed"), int)
+                and isinstance(pdoc.get("months_total"), int)
+            ):
+                mc = int(pdoc["months_completed"])
+                mw = int(pdoc.get("months_written", mc))
+                mt = int(pdoc["months_total"])
+                last_m = str(pdoc["last_month"]) if pdoc.get("last_month") else None
+                m_tot = int(pdoc.get("members_total", 1) or 1)
+                per_m = (
+                    [int(x) for x in pdoc["members_completed_months"]]
+                    if isinstance(pdoc.get("members_completed_months"), list)
+                    else []
+                )
+                if m_tot > 1 and per_m and len(set(per_m)) > 1:
+                    per_str = ", ".join(f"{c}/{mt}" for c in per_m)
+                    summary_txt = (
+                        f"{mc}/{mt} month(s) complete across all {m_tot} members "
+                        f"(per member: {per_str}"
+                        + (f", latest {last_m})" if last_m else ")")
+                    )
+                elif last_m and mw > 0:
+                    summary_txt = f"{mc}/{mt} month(s) written (through {last_m})"
+                else:
+                    summary_txt = f"{mc}/{mt} month(s) written"
+                progress_info = {
+                    "months_completed": mc,
+                    "months_written": mw,
+                    "months_total": mt,
+                    "last_month": last_m,
+                    "members_total": m_tot,
+                    "members_completed_months": per_m,
+                    "summary": summary_txt,
+                }
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            progress_info = None
+
+    status_out: dict[str, Any] = {
         "out_dir": validated_out,
         "model": reg.get("name", "unknown"),
         "forcing_set": fs_entry.get("name"),
@@ -714,6 +790,9 @@ def get_run_status(
         "members": manifest.get("members"),
         "artifacts": artifacts,
     }
+    if progress_info is not None:
+        status_out["progress"] = progress_info
+    return status_out
 
 
 def _summarize_monthly_dataset(

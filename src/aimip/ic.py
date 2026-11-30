@@ -571,12 +571,25 @@ def prepare_spin(
         member_records.append(rec)
 
     total_spin_steps = sum(int(m["steps"]) for m in member_records)
+    from .runner import format_unmeasured_gpu_walltime_note, resolve_walltime_gpu_safety
+
+    spin_gpu_factor, spin_gpu_label = resolve_walltime_gpu_safety(
+        site_cfg,
+        gres_override=base_slurm.gres,
+        constraint_override=base_slurm.constraint,
+    )
     spin_walltime = estimate_slurm_walltime(
         steps=total_spin_steps,
         timestep_hours=model.timestep_hours,
         n_trajectories=1,
         max_walltime=site_cfg.max_time,
+        gpu_safety_factor=spin_gpu_factor,
     )
+    if base_slurm.scheduler == "slurm" and base_slurm.time is None and spin_gpu_factor > 1:
+        print(
+            format_unmeasured_gpu_walltime_note(spin_gpu_label, spin_walltime),
+            file=sys.stderr,
+        )
     spin_sbatch_script = render_sbatch_script(
         model_name=f"{model.name}-spin",
         out_dir=resolved_spin_dir,

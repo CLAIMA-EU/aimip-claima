@@ -249,9 +249,18 @@ def _work_seconds(family: str, steps: int, members: int, model: str | None) -> f
     return steps * ARCHES_SECONDS_PER_MONTH * members
 
 
-def _walltime(family: str, steps: int, members: int, max_time: str, model: str | None = None) -> tuple[str, str, bool]:
+def _walltime(
+    family: str,
+    steps: int,
+    members: int,
+    max_time: str,
+    model: str | None = None,
+    *,
+    gpu_safety_factor: int = 1,
+) -> tuple[str, str, bool]:
     work = _work_seconds(family, steps, members, model)
-    want = max(EMU_MIN_WALLTIME, int(EMU_SAFETY * (EMU_FIXED_SECONDS + work)))
+    base_want = max(EMU_MIN_WALLTIME, int(EMU_SAFETY * (EMU_FIXED_SECONDS + work)))
+    want = base_want * max(1, int(gpu_safety_factor))
     cap = _parse_hms(max_time) if max_time else 12 * 3600
     return validate_slurm_time(_format_hms(min(want, cap))), _format_hms(want), want > cap
 
@@ -912,15 +921,20 @@ def prepare_emu_run(
     data_dir: str | None,
     auto_fetch: bool,
     argv: Sequence[str] | None,
+    replace: bool = False,
+    sealed_gpu_safety: tuple[int, str] | None = None,
     outputs: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from .runner import (   # local import: runner imports this module
         SlurmOptions,
         default_out_dir,
         ensure_model_files_ready,
+        format_unmeasured_gpu_walltime_note,
+        handle_existing_run_dir_for_prepare,
         model_has_missing_files,
         render_sbatch_script,
         resolve_active_lock_sha256,
+        resolve_walltime_gpu_safety,
     )
 
     seed_explicit = seed is not None
@@ -967,14 +981,7 @@ def prepare_emu_run(
                 f"Refusing to write run outputs ({validated_out}) inside $AIMIP_PLAYGROUND ({pg}); choose another --out."
             )
     manifest_path = validate_run_path(f"{validated_out}/aimip-manifest.json", label="aimip-manifest.json")
-    if os.path.isfile(manifest_path):
-        try:
-            with open(manifest_path, encoding="utf-8") as fh:
-                prev = json.load(fh)
-            if isinstance(prev, dict) and "finished" in prev:
-                raise ConfigError(f"Refusing to overwrite completed run directory {validated_out}; choose a new --out path.")
-        except (OSError, json.JSONDecodeError):
-            pass
+    handle_existing_run_dir_for_prepare(validated_out, replace=replace)
 
     if model_has_missing_files(model, playground_dir=playground_dir, data_dir=data_dir):
         if auto_fetch:
@@ -1409,9 +1416,41 @@ def prepare_emu_run(
     ic_sha = sha256_file(ic_file) if ic_file is not None else None
 
     max_time = getattr(active_site, "max_time", "12:00:00") or "12:00:00"
-    default_walltime, unclamped, capped = _walltime(model.family, req["steps"], req["members"], max_time, model.name)
+    if sealed_gpu_safety is not None:
+        gpu_factor, gpu_label = int(sealed_gpu_safety[0]), str(sealed_gpu_safety[1])
+    else:
+        gpu_factor, gpu_label = resolve_walltime_gpu_safety(
+            active_site,
+            gres_override=effective_slurm.gres,
+            constraint_override=effective_slurm.constraint,
+        )
+    default_walltime, unclamped, capped = _walltime(
+        model.family,
+        req["steps"],
+        req["members"],
+        max_time,
+        model.name,
+        gpu_safety_factor=gpu_factor,
+    )
+    _, _, base_capped = _walltime(
+        model.family,
+        req["steps"],
+        req["members"],
+        max_time,
+        model.name,
+        gpu_safety_factor=1,
+    )
+    if effective_slurm.scheduler == "slurm" and effective_slurm.time is None and gpu_factor > 1:
+        print(
+            format_unmeasured_gpu_walltime_note(
+                gpu_label,
+                default_walltime,
+                capped_by_multiplier=bool(capped and not base_capped),
+            ),
+            file=sys.stderr,
+        )
     walltime_capped = bool(effective_slurm.time is None and capped)
-    if effective_slurm.scheduler == "slurm" and walltime_capped:
+    if effective_slurm.scheduler == "slurm" and effective_slurm.time is None and base_capped:
         print(f"aimip warning: estimated walltime {unclamped} exceeds the site limit {max_time}; clamped. "
               "Split the run or pass --time.", file=sys.stderr)
     expected_s = _gpu_hours(model.family, req["steps"], req["members"], model.name) * 3600
