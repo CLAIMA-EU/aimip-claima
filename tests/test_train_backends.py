@@ -774,7 +774,7 @@ def test_geoarches_plan_extra_and_tree_verification(
         geoarches._verify_geoarches_code_in_job(extra)
 
 
-# ----------------------------------------------------------------------------- Wave B plan & integrity tests
+# ----------------------------------------------------------------------------- Credit, Samudra, cBottle & DYffusion plan tests
 
 
 def test_credit_plan_extra_tree_verification_and_argv(
@@ -2376,7 +2376,7 @@ def test_arches_extract_reference_rollout_windows(tmp_path: pathlib.Path, empty_
     assert float(win["level"][1][1, 0, 0, 0, 0]) == 3.0
 
 
-# ----------------------------------------------------------------------------- cross-review regressions (#1-#9)
+# ----------------------------------------------------------------------------- Training backend invariants & edge cases
 
 
 def test_geoarches_frozen_four_seed_mean_and_immutability() -> None:
@@ -3751,8 +3751,8 @@ def test_dlesym_v0_subclasses_authors_trainer_and_verifies_config(tmp_path: path
         "port": 29465,
         "master_address": "localhost",
         "data": {
-            "src_directory": "/home/mercury2/nacc/data/HPX64",
-            "dst_directory": "/home/mercury2/nacc/data/HPX64",
+            "src_directory": "/data/hpx64",
+            "dst_directory": "/data/hpx64",
             "dataset_name": "hpx64_1983-2017_3h_9varCoupledAtmos-sst",
             "prefix": "era5_1deg_3h_HPX32_1979-2021_",
             "suffix": "",

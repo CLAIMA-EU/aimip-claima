@@ -1065,7 +1065,7 @@ def test_cudnn_lock_release_pin_and_author_geoarches_modelstore(tmp_path):
     assert c.deterministic is True
 
     # (2) Nested non-existent --out directory is created automatically.
-    nested_out = tmp_path / "nonexistent" / "pv4" / "ace2s-shield-plus"
+    nested_out = tmp_path / "nonexistent" / "nested" / "ace2s-shield-plus"
     assert not nested_out.exists()
     a_cfg, o_cfg = _ok_cfg_pair()
     doc = train_parity.run_parity(
@@ -3039,7 +3039,7 @@ def test_samudra24_reference_parity_routing_sitecustomize_and_ckpt_compare() -> 
     assert "n_forward_steps=2" not in runner_src
 
 
-def test_review_446_ace_records_against_yaml_and_sdyff_in_memory_interpolator_checks(
+def test_ace_records_against_yaml_and_sdyff_in_memory_interpolator_checks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3213,7 +3213,7 @@ def test_review_446_ace_records_against_yaml_and_sdyff_in_memory_interpolator_ch
     assert 'raise ExecutionError("Frozen interpolator changed during this training segment.")' in backend
 
 
-def test_review_448_dlesym_and_samudra_audit_actual_launch_overrides() -> None:
+def test_dlesym_and_samudra_audit_actual_launch_overrides() -> None:
     """DLESyM and Samudra runners audit actual per-arm launch overrides and catch planted diffs."""
     import inspect
 

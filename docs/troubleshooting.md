@@ -66,6 +66,6 @@ Every error message of aimip-claima says what was wrong, and most end with a `ne
 
 ## Still stuck
 
-Open an issue at <https://github.com/CliDyn/aimip-claima/issues> with the command you ran, the output of
+Open an issue at <https://github.com/CLAIMA-EU/aimip-claima/issues> with the command you ran, the output of
 `aimip doctor` and the end of the log (`aimip logs <name>`). Remove account names and paths you do not want to
 share.

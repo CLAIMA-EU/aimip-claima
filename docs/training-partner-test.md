@@ -172,9 +172,11 @@ Once the smoke test passes, prepare and submit real fine-tuning or LoRA runs as 
 [Data](training.md#data) and supported models in [Models](training.md#models):
 
 - **MareNostrum 5 (container bundle):** supports the `fme` training models (`ace2-era5`, `ace2-shield`, `ace2-eamv3`,
-  `ace2-som`, `ace2s-shield-plus`, `hiro-ace`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`). Fetch each
-  model on the connected machine and include it in `aimip bundle -m ...`, and copy your training NetCDF/Zarr data onto
-  MareNostrum 5 under your run root, `<prefix>/data`, or a directory listed in `extra_ro_binds` in `<prefix>/site.json`.
+  `ace2-som`, `ace2s-shield-plus`, `hiro-ace`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`) and the
+  offline `venv-emu` models (`archesweather`, `archesweathergen`, `md-1.5`, plus smoke tests for `archesclimate-ssp`
+  and `cbottle-3d`). Fetch each model on the connected machine and include it in `aimip bundle -m ...`, and copy your
+  training NetCDF/Zarr data onto MareNostrum 5 under your run root, `<prefix>/data`, or a directory listed in
+  `extra_ro_binds` in `<prefix>/site.json`.
 - **LUMI-G (`--site lumi --torch rocm`):** installs the `fme 2026.5.1` training profile (`ace2-era5`, `ace2-shield`,
   `ace2-eamv3`, `ace2-som`, `ace2s-shield-plus`, `hiro-ace`, `ace2s`, `samudrace-cm4`). Fetch any of these models on a
   LUMI login node with `aimip fetch -m <model>` before preparing the run.

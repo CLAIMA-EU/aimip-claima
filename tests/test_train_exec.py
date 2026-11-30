@@ -1476,3 +1476,38 @@ def test_check_predictions_coupled_masks_and_coordinate_guards(
     zero_dir = _write_pred("all_invalid_mask", zos=zos_all_nan, thetao_0=th0_ok, unmasked_var=unm_ok)
     res_zero = train_exec._check_predictions(str(zero_dir), steps, hours, mask_grid=mask_grid, mask_provider=all_zero_provider)
     assert not res_zero.get("all_finite")
+
+
+def test_backend_python_prefers_aimip_home_venv_and_falls_back_to_opt_aimip(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_backend_python` uses `/opt/aimip/<venv>` when `AIMIP_HOME` is a container host prefix, and `<AIMIP_HOME>/<venv>` on native installs."""
+    opt_root = tmp_path / "opt_aimip"
+    home_root = tmp_path / "host_prefix"
+    home_root.mkdir()
+    monkeypatch.setattr(train_exec, "_CONTAINER_AIMIP_ROOT", str(opt_root))
+    monkeypatch.setenv("AIMIP_HOME", str(home_root))
+
+    plan = {"backend": "geoarches", "model": "archesweather"}
+
+    # 1. Neither `AIMIP_HOME/venv-emu` nor `/opt/aimip/venv-emu` exists -> ConfigError naming `AIMIP_HOME` path.
+    with pytest.raises(ConfigError, match=str(home_root / "venv-emu" / "bin" / "python")):
+        train_exec._backend_python(plan)
+
+    # 2. Container mode: `AIMIP_HOME` is host prefix without `venv-emu`, `/opt/aimip/venv-emu/bin/python` exists -> returns `/opt` path.
+    opt_py = opt_root / "venv-emu" / "bin" / "python"
+    opt_py.parent.mkdir(parents=True)
+    opt_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    opt_py.chmod(0o755)
+    assert train_exec._backend_python(plan) == str(opt_py)
+
+    # 3. Native mode: `AIMIP_HOME/venv-emu/bin/python` exists -> prefers `AIMIP_HOME` path over `/opt`.
+    home_py = home_root / "venv-emu" / "bin" / "python"
+    home_py.parent.mkdir(parents=True)
+    home_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    home_py.chmod(0o755)
+    assert train_exec._backend_python(plan) == str(home_py)
+
+    # 4. `fme` models return `sys.executable` directly without probing `venv-*`.
+    assert train_exec._backend_python({"backend": "fme", "model": "ace2-era5"}) == sys.executable

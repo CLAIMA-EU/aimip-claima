@@ -49,9 +49,10 @@ aimip summary my-first-year                                                  # g
 - **Runs it** on Slurm or on the current machine, and summarises the results.
 - **Writes what you ask for:** monthly means by default; for the ACE, DLESyM and ArchesWeather models also daily or
   6-hourly files of chosen variables and periods (`--output`).
-- **Trains and fine-tunes models (`aimip train`)** on Slurm GPU clusters with the authors' own training code (or LoRA
-  adapters where supported), exports checkpoints for `aimip run --lora`, and records parity against each author trainer
-  in [docs/training-parity.md](docs/training-parity.md).
+- **Trains and fine-tunes models (`aimip train`)** on Slurm GPU clusters with the authors' training code where one is
+  published (or LoRA adapters where supported), exports checkpoints for `aimip run --lora`, and records the comparison
+  with each published trainer in [docs/training-parity.md](docs/training-parity.md); see
+  [docs/training.md](docs/training.md#models), Models.
 - Ensembles, continued runs, scenarios, LoRA checkpoints, an optional assistant (`aimip chat`) and a web interface
   (`aimip ui`).
 
@@ -107,7 +108,7 @@ ACE models; start with the first test below.
 
    ```bash
    sudo apt install -y git build-essential python3.12-venv
-   git clone https://github.com/CliDyn/aimip-claima.git && cd aimip-claima
+   git clone https://github.com/CLAIMA-EU/aimip-claima.git && cd aimip-claima
    install/install-native.sh --site local --prefix ~/aimip --run-root ~/aimip-runs
    ~/aimip/bin/aimip run ace2-era5 --start 1979-01-01 --steps 8 --name first
    ~/aimip/bin/aimip submit first

@@ -19,6 +19,6 @@
   "status": {
     "verified_on_machine": false,
     "source": "https://docs.lumi-supercomputer.eu/runjobs/scheduled-jobs/partitions/",
-    "notes": "small-g permits a single GCD for a smoke test and a three-day wall time. Use the native ROCm installer. Partner GPU validation pending."
+    "notes": "small-g permits a single GCD for a smoke test and a three-day wall time. Use the native ROCm installer. Not yet run on LUMI-G."
   }
 }

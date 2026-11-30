@@ -468,6 +468,9 @@ def _fme_rank(config_path: str, plan: dict[str, Any]) -> None:
             train.run_train(SmokeBuilders(config), config)
 
 
+_CONTAINER_AIMIP_ROOT = "/opt/aimip"
+
+
 def _backend_python(plan: dict[str, Any]) -> str:
     backend = train_backend(plan["backend"])
     if backend is None:
@@ -475,7 +478,13 @@ def _backend_python(plan: dict[str, Any]) -> str:
     key = backend.SUPPORTED[plan["model"]]["venv"]
     if not re.fullmatch(r"[A-Za-z0-9_-]+", key):
         raise ConfigError("Invalid installed training environment name.")
-    path = os.path.join(os.environ.get("AIMIP_HOME") or "/opt/aimip", key, "bin", "python")
+    opt_path = os.path.join(_CONTAINER_AIMIP_ROOT, key, "bin", "python")
+    home = (os.environ.get("AIMIP_HOME") or "").strip()
+    home_path = os.path.join(home, key, "bin", "python") if home else ""
+    if home_path and (os.access(home_path, os.X_OK) or not os.access(opt_path, os.X_OK)):
+        path = home_path
+    else:
+        path = opt_path
     if not os.access(path, os.X_OK):
         raise ConfigError(f"{plan['model']} requires the training environment {path}.")
     return path

@@ -13,8 +13,10 @@ directory and its own job script; `aimip run`, `aimip submit` and their outputs 
 
 ## What you need
 
-- A container installation of aimip-claima on a machine with Slurm ([installation](installation.md)), and
-  `aimip doctor` without errors.
+- A container installation built from this checkout (`install/install-container.sh --build`; see
+  [installation](installation.md)), or a native installation (required on LUMI-G and for `camulator`,
+  `spherical-dyffusion` and `samudra-om4`; see [Training on MareNostrum 5 and LUMI-G](training-partner-test.md)),
+  on a machine with Slurm, and `aimip doctor` without errors.
 - The model's published files (`aimip fetch -m <model>`), as for a normal run.
 - Training data in the format the model's training code reads (see [Data](#data)). aimip does not download
   training data.
@@ -67,12 +69,13 @@ On a machine where the profile shares nodes (`levante`, `mn5`, `lumi`) the smoke
 
 ```bash
 aimip train new ace2-era5 \
-    --data /work/myproject/ace2-train --train-start 1990-01-01 --train-stop 1999-12-31 \
+    --data <data root>/ace2-train --train-start 1990-01-01 --train-stop 1999-12-31 \
     --valid-start 2000-01-01 --valid-stop 2000-12-31 \
     --epochs 4 --lr 1e-5 --gpus 4 --out ft-ace2-era5
 ```
 
-This writes the run directory and prints a plan card: the model, the weights it starts from and their sha256,
+This writes the run directory and prints a plan card (`<data root>` is a directory under your run root,
+`$AIMIP_DATA` or `extra_ro_binds`; see [Data](#data)): the model, the weights it starts from and their sha256,
 the data and periods, updates per epoch, the GPUs, the number of Slurm segments and the estimated GPU-hours
 (with "not measured" where no measurement exists). Nothing is submitted yet. Read the card.
 
@@ -93,7 +96,7 @@ name. The manifest of that run records the sha256 of the checkpoint, which ties 
 | `--init checkpoint` (default) | start from the published weights of the model |
 | `--checkpoint FILE` | start from your own checkpoint of the same model; the file must be yours |
 | `--init scratch` | the same network with new weights |
-| `--lora RANK[:ALPHA]` | train LoRA adapters only; for `ace2s-shield-plus`, `hiro-ace`, `ace2s` |
+| `--lora RANK[:ALPHA]` | train LoRA adapters only; for `ace2s-shield-plus`, `hiro-ace`, `ace2s`, `hiro-acev2` |
 
 A checkpoint is a Python pickle and can run code when it is loaded. Use only checkpoints you made or trust.
 
@@ -123,7 +126,7 @@ LoRA adds small adapter matrices to the network and trains only these. The publi
 
 ```bash
 aimip train new ace2s --lora 8 \
-    --data /work/myproject/shield-train --train-start 1990-01-01 --train-stop 1999-12-31 \
+    --data <data root>/shield-train --train-start 1990-01-01 --train-stop 1999-12-31 \
     --valid-start 2000-01-01 --valid-stop 2000-12-31 \
     --epochs 2 --lr 1e-5 --gpus 1 --out lora-ace2s
 aimip train submit lora-ace2s
@@ -133,7 +136,7 @@ aimip run -m ace2s --lora <run root>/lora-ace2s/export/<file>.tar --start 2001-0
 
 - **Option.** `--lora RANK` or `--lora RANK:ALPHA`. The rank is between 1 and 1024. Without `ALPHA`, alpha equals the
   rank. The plan card shows both.
-- **Models.** `ace2s-shield-plus`, `hiro-ace` and `ace2s`. Their network type has LoRA fields in the training
+- **Models.** `ace2s-shield-plus`, `hiro-ace`, `ace2s` and `hiro-acev2`. Their network type has LoRA fields in the training
   code. For the four `ace2-*` models `--lora` stops with a message; fine-tune them without it.
 - **Starting weights.** LoRA needs trained weights below the adapters: the published ones (default) or your own
   checkpoint of the same model (`--checkpoint FILE`). `--init scratch` with `--lora` is refused.
@@ -147,8 +150,8 @@ aimip run -m ace2s --lora <run root>/lora-ace2s/export/<file>.tar --start 2001-0
   `aimip lora scale <file> --alpha X --out <new file>` writes a copy with another alpha (0 switches the adapters
   off). Both commands existed before training was added and work on exports unchanged.
 
-Which of the three models has passed the LoRA smoke test on which machine is in
-[Rows actually run](#rows-actually-run).
+In [Rows actually run](#rows-actually-run), `ace2s` (`--lora 8`) has passed the LoRA smoke test; the other three
+LoRA models (`ace2s-shield-plus`, `hiro-ace`, `hiro-acev2`) have not had a LoRA smoke run yet.
 
 ## How restarts work
 
@@ -213,21 +216,26 @@ charges the downloader. For most other models no public training set was found. 
 | `samudrace-cm4`, `samudrace-e3smv3` | yes (`no-public-recipe`) | no | `fme.coupled.train`; `samudrace-cm4` applies the Apr 2026 `cm4-piControl/finetune-config.yaml` recipe (no Sep/Oct 2025 training YAML is published); `samudrace-e3smv3` uses `optimize_last_step_only=True` in smoke tests only |
 | `archesweather`, `archesweathergen` | yes (1–N GPUs, single node) | no | `geoarches.main_hydra` (`venv-emu`) |
 | `archesclimate-ssp` | smoke test only | no | `ArchesClimate-SSP/main_hydra.py` (`venv-emu`); non-smoke real-data memmap ingestion not wired yet |
-| `camulator` | yes (1 GPU, FP32) | no | `WillyChap/miles-credit/applications/train.py` (`venv-camulator`) |
+| `camulator` | yes (1 GPU, FP32, native install) | no | `WillyChap/miles-credit/applications/train.py` (`venv-camulator`) |
 | `md-1.5` | yes (1 GPU, FP32) | no | `aimip` resumable loop around authors' `CVAE` pieces (`venv-emu`); parity checked against `CVAE.train_model` over 3 epochs (covering the `epoch % 20 == 2` denoise epoch) |
-| `spherical-dyffusion` | yes (1 GPU) | no | `Rose-STL-Lab/spherical-dyffusion` `src.train.run_model` (`venv-sdyff`, 2 staged Hydra config patches + `FusedLayerNorm` shim) |
+| `spherical-dyffusion` | yes (1 GPU, native install) | no | `Rose-STL-Lab/spherical-dyffusion` `src.train.run_model` (`venv-sdyff`, 2 staged Hydra config patches + `FusedLayerNorm` shim) |
 | `cbottle-3d` | smoke test only | no | `NVlabs/cBottle` `scripts/train_coarse.py:TrainingLoop` subclass (`venv-emu`) |
 | `dlesym-v0-isccp`, `dlesym-aimip` | smoke test only (`dlesym.py`) | no | `AtmosSci-DLESM/DLESyM` `Trainer` subclass (`venv-emu`) |
 | `dlesym-v1.0` | smoke test only (`dlesym.py`) | no | `aimip` Adam + WeightedMSE loop (`no-public-recipe`; no authors' v1.0 release recipe) |
-| `samudra-om4` | yes (1 GPU, FP32, requires 2024 setup below) | no | `M2LInES/Samudra@85474ae6` `src/train_3D.py:Trainer` subclass (`venv-samudra24`, epoch-boundary resume) |
+| `samudra-om4` | yes (1 GPU, FP32, native install; requires 2024 setup below) | no | `M2LInES/Samudra@85474ae6` `src/train_3D.py:Trainer` subclass (`venv-samudra24`, epoch-boundary resume) |
 | `dlesym-v1.1`, `neuralgcm-*` | refused | no | no public ensemble CRPS recipe (`dlesym-v1.1`); private Google modules (`neuralgcm-*`) |
 
 - **`archesweathergen` recipe note (`dataloader.dataset.pred_path=null`).** The authors' `era5pred-aimip.yaml` reads precomputed 4-seed deterministic predictions from `pred_path`. Because `aimip train` does not ship precomputed ERA5 residual archives, it sets `dataloader.dataset.pred_path=null` (classified as a named difference `(s)`) and computes the 4-seed ArchesWeather-Mx4 deterministic prediction on the fly inside each training step under `16-mixed` (`geoarches/lightning_modules/diffusion.py:185-189`, as permitted by the authors' `archesweathergen-aimip.yaml` comment). The published checkpoint's single `det_model.*` weights (saved under a different config, `diffusion.py:80-81`) are dropped just as the authors' own loader does (`base_module.py:84`) and replaced by the 4 verified AIMIP seeds.
-- **`samudra-om4` 2024 trainer setup.** `samudra-om4` runs the authors' 2024 `M2LInES/Samudra@85474ae6` `src/train_3D.py:Trainer` and refuses to fall back to any other loop or to `venv-emu`. Before training or running smoke/parity on `samudra-om4`, prepare all three pieces:
-  1. Fetch the pinned source tree on a connected node: `aimip train parity samudra-om4 --fetch-reference` (or set `AIMIP_SAMUDRA_CODE`).
-  2. Build the isolated 2024 training venv (`$AIMIP_DATA/train-references/venv-samudra24`, with `torch==2.12.*` cu126, `wandb`, `hydra-submitit-launcher`, `xarray`, `zarr`, etc.):
+- **`samudra-om4` 2024 trainer setup (native installations only).** `samudra-om4` runs the authors' 2024 `M2LInES/Samudra@85474ae6` `src/train_3D.py:Trainer` in an external host virtual environment (`venv-samudra24`) and reads `AIMIP_SAMUDRA_*` environment variables, so it requires a native installation (container mode isolates the host environment and mounts `<prefix>/data` read-only during `aimip train`). Before training or running smoke/parity on `samudra-om4`, prepare all three pieces on a connected node:
+  1. Stage the pinned source tree: on a native installation run `aimip train parity samudra-om4 --fetch-reference` (which downloads, SHA-256-verifies, and unpacks into `<prefix>/data/train-references/samudra-om4/source`), or clone directly on the host into `<prefix>/data/code/Samudra-2024`:
      ```bash
-     bash install/train-samudra24.sh --data-dir "$AIMIP_DATA"
+     git clone https://github.com/M2LInES/Samudra.git <prefix>/data/code/Samudra-2024
+     git -C <prefix>/data/code/Samudra-2024 checkout 85474ae6
+     ```
+     (or point `AIMIP_SAMUDRA_CODE` at your checkout).
+  2. Build the isolated 2024 training venv (`<prefix>/data/train-references/venv-samudra24`, with `torch==2.12.*` cu126, `wandb`, `hydra-submitit-launcher`, `xarray`, `zarr`, etc.):
+     ```bash
+     bash install/train-samudra24.sh --data-dir <prefix>/data
      ```
      (or point `AIMIP_SAMUDRA24_PYTHON` at its `bin/python`). The script checks imports and writes `venv-samudra24-freeze.txt` beside the venv.
   3. Set `AIMIP_SAMUDRA_DATA_DIR` to a 2024 Zarr directory containing `OM4`, `OM4_means`, `OM4_stds`, `OM4_wetmask`, and `Grid_New.nc` (for smoke tests, `aimip` stages a small synthetic Zarr directory automatically when the pinned code tree is present). Note that `src/train_3D.py:Trainer` checkpoints at epoch boundaries only, so mid-epoch preemption restarts the interrupted epoch from the last completed epoch boundary.
@@ -265,13 +273,16 @@ Step-by-step installation and smoke-test instructions for `mn5` and `lumi` are i
 ## Rows actually run
 
 Levante A100 80 GB parity measurements (with job IDs) are recorded in
-[Same training as the authors](training-parity.md); smoke checks (S2–S4) have passed on Levante A100 80 GB for the
-measured models. Smoke reports from `mn5`, `lumi` and `jupiter` will be added here as `smoke-report.json`
-files are reported.
+[Same training as the authors](training-parity.md). The table below lists the from-zero `aimip train smoke` runs
+recorded so far; smoke reports from `mn5`, `lumi` and `jupiter` will be added here as `smoke-report.json` files are
+reported.
 
-| Model | LoRA | Machine | GPU | GPUs | Data | Stages passed | aimip version | Date |
-|---|---|---|---|---|---|---|---|---|
-| (see [training-parity.md](training-parity.md) for Levante parity jobs; `mn5`, `lumi` and `jupiter` `smoke-report.json` rows pending) | | | | | | | | |
+| Model | LoRA | Install | Machine | GPU | GPUs | Data | Stages passed | s/update | aimip version | Date |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `ace2-era5` | no | native (`--site mn5 --wheelhouse`) | Levante | NVIDIA A100-SXM4-80GB | 1 | self-generated synthetic | S2–S4 | 25.7 | `1.4.0.dev0` | 2026-11-30 |
+| `ace2-era5` | no | container (`--build`) | Levante | NVIDIA A100-SXM4-80GB | 1 | self-generated synthetic | S2–S4 | 18.9 | `1.4.0.dev0` | 2026-11-30 |
+| `ace2s` | rank 8 | container (`--build`) | Levante | NVIDIA A100-SXM4-80GB | 1 | self-generated synthetic | S2–S4 | 20.9 | `1.4.0.dev0` | 2026-11-30 |
+| `ace2-era5` | no | container (`aimip bundle`, offline without `--build`) | Levante | NVIDIA A100-SXM4-80GB | 1 | self-generated synthetic | S2–S4 | 21.9 | `1.4.0.dev0` | 2026-11-30 |
 
 ## If something goes wrong
 
