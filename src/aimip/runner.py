@@ -468,11 +468,193 @@ def _format_walltime_hms(total_seconds: int) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
+MEASURED_WALLTIME_GPUS: tuple[str, ...] = ("a100", "h100", "gh200")
+UNMEASURED_GPU_WALLTIME_FACTOR: int = 4
+_MEASURED_GPU_RE = re.compile(r"(?<![a-z0-9])(a100|h100|gh200)(?![0-9])", re.IGNORECASE)
+_KNOWN_CONSTRAINT_GPU_RE = re.compile(
+    r"(?<![a-z0-9])(a100|h100|gh200|h200|b100|b200|gb200|l40s|l40|a40|a30|a10|v100|p100|t4|rtx[0-9a-z_-]*)(?![0-9])",
+    re.IGNORECASE,
+)
+
+
+def _gres_gpu_model_token(raw_gres: str) -> str | None:
+    cleaned = (raw_gres or "").strip()
+    if not cleaned or cleaned.lower() == "none":
+        return None
+    for item in cleaned.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        parts = tok.split(":")
+        if parts[0].lower() == "gpu" and len(parts) >= 2:
+            cand = parts[1].strip()
+            if cand and not cand.isdigit():
+                return cand
+    return None
+
+
+def _constraint_gpu_model_token(raw_constraint: str) -> str | None:
+    cleaned = (raw_constraint or "").strip()
+    if not cleaned or cleaned.lower() == "none":
+        return None
+    m_con = _KNOWN_CONSTRAINT_GPU_RE.search(cleaned)
+    return m_con.group(1) if m_con else None
+
+
+def _extract_site_gpu_model(
+    site: SiteConfig | None,
+    *,
+    gres_override: str | None = None,
+    constraint_override: str | None = None,
+) -> str | None:
+    """Extract an explicit GPU model token from CLI overrides, `site.gpu_model`, `gres`, or `constraint`."""
+    if gres_override is not None and (
+        site is None or gres_override.strip() != (site.gres or "").strip()
+    ):
+        ovr_gres_tok = _gres_gpu_model_token(gres_override)
+        if ovr_gres_tok:
+            return ovr_gres_tok
+    if constraint_override is not None and (
+        site is None or constraint_override.strip() != (site.constraint or "").strip()
+    ):
+        ovr_con_tok = _constraint_gpu_model_token(constraint_override)
+        if ovr_con_tok:
+            return ovr_con_tok
+
+    if site is not None and getattr(site, "gpu_model", ""):
+        site_model = site.gpu_model.strip()
+        if site_model and site_model.lower() != "none":
+            return site_model
+
+    eff_gres = (
+        gres_override
+        if gres_override is not None
+        else (site.gres if site is not None else "")
+    ) or ""
+    gres_tok = _gres_gpu_model_token(eff_gres)
+    if gres_tok:
+        return gres_tok
+
+    eff_constraint = (
+        constraint_override
+        if constraint_override is not None
+        else (site.constraint if site is not None else "")
+    ) or ""
+    return _constraint_gpu_model_token(eff_constraint)
+
+
+def _probe_local_gpu_name(site: SiteConfig | None = None) -> str | None:
+    """Detect GPU model name on the preparing host via `$AIMIP_HOST_GPU_LINE` or `nvidia-smi` when available."""
+    host_line = (os.environ.get("AIMIP_HOST_GPU_LINE") or "").strip()
+    if host_line:
+        cleaned = re.sub(r"^GPU\s+\d+:\s*", "", host_line)
+        cleaned = re.sub(r"\s*\(UUID:.*$", "", cleaned).strip()
+        if cleaned:
+            return cleaned
+    gpu_cmd = ((site.gpu_check if site is not None else "nvidia-smi") or "nvidia-smi").strip()
+    gpu_exe = gpu_cmd.split()[0] if gpu_cmd else ""
+    gpu_bin = shutil.which(gpu_exe) if gpu_exe else None
+    if not gpu_bin:
+        return None
+    try:
+        if os.path.basename(gpu_bin) == "nvidia-smi":
+            proc = subprocess.run(
+                [gpu_bin, "--query-gpu=name", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                first = proc.stdout.strip().splitlines()[0].strip()
+                if first:
+                    return first
+            proc_l = subprocess.run(
+                [gpu_bin, "-L"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc_l.returncode == 0 and proc_l.stdout.strip():
+                line0 = proc_l.stdout.strip().splitlines()[0].strip()
+                line0 = re.sub(r"^GPU\s+\d+:\s*", "", line0)
+                line0 = re.sub(r"\s*\(UUID:.*$", "", line0).strip()
+                if line0:
+                    return line0
+        else:
+            proc_g = subprocess.run(
+                [gpu_bin],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc_g.returncode == 0 and proc_g.stdout.strip():
+                return proc_g.stdout.strip().splitlines()[0].strip()[:80]
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def resolve_walltime_gpu_safety(
+    site: SiteConfig | None,
+    *,
+    gres_override: str | None = None,
+    constraint_override: str | None = None,
+) -> tuple[int, str]:
+    """Return `(safety_factor, gpu_label)` for wall-time estimation.
+
+    Uses the site/CLI GPU model if present, else `nvidia-smi` on the preparing node if available,
+    else assumes an unmeasured GPU (`safety_factor == 4`). Measured GPUs (`A100`, `H100`, `GH200`)
+    use `safety_factor == 1`.
+    """
+    gpu_label = _extract_site_gpu_model(
+        site,
+        gres_override=gres_override,
+        constraint_override=constraint_override,
+    )
+    if not gpu_label:
+        gpu_label = _probe_local_gpu_name(site)
+    if gpu_label:
+        if _MEASURED_GPU_RE.search(gpu_label):
+            return 1, gpu_label
+        return UNMEASURED_GPU_WALLTIME_FACTOR, gpu_label
+    return UNMEASURED_GPU_WALLTIME_FACTOR, "unmeasured"
+
+
+def format_unmeasured_gpu_walltime_note(
+    gpu_label: str,
+    final_time: str,
+    *,
+    capped_by_multiplier: bool = False,
+) -> str:
+    """Format the single-line stderr notice explaining the 4x unmeasured-GPU wall-time multiplier."""
+    target_clause = (
+        f"capped at site max_time {final_time}"
+        if capped_by_multiplier
+        else f"to {final_time}"
+    )
+    if not gpu_label or gpu_label == "unmeasured":
+        return (
+            "aimip note: GPU model is not in the measured timing set (A100, H100, GH200); "
+            f"wall-time estimate multiplied by {UNMEASURED_GPU_WALLTIME_FACTOR}x {target_clause} "
+            "(override with --time HH:MM:SS)."
+        )
+    return (
+        f"aimip note: GPU {gpu_label} is not in the measured timing set (A100, H100, GH200); "
+        f"wall-time estimate multiplied by {UNMEASURED_GPU_WALLTIME_FACTOR}x {target_clause} "
+        "(override with --time HH:MM:SS)."
+    )
+
+
 def compute_slurm_walltime_details(
     steps: int,
     timestep_hours: int = 6,
     n_trajectories: int = 1,
     max_walltime: str | None = None,
+    *,
+    gpu_safety_factor: int = 1,
 ) -> tuple[str, str, bool]:
     """Return `(clamped_walltime, unclamped_walltime, walltime_capped)`."""
     validate_int_range(steps, "steps", min_value=1, max_value=10_000_000)
@@ -490,7 +672,8 @@ def compute_slurm_walltime_details(
     model_years = simulated_hours / HOURS_PER_JULIAN_YEAR
     estimated_hours = ACE2_ERA5_GPU_HOURS_PER_MODEL_YEAR * model_years
     padded_seconds = int(math.ceil(WALLTIME_SAFETY_FACTOR * estimated_hours * 3600.0))
-    unclamped_seconds = max(MIN_WALLTIME_SECONDS, padded_seconds)
+    base_unclamped = max(MIN_WALLTIME_SECONDS, padded_seconds)
+    unclamped_seconds = base_unclamped * max(1, int(gpu_safety_factor))
     walltime_capped = unclamped_seconds > cap_seconds
     clamped_seconds = min(cap_seconds, unclamped_seconds)
 
@@ -504,13 +687,16 @@ def estimate_slurm_walltime(
     timestep_hours: int = 6,
     n_trajectories: int = 1,
     max_walltime: str | None = None,
+    *,
+    gpu_safety_factor: int = 1,
 ) -> str:
-    """Estimate SLURM `--time` as `min(max_time, max(20min, 3 * 0.0644 GPU-h/yr * years))`."""
+    """Estimate SLURM `--time` as `min(max_time, gpu_safety_factor * max(20min, 3 * 0.0644 GPU-h/yr * years))`."""
     clamped_str, _, _ = compute_slurm_walltime_details(
         steps=steps,
         timestep_hours=timestep_hours,
         n_trajectories=n_trajectories,
         max_walltime=max_walltime,
+        gpu_safety_factor=gpu_safety_factor,
     )
     return clamped_str
 
@@ -1571,6 +1757,372 @@ def _scenario_for_ic(model: ModelSpec, ic_path: str, norm_start: str, steps: int
     )
 
 
+_SLURM_TERMINAL_STATES: frozenset[str] = frozenset(
+    {
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "TIMEOUT",
+        "OUT_OF_MEMORY",
+        "NODE_FAIL",
+        "BOOT_FAIL",
+        "DEADLINE",
+    }
+)
+
+_TERMINAL_PREPARE_STATES: frozenset[str] = frozenset(
+    _SLURM_TERMINAL_STATES | {"EXITED"}
+)
+
+
+def _verify_single_run_terminal_for_replace(
+    run_dir: str,
+) -> tuple[bool, bool, str, bool]:
+    """Return `(verified_terminal, has_active_or_unresolved, display_state, cancel_already_requested)`.
+
+    Requires current, job-specific terminal evidence before archiving a run directory:
+    - Open `submit-intent.json` (`submitting` / `uncertain`) is always active/unresolved.
+    - Slurm-submitted runs (`slurm.jobid` / `submitted.txt` / `slurm_job_id`) require a matching
+      `sacct` record for that exact job ID in `_SLURM_TERMINAL_STATES` (`PREEMPTED` and `REQUEUED`
+      count as active because Slurm may requeue under the same job ID). Unresolved Slurm state is refused.
+    - Local runs (`local.pid`) require verified host PID exit (`inspect_local_process` natively or
+      host-written `local-exited.txt` inside the container).
+    """
+    from .status import (
+        _discover_job_id,
+        _local_exited_matches_pid,
+        _parse_local_pid,
+        _parse_submitted_txt,
+        _query_sacct_with_raw,
+        _read_sacct_txt,
+    )
+    from .submit import (
+        current_local_host,
+        inspect_local_process,
+        is_trusted_run_dir,
+        read_local_launch_host,
+        write_in_trusted_dir,
+    )
+
+    intent_path = os.path.join(run_dir, "submit-intent.json")
+    if os.path.lexists(intent_path):
+        if os.path.islink(intent_path) or not os.path.isfile(intent_path):
+            return False, True, "submitting", False
+        try:
+            with open(intent_path, encoding="utf-8") as ifh:
+                intent_doc = json.load(ifh)
+        except (OSError, json.JSONDecodeError):
+            return False, True, "submitting", False
+        if not isinstance(intent_doc, dict) or intent_doc.get("state") in ("submitting", "uncertain"):
+            return False, True, str(intent_doc.get("state") or "submitting") if isinstance(intent_doc, dict) else "submitting", False
+
+    manifest_path = os.path.join(run_dir, "aimip-manifest.json")
+    manifest: dict[str, Any] = {}
+    if os.path.isfile(manifest_path) and not os.path.islink(manifest_path):
+        try:
+            with open(manifest_path, encoding="utf-8") as mfh:
+                loaded = json.load(mfh)
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, json.JSONDecodeError):
+            return False, True, "corrupted-manifest", False
+
+    has_finished = manifest.get("finished") is not None and manifest.get("rc") is not None
+    has_cancel_marker = os.path.isfile(os.path.join(run_dir, "cancel-requested.txt"))
+    submitted_info = _parse_submitted_txt(run_dir)
+    job_id = _discover_job_id(run_dir, manifest, submitted_info)
+    has_jobid_file = os.path.lexists(os.path.join(run_dir, "slurm.jobid"))
+    local_pid = _parse_local_pid(run_dir)
+    has_pid_file = os.path.lexists(os.path.join(run_dir, "local.pid"))
+
+    if has_jobid_file and job_id is None:
+        return False, True, "unresolved-slurm-job", has_cancel_marker
+    if has_pid_file and local_pid is None:
+        return False, True, "unresolved-local-pid", has_cancel_marker
+
+    saw_terminal_evidence = False
+
+    if job_id is not None:
+        expected_jid = validate_slurm_job_id(str(job_id))
+        sacct_bin = shutil.which("sacct")
+        sacct_rec: dict[str, str] | None = None
+        if sacct_bin:
+            live_info, raw_out = _query_sacct_with_raw(expected_jid)
+            if live_info is not None and raw_out and is_trusted_run_dir(run_dir):
+                try:
+                    write_in_trusted_dir(run_dir, "sacct.txt", raw_out)
+                except Exception:
+                    pass
+            sacct_rec = live_info
+        else:
+            sacct_rec = _read_sacct_txt(run_dir, target_job_id=expected_jid)
+
+        if sacct_rec is None or sacct_rec.get("job_id", "").strip() != expected_jid:
+            return False, True, "unresolved-slurm-state", has_cancel_marker
+
+        raw_st = str(sacct_rec.get("state") or "").strip()
+        st_tok = (raw_st.split() or [""])[0].rstrip("+").upper()
+        if st_tok not in _SLURM_TERMINAL_STATES:
+            return False, True, (raw_st.lower().split() or ["submitted"])[0], has_cancel_marker
+        saw_terminal_evidence = True
+        term_label = (raw_st.lower().split() or [st_tok.lower()])[0]
+    else:
+        term_label = "completed" if (has_finished and int(manifest.get("rc") or 0) == 0) else "failed"
+
+    if local_pid is not None:
+        in_container = os.environ.get("AIMIP_IMAGE_SHA", "native") not in ("", "native")
+        rec_host = read_local_launch_host(run_dir, local_pid)
+        cur_host = current_local_host()
+        if has_finished:
+            if not in_container and rec_host is not None and rec_host == cur_host:
+                alive, _, reason = inspect_local_process(run_dir, local_pid)
+                if alive and reason is None:
+                    return False, True, "running", has_cancel_marker
+            saw_terminal_evidence = True
+        else:
+            if not rec_host:
+                return False, True, "unverified-local-host", has_cancel_marker
+            if rec_host != cur_host:
+                return False, True, f"different-local-host:{rec_host}", has_cancel_marker
+            if not in_container:
+                alive, _, reason = inspect_local_process(run_dir, local_pid)
+                if alive or reason not in ("not_found", "reused_pid"):
+                    st_live = "cancel_requested" if has_cancel_marker else "running"
+                    return False, True, st_live, has_cancel_marker
+            else:
+                if not _local_exited_matches_pid(run_dir, local_pid):
+                    st_cont = "cancel_requested" if has_cancel_marker else "running"
+                    return False, True, st_cont, has_cancel_marker
+            saw_terminal_evidence = True
+            if job_id is None:
+                term_label = "cancelled" if has_cancel_marker else "failed"
+
+    if saw_terminal_evidence or has_finished:
+        return True, False, term_label, has_cancel_marker
+
+    if manifest.get("started_utc"):
+        return False, True, "running", has_cancel_marker
+
+    return False, False, "prepared", has_cancel_marker
+
+
+def handle_existing_run_dir_for_prepare(
+    out_dir: str,
+    *,
+    run_name: str | None = None,
+    replace: bool = False,
+    dry_check_only: bool = False,
+) -> str | None:
+    """Inspect an existing run directory before preparing; move terminal runs aside when `replace=True`.
+
+    - Non-existent or empty directory: returns `None` (after validating strict containment when `replace=True`).
+    - Terminal run (`completed`, `failed`, `timeout`, `cancelled`, etc.):
+      - `replace=False`: raises `ConfigError` explaining `--replace`.
+      - `replace=True`: requires current, job-specific terminal evidence (including all members for spins),
+        validates both physical paths strictly inside the same writable run root, and moves `<out_dir>` to
+        `<out_dir>.replaced-<UTC-timestamp>`.
+    - Active, preempted/requeued, or unresolved run: always refuses (even with `replace=True`).
+    """
+    import datetime
+    from .validators import validate_replaceable_run_dir
+
+    field_name = "name" if run_name else "out"
+    if replace:
+        validate_replaceable_run_dir(out_dir, label=field_name)
+
+    if not os.path.lexists(out_dir):
+        return None
+    if os.path.islink(out_dir) or not os.path.isdir(out_dir):
+        raise ValidationError(
+            f"Refusing symlinked or non-directory run path: {out_dir}",
+            field=field_name,
+        )
+    try:
+        entries = os.listdir(out_dir)
+    except OSError as exc:
+        raise ConfigError(f"Cannot inspect existing run directory {out_dir}: {exc}") from exc
+    if not entries:
+        return None
+
+    has_aimip_manifest = os.path.isfile(os.path.join(out_dir, "aimip-manifest.json"))
+    spin_manifest_path = os.path.join(out_dir, "spin-manifest.json")
+    has_spin_manifest = os.path.isfile(spin_manifest_path)
+    has_run_manifest = has_aimip_manifest or has_spin_manifest
+    disp_name = run_name or os.path.basename(out_dir.rstrip("/")) or out_dir
+    replace_cmd = (
+        f"aimip run ... --name {disp_name} --replace"
+        if run_name
+        else f"aimip run ... --out {out_dir} --replace"
+    )
+
+    if not has_run_manifest:
+        if (
+            os.path.lexists(os.path.join(out_dir, "slurm.jobid"))
+            or os.path.lexists(os.path.join(out_dir, "local.pid"))
+            or os.path.lexists(os.path.join(out_dir, "submit-intent.json"))
+        ):
+            raise ConfigError(
+                f"Refusing to overwrite run directory {out_dir} with existing job state; "
+                "choose a new --name / --out.",
+                field=field_name,
+            )
+        if replace:
+            raise ConfigError(
+                f"Refusing --replace on {out_dir}: directory does not contain a terminal aimip run.",
+                field=field_name,
+            )
+        return None
+
+    from .status import get_run_status
+
+    snap = get_run_status(out_dir)
+    raw_state = str(snap.get("state") or "unknown").strip()
+    base_state = (raw_state.split() or [""])[0].rstrip("+").upper()
+    has_cancel_marker = os.path.isfile(os.path.join(out_dir, "cancel-requested.txt"))
+
+    if has_spin_manifest and not has_aimip_manifest:
+        top_term, top_active, top_state, top_cancel = _verify_single_run_terminal_for_replace(out_dir)
+        has_cancel_marker = has_cancel_marker or top_cancel
+        try:
+            with open(spin_manifest_path, encoding="utf-8") as sfh:
+                spin_doc = json.load(sfh)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ConfigError(f"Cannot parse {spin_manifest_path}: {exc}", field=field_name) from exc
+        members_list = spin_doc.get("members") if isinstance(spin_doc, dict) else None
+        if not isinstance(members_list, list) or not members_list:
+            raise ConfigError(
+                f"Refusing to overwrite spin directory {out_dir} with empty or invalid spin-manifest.json.",
+                field=field_name,
+            )
+        if top_active:
+            verified_terminal = False
+            has_active_or_unresolved = True
+            shown_state = top_state
+        else:
+            all_members_terminal = True
+            any_member_active = False
+            active_member_desc = raw_state
+            for idx, item in enumerate(members_list):
+                m_dir = item.get("experiment_dir") if isinstance(item, dict) else None
+                if not isinstance(m_dir, str) or not os.path.isdir(m_dir) or os.path.islink(m_dir):
+                    all_members_terminal = False
+                    any_member_active = True
+                    active_member_desc = f"member-{idx}-missing"
+                    break
+                m_term, m_active, m_state, m_cancel = _verify_single_run_terminal_for_replace(m_dir)
+                has_cancel_marker = has_cancel_marker or m_cancel
+                if m_active:
+                    all_members_terminal = False
+                    any_member_active = True
+                    active_member_desc = f"member {idx} ({m_state})"
+                    break
+                if not (m_term or top_term):
+                    all_members_terminal = False
+            verified_terminal = all_members_terminal
+            has_active_or_unresolved = any_member_active
+            shown_state = active_member_desc if any_member_active else raw_state
+    else:
+        verified_terminal, has_active_or_unresolved, ver_state, ver_cancel = (
+            _verify_single_run_terminal_for_replace(out_dir)
+        )
+        has_cancel_marker = has_cancel_marker or ver_cancel
+        shown_state = ver_state if has_active_or_unresolved else raw_state
+
+    if not replace:
+        # Without `--replace`: unstarted prepared runs may be re-prepared; any started/submitted/finished run refuses.
+        is_display_terminal = bool(
+            not has_active_or_unresolved
+            and (
+                verified_terminal
+                or base_state in _TERMINAL_PREPARE_STATES
+                or raw_state.upper() in _TERMINAL_PREPARE_STATES
+            )
+        )
+        if is_display_terminal:
+            if base_state == "COMPLETED" or shown_state == "completed":
+                raise ConfigError(
+                    f"Refusing to overwrite completed run directory {out_dir}; "
+                    f"pass --replace ({replace_cmd}) to move it to {disp_name}.replaced-<timestamp> "
+                    "and prepare a new run, or choose a new --name / --out.",
+                    field=field_name,
+                )
+            raise ConfigError(
+                f"Refusing to overwrite run directory {out_dir} in terminal state {raw_state!r}; "
+                f"pass --replace ({replace_cmd}) to move it to {disp_name}.replaced-<timestamp> "
+                "and prepare a new run, or choose a new --name / --out.",
+                field=field_name,
+            )
+
+    if verified_terminal and not has_active_or_unresolved:
+        if dry_check_only:
+            return None
+        from .submit import check_trusted_run_dir
+
+        trusted = check_trusted_run_dir(out_dir)
+        validate_replaceable_run_dir(trusted, label=field_name)
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_dir = f"{trusted}.replaced-{ts}"
+        suffix = 2
+        while os.path.lexists(backup_dir):
+            backup_dir = f"{trusted}.replaced-{ts}-{suffix}"
+            suffix += 1
+        validate_replaceable_run_dir(trusted, backup_dir, label=field_name)
+        os.rename(trusted, backup_dir)
+        print(
+            f"aimip: moved previous run {trusted} (state={shown_state}) to {backup_dir}",
+            file=sys.stderr,
+        )
+        return backup_dir
+
+    if has_active_or_unresolved:
+        if shown_state == "unresolved-slurm-state":
+            raise ConfigError(
+                f"Refusing to overwrite submitted run directory {out_dir}: "
+                "current Slurm state for its exact allocation ID cannot be verified as terminal via sacct. "
+                f"Check `aimip status {disp_name}` once Slurm accounting updates or choose a new --name / --out.",
+                field=field_name,
+            )
+        if shown_state == "unverified-local-host":
+            raise ConfigError(
+                f"Refusing to overwrite local run directory {out_dir}: "
+                "launch host is not recorded in submit-intent.json, so process exit cannot be verified safely. "
+                "Choose a new --name / --out.",
+                field=field_name,
+            )
+        if shown_state.startswith("different-local-host:"):
+            from .submit import current_local_host
+
+            launch_h = shown_state.split(":", 1)[1]
+            cur_h = current_local_host()
+            raise ConfigError(
+                f"Refusing to overwrite local run directory {out_dir}: "
+                f"local run was launched on host {launch_h!r} (current host is {cur_h!r}), "
+                f"so process exit cannot be verified from this host. Run --replace on {launch_h} or choose a new --name / --out.",
+                field=field_name,
+            )
+        if has_cancel_marker or base_state == "CANCEL_REQUESTED" or shown_state == "cancel_requested":
+            raise ConfigError(
+                f"Refusing to overwrite active or terminating run directory {out_dir} (state={shown_state}); "
+                "cancellation was already requested — wait for the run to exit or choose a new --name / --out.",
+                field=field_name,
+            )
+        eff_shown = shown_state if shown_state != "unknown" else "submitted"
+        raise ConfigError(
+            f"Refusing to overwrite active or queued run directory {out_dir} (state={eff_shown}); "
+            "--replace is only allowed for verified terminal runs (completed, failed, timeout, cancelled). "
+            f"Cancel it first with `aimip cancel {disp_name}` or choose a new --name / --out.",
+            field=field_name,
+        )
+
+    if replace:
+        raise ConfigError(
+            f"Run {disp_name!r} ({out_dir}) is prepared and has not been started yet "
+            f"(--replace is only for terminal runs); start it with `aimip submit {disp_name}` or omit --replace.",
+            field=field_name,
+        )
+    return None
+
+
 def prepare_run(
     *,
     model: ModelSpec,
@@ -1592,6 +2144,8 @@ def prepare_run(
     playground_dir: str | None = None,
     data_dir: str | None = None,
     auto_fetch: bool = True,
+    replace: bool = False,
+    sealed_gpu_safety: tuple[int, str] | None = None,
     argv: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Validate inputs, auto-fetch missing model files on first use, and write `config.yaml`, `job.sbatch`, and `aimip-manifest.json`."""
@@ -1607,8 +2161,8 @@ def prepare_run(
             model=model, start_iso=start_iso, steps=steps, out_dir=out_dir, ic_path=ic_path,
             ocean_ic_path=ocean_ic_path, members=members, seed=seed, lora_path=lora_path,
             forcing_set_name=forcing_set_name, mode=mode, slurm_opts=slurm_opts, site_config=site_config,
-            playground_dir=playground_dir, data_dir=data_dir, auto_fetch=auto_fetch, argv=argv,
-            outputs=outputs,
+            playground_dir=playground_dir, data_dir=data_dir, auto_fetch=auto_fetch, replace=replace,
+            sealed_gpu_safety=sealed_gpu_safety, argv=argv, outputs=outputs,
         )
 
     norm_start = validate_iso_timestamp(start_iso, label="--start")
@@ -1653,17 +2207,7 @@ def prepare_run(
     manifest_path = validate_run_path(
         f"{validated_out}/aimip-manifest.json", label="aimip-manifest.json"
     )
-    if os.path.isfile(manifest_path):
-        try:
-            with open(manifest_path, encoding="utf-8") as prev_fh:
-                prev_manifest = json.load(prev_fh)
-            if isinstance(prev_manifest, dict) and "finished" in prev_manifest:
-                raise ConfigError(
-                    f"Refusing to overwrite completed run directory {validated_out}; "
-                    "choose a new --out path."
-                )
-        except (OSError, json.JSONDecodeError):
-            pass
+    handle_existing_run_dir_for_prepare(validated_out, replace=replace)
 
     # Auto-fetch on first use when canonical model files are missing on disk.
     # Pre-validate the forcing window BEFORE fetching so invalid `--start`/`--steps`/`--forcing-set`
@@ -1956,16 +2500,41 @@ def prepare_run(
         )
 
     n_trajectories = ic_res.n_ic_samples * ic_res.n_ensemble_per_ic
+    if sealed_gpu_safety is not None:
+        gpu_factor, gpu_label = int(sealed_gpu_safety[0]), str(sealed_gpu_safety[1])
+    else:
+        gpu_factor, gpu_label = resolve_walltime_gpu_safety(
+            active_site,
+            gres_override=effective_slurm.gres,
+            constraint_override=effective_slurm.constraint,
+        )
     default_walltime, unclamped_walltime, auto_walltime_capped = (
         compute_slurm_walltime_details(
             steps=validated_steps,
             timestep_hours=model.timestep_hours,
             n_trajectories=n_trajectories,
             max_walltime=active_site.max_time,
+            gpu_safety_factor=gpu_factor,
         )
     )
+    _, _, base_walltime_capped = compute_slurm_walltime_details(
+        steps=validated_steps,
+        timestep_hours=model.timestep_hours,
+        n_trajectories=n_trajectories,
+        max_walltime=active_site.max_time,
+        gpu_safety_factor=1,
+    )
+    if effective_slurm.scheduler == "slurm" and effective_slurm.time is None and gpu_factor > 1:
+        print(
+            format_unmeasured_gpu_walltime_note(
+                gpu_label,
+                default_walltime,
+                capped_by_multiplier=bool(auto_walltime_capped and not base_walltime_capped),
+            ),
+            file=sys.stderr,
+        )
     walltime_capped = bool(effective_slurm.time is None and auto_walltime_capped)
-    if effective_slurm.scheduler == "slurm" and walltime_capped:
+    if effective_slurm.scheduler == "slurm" and effective_slurm.time is None and base_walltime_capped:
         print(
             f"aimip warning: estimated SLURM walltime ({unclamped_walltime}) exceeds "
             f"site max_time ({active_site.max_time}) and was clamped to {default_walltime}; "

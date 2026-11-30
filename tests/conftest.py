@@ -56,6 +56,11 @@ def _isolate_aimip_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "AIMIP_SDYFF_CODE",
         "AIMIP_ZENODO_MIRROR",
         "AIMIP_SAMUDRA_OSN_ROOT",
+        "AIMIP_CUDA_ARCH_LIST",
+        "AIMIP_VARIANT_FILE",
+        "AIMIP_HOST_GPU_STATUS",
+        "AIMIP_HOST_GPU_LINE",
+        "AIMIP_HOST_GPU_CAP",
     ):
         monkeypatch.delenv(key, raising=False)
 

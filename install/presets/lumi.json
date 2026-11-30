@@ -11,5 +11,6 @@
   },
   "run_root": "${HOME}/aimip-runs",
   "extra_ro_binds": [],
-  "gpu_check": "rocminfo"
+  "gpu_check": "rocminfo",
+  "gpu_model": "mi250x"
 }

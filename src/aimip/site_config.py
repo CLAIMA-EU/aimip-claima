@@ -93,13 +93,14 @@ class SiteConfig:
     extra_ro_binds: tuple[str, ...] = ("/work",)
     allowed_run_roots: tuple[str, ...] = ()
     gpu_check: str = "nvidia-smi"
+    gpu_model: str = ""
     qos: str = ""
     constraint: str = ""
     hint: str = "nomultithread"
     allow_group_parents: bool = False
 
     def __post_init__(self) -> None:
-        for attr in ("account", "gres", "mem", "qos", "constraint", "hint"):
+        for attr in ("account", "gres", "mem", "qos", "constraint", "hint", "gpu_model"):
             val = getattr(self, attr)
             if isinstance(val, str) and val.strip().lower() == "none":
                 object.__setattr__(self, attr, "")
@@ -179,6 +180,8 @@ class SiteConfig:
             validate_safe_path(bind_path, label="site extra_ro_binds entry")
         for root_path in self.allowed_run_roots:
             validate_safe_path(root_path, label="site allowed_run_roots entry")
+        if self.gpu_model:
+            validate_slurm_token(self.gpu_model, "site gpu_model")
         if not isinstance(self.allow_group_parents, bool):
             raise ValidationError("site.json 'allow_group_parents' must be a boolean.")
 
@@ -214,6 +217,8 @@ class SiteConfig:
             "extra_ro_binds": list(self.extra_ro_binds),
             "gpu_check": self.gpu_check,
         }
+        if self.gpu_model:
+            payload["gpu_model"] = self.gpu_model
         if self.allowed_run_roots:
             payload["allowed_run_roots"] = list(self.allowed_run_roots)
         if self.allow_group_parents:
@@ -343,6 +348,8 @@ class SiteConfig:
         allowed_run_roots = tuple(str(x) for x in raw_allowed if x)
 
         gpu_check = str(raw.get("gpu_check") or "nvidia-smi")
+        gpu_model_raw = str(_pick("gpu_model", "gpu_model", default="")).strip()
+        gpu_model = "" if gpu_model_raw.lower() == "none" else gpu_model_raw
         raw_agp = raw.get("allow_group_parents", False)
         if not isinstance(raw_agp, bool):
             raise ValidationError("site.json 'allow_group_parents' must be a boolean.")
@@ -361,6 +368,7 @@ class SiteConfig:
             extra_ro_binds=extra_ro_binds,
             allowed_run_roots=allowed_run_roots,
             gpu_check=gpu_check,
+            gpu_model=gpu_model,
             qos=qos,
             constraint=constraint,
             hint=hint,

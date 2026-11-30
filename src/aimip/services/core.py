@@ -699,6 +699,8 @@ def plan(
     playground_dir: str | None = None,
     data_dir: str | None = None,
     site_config_path: str | None = None,
+    _sealed_gpu_safety: tuple[int, str] | None = None,
+    _legacy_omit_gpu_safety: bool = False,
 ) -> ResolvedPlan:
     """Resolve and validate *spec* into a `ResolvedPlan` with ZERO side effects and ZERO downloads."""
     resolved_pg = resolve_playground_dir(playground_dir)
@@ -738,6 +740,10 @@ def plan(
 
     if slurm_opts.time:
         validated["requested_walltime"] = slurm_opts.time
+    validated["effective_gres"] = slurm_opts.gres
+    validated["effective_constraint"] = slurm_opts.constraint
+    if _sealed_gpu_safety is not None:
+        validated["_sealed_gpu_safety"] = _sealed_gpu_safety
     est = adapter.estimate(model_spec, validated, site)
 
     run_name: str | None = None
@@ -813,6 +819,14 @@ def plan(
         "time": est["time"],
         "walltime_uncapped": est["walltime_uncapped"],
         "walltime_capped": est["walltime_capped"],
+        **(
+            {}
+            if _legacy_omit_gpu_safety
+            else {
+                "walltime_gpu_factor": est.get("walltime_gpu_factor", 1),
+                "walltime_gpu_label": est.get("walltime_gpu_label"),
+            }
+        ),
         "gpu_hours_estimate": est["gpu_hours_estimate"],
         "estimate_basis": est["estimate_basis"],
     }
@@ -1178,6 +1192,7 @@ def prepare(
     spec: RunSpec,
     *,
     allow_fetch: bool | None = None,
+    replace: bool = False,
     execute_local: bool = False,
     authorization: Authorization | None = None,
     require_authorization: bool = False,
@@ -1223,6 +1238,15 @@ def prepare(
                 "Plan changed, approve again (output path resolved to a different destination).",
                 field="out",
             )
+
+        from ..runner import handle_existing_run_dir_for_prepare
+
+        handle_existing_run_dir_for_prepare(
+            canonical_out,
+            run_name=spec.name,
+            replace=replace,
+            dry_check_only=True,
+        )
 
         if require_authorization or authorization is not None:
             if authorization is None:
@@ -1306,8 +1330,20 @@ def prepare(
         site = load_site_config(site_config_path)
         slurm_opts = _build_slurm_options(spec, site, require_valid_slurm=(spec.mode != "local"))
         validated = adapter.validate(model_spec, spec, data_dir=resolved_data)
+        sealed_gpu_safety = (
+            int(initial_plan.resources.get("walltime_gpu_factor") or 1),
+            str(initial_plan.resources.get("walltime_gpu_label") or "unmeasured"),
+        )
+        validated["_sealed_gpu_safety"] = sealed_gpu_safety
 
         eff_manifest_mode = "dry-run" if spec.mode == "local" else (manifest_mode or "dry-run")
+        if replace:
+            handle_existing_run_dir_for_prepare(
+                canonical_out,
+                run_name=spec.name,
+                replace=True,
+                dry_check_only=False,
+            )
         prep_lock_fd: int | None = None
         if os.path.isdir(canonical_out) and not os.path.islink(canonical_out):
             prep_lock_fd = _submit_mod._acquire_run_submit_lock(canonical_out)
@@ -1323,6 +1359,7 @@ def prepare(
                 playground_dir=resolved_pg,
                 data_dir=resolved_data,
                 manifest_mode=eff_manifest_mode,
+                replace=replace,
                 argv=argv,
             )
             if prep_lock_fd is None and os.path.isdir(canonical_out) and not os.path.islink(canonical_out):
@@ -1344,6 +1381,7 @@ def prepare(
                 playground_dir=resolved_pg,
                 data_dir=resolved_data,
                 site_config_path=site_config_path,
+                _sealed_gpu_safety=sealed_gpu_safety,
             )
             if spec.name:
                 final_plan = dataclasses.replace(final_plan, run_name=spec.name, spec=resolved_spec)
@@ -1579,6 +1617,31 @@ def verify_prepared_run_for_submit(
                 field="digest",
             )
 
+    saved_res = saved_plan.get("resources")
+    if not isinstance(saved_res, dict) or not saved_res.get("time"):
+        raise ApprovalError(
+            f"Plan record in {plan_file} is missing sealed 'resources.time'; prepare and approve again.",
+            field="digest",
+        )
+    sealed_gpu_for_verify: tuple[int, str]
+    legacy_omit_gpu_safety = False
+    if "walltime_gpu_factor" in saved_res:
+        raw_fac = saved_res.get("walltime_gpu_factor")
+        if isinstance(raw_fac, bool) or not isinstance(raw_fac, int) or raw_fac < 1:
+            raise ApprovalError(
+                f"Malformed 'walltime_gpu_factor' in {plan_file}; prepare and approve again.",
+                field="digest",
+            )
+        raw_lbl = saved_res.get("walltime_gpu_label")
+        sealed_gpu_for_verify = (
+            int(raw_fac),
+            str(raw_lbl) if isinstance(raw_lbl, str) and raw_lbl else "unmeasured",
+        )
+    else:
+        # Legacy plans prepared before GPU wall-time safety fields existed used 1x baseline calculation.
+        sealed_gpu_for_verify = (1, "legacy")
+        legacy_omit_gpu_safety = True
+
     spec_for_replan = RunSpec.from_dict({**raw_spec, "out": trusted_dir, "name": None})
     rechecked = plan(
         spec_for_replan,
@@ -1586,6 +1649,8 @@ def verify_prepared_run_for_submit(
         playground_dir=playground_dir,
         data_dir=data_dir,
         site_config_path=site_config_path,
+        _sealed_gpu_safety=sealed_gpu_for_verify,
+        _legacy_omit_gpu_safety=legacy_omit_gpu_safety,
     )
     if rechecked.requires_staging:
         raise ApprovalError(
@@ -1649,6 +1714,17 @@ def verify_prepared_run_for_submit(
     ):
         raise ApprovalError(
             "Plan changed, approve again (config.yaml does not match aimip-manifest.json config_sha256).",
+            field="digest",
+        )
+    slurm_block = manifest_doc.get("slurm")
+    if (
+        spec_for_replan.mode != "local"
+        and isinstance(slurm_block, dict)
+        and slurm_block.get("scheduler") == "slurm"
+        and str(slurm_block.get("time") or "") != str(rechecked.resources.get("time") or "")
+    ):
+        raise ApprovalError(
+            "Plan changed, approve again (aimip-manifest.json slurm.time does not match sealed plan time).",
             field="digest",
         )
     _verify_prepared_source_tree_matches_plan(
@@ -1834,6 +1910,7 @@ def execute_tty_plan_flow(
     spec: RunSpec,
     *,
     allow_fetch: bool = True,
+    replace: bool = False,
     broker: MemoryApprovalBroker | None = None,
     tty_path: str = "/dev/tty",
     now_fn: Any = time.time,
@@ -1860,6 +1937,14 @@ def execute_tty_plan_flow(
         playground_dir=playground_dir,
         data_dir=data_dir,
         site_config_path=site_config_path,
+    )
+    from ..runner import handle_existing_run_dir_for_prepare
+
+    handle_existing_run_dir_for_prepare(
+        initial.output_dir,
+        run_name=spec.name,
+        replace=replace,
+        dry_check_only=True,
     )
     if not allow_fetch and initial.missing_assets:
         active_broker.revoke_all()
@@ -1889,6 +1974,7 @@ def execute_tty_plan_flow(
     prepared = prepare(
         spec,
         allow_fetch=allow_fetch,
+        replace=replace,
         authorization=step1_auth,
         require_authorization=True,
         broker=active_broker,
@@ -2337,7 +2423,8 @@ def cancel(
     base_cur = (cur_state.split() or [""])[0].rstrip("+").upper()
     if base_cur in TERMINAL_RUN_STATES or cur_state.upper() in TERMINAL_RUN_STATES:
         raise ConfigError(
-            f"Run {run_name!r} ({trusted}) is already in terminal state {cur_state!r} and cannot be cancelled.",
+            f"Run {run_name!r} ({trusted}) is already in terminal state {cur_state!r} and cannot be cancelled. "
+            f"To prepare a replacement run under the same name, run `aimip run ... --name {run_name} --replace`.",
             field="run",
         )
 
@@ -2622,13 +2709,85 @@ def doctor(
     login_gpu_info = (
         f"no GPU here — jobs run on GPU nodes via the scheduler (partition={site.partition})"
     )
+
+    def _parse_compiled_cuda_archs(arch_list_str: str) -> tuple[tuple[str, ...], tuple[int, int] | None]:
+        seen_caps: list[str] = []
+        ptx_min: tuple[int, int] | None = None
+        for raw_tok in re.split(r"[;,\s]+", arch_list_str or ""):
+            tok = raw_tok.strip()
+            if not tok:
+                continue
+            has_ptx = "+PTX" in tok.upper()
+            base_tok = tok.split("+", 1)[0].strip().rstrip("aAfF")
+            m_cap = re.match(r"^(\d+)\.(\d+)$", base_tok)
+            if m_cap:
+                maj_i, min_i = int(m_cap.group(1)), int(m_cap.group(2))
+                norm_c = f"{maj_i}.{min_i}"
+                if norm_c not in seen_caps:
+                    seen_caps.append(norm_c)
+                if has_ptx and (ptx_min is None or (maj_i, min_i) < ptx_min):
+                    ptx_min = (maj_i, min_i)
+        return tuple(seen_caps), ptx_min
+
+    def _resolve_compiled_cuda_arch_list(pg_root: str | None) -> str:
+        from .. import DEFAULT_CUDA_ARCH_LIST
+
+        env_list = (os.environ.get("AIMIP_CUDA_ARCH_LIST") or "").strip()
+        if env_list:
+            return env_list
+        cand_files: list[str] = []
+        env_vf = (os.environ.get("AIMIP_VARIANT_FILE") or "").strip()
+        if env_vf:
+            cand_files.append(env_vf)
+        if pg_root:
+            cand_files.append(os.path.join(pg_root, "variant.json"))
+        cand_files.append("/opt/aimip/variant.json")
+        for vf in cand_files:
+            if vf and os.path.isfile(vf):
+                try:
+                    with open(vf, encoding="utf-8") as fh:
+                        vdoc = json.load(fh)
+                    if isinstance(vdoc, dict) and str(vdoc.get("cuda_arch_list") or "").strip():
+                        return str(vdoc["cuda_arch_list"]).strip()
+                except (OSError, json.JSONDecodeError):
+                    continue
+        return DEFAULT_CUDA_ARCH_LIST
+
+    def _clean_gpu_model_name(raw_line: str) -> str:
+        cleaned = re.sub(r"^GPU\s+\d+:\s*", "", raw_line or "")
+        cleaned = re.sub(r"\s*\(UUID:.*$", "", cleaned).strip()
+        return cleaned or "GPU"
+
+    def _add_gpu_with_cap_check(raw_line: str, raw_cap: str | None, *, name_hint: str | None = None) -> None:
+        cap_str = (raw_cap or "").strip()
+        m_cap = re.match(r"^(\d+)\.(\d+)$", cap_str)
+        if m_cap:
+            cap_tuple = (int(m_cap.group(1)), int(m_cap.group(2)))
+            norm_cap = f"{cap_tuple[0]}.{cap_tuple[1]}"
+            compiled_raw = _resolve_compiled_cuda_arch_list(resolved_pg)
+            compiled_archs, ptx_min = _parse_compiled_cuda_archs(compiled_raw)
+            ptx_covered = ptx_min is not None and cap_tuple >= ptx_min
+            if compiled_archs and norm_cap not in compiled_archs and not ptx_covered:
+                gname = (name_hint or "").strip() or _clean_gpu_model_name(raw_line)
+                _add(
+                    "gpu",
+                    True,
+                    sanitize_terminal_text(
+                        f"{gname}: the DLESyM CUDA kernel was not compiled for this GPU "
+                        f"(capability {norm_cap}, compiled: {compiled_raw}); "
+                        "DLESyM may fall back to plain PyTorch or fail at start"
+                    ),
+                    status_level="warn",
+                )
+                return
+        _add("gpu", True, sanitize_terminal_text(raw_line))
+
     host_gpu_status = os.environ.get("AIMIP_HOST_GPU_STATUS")
     try:
         if host_gpu_status == "present":
-            _add(
-                "gpu",
-                True,
-                sanitize_terminal_text(os.environ.get("AIMIP_HOST_GPU_LINE") or "GPU available on host"),
+            _add_gpu_with_cap_check(
+                os.environ.get("AIMIP_HOST_GPU_LINE") or "GPU available on host",
+                os.environ.get("AIMIP_HOST_GPU_CAP"),
             )
         elif host_gpu_status == "absent":
             if site.scheduler == "slurm":
@@ -2664,7 +2823,24 @@ def doctor(
                 )
                 first_gpu = (gproc.stdout.strip().splitlines() or ["ok"])[0][:120]
                 if gproc.returncode == 0:
-                    _add("gpu", True, sanitize_terminal_text(first_gpu))
+                    det_cap = os.environ.get("AIMIP_HOST_GPU_CAP")
+                    det_name: str | None = None
+                    if not det_cap and os.path.basename(gpu_bin) == "nvidia-smi":
+                        cproc = subprocess.run(
+                            [gpu_bin, "--query-gpu=name,compute_cap", "--format=csv,noheader"],
+                            capture_output=True,
+                            text=True,
+                            env=sanitized_subprocess_env(),
+                            timeout=5,
+                            check=False,
+                        )
+                        if cproc.returncode == 0 and cproc.stdout.strip():
+                            first_csv = cproc.stdout.strip().splitlines()[0]
+                            if "," in first_csv:
+                                nm_part, cap_part = first_csv.rsplit(",", 1)
+                                det_name = nm_part.strip() or None
+                                det_cap = cap_part.strip() or None
+                    _add_gpu_with_cap_check(first_gpu, det_cap, name_hint=det_name)
                 elif site.scheduler == "slurm":
                     _add("gpu", True, login_gpu_info, status_level="info")
                 else:

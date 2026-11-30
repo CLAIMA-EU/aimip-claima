@@ -76,6 +76,7 @@ PLAN_FLAGS: tuple[str, ...] = (
 COMMON_RUN_FLAGS: tuple[str, ...] = (
     *PLAN_FLAGS,
     "--no-fetch",
+    "--replace",
     "--dry-run",
     "--submit",
     "--approve",

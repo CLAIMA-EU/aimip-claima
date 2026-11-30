@@ -95,6 +95,7 @@ TRUSTED_RUN_FILES: tuple[str, ...] = (
     "slurm.jobid",
     "sacct.txt",
     "local.pid",
+    "local-exited.txt",
     "local-run.log",
     "ic_members.nc",
     "ic_members_atmosphere.nc",
@@ -706,13 +707,46 @@ def read_pid_start_id(pid: int) -> str | None:
     return None
 
 
+def current_local_host() -> str:
+    """Return the active host node name (`$AIMIP_HOST_NODE` from wrapper or `os.uname().nodename`)."""
+    env_node = (os.environ.get("AIMIP_HOST_NODE") or "").strip()
+    if env_node:
+        return env_node
+    try:
+        node = os.uname().nodename.strip()
+    except AttributeError:
+        import socket
+
+        node = socket.gethostname().strip()
+    return node or "unknown"
+
+
+def read_local_launch_host(run_dir: str, local_pid: int) -> str | None:
+    """Return the `local_host` recorded in `<run_dir>/submit-intent.json` for *local_pid*, if present."""
+    intent_path = os.path.join(run_dir, "submit-intent.json")
+    if not os.path.isfile(intent_path) or os.path.islink(intent_path):
+        return None
+    try:
+        with open(intent_path, encoding="utf-8") as fh:
+            intent = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(intent, dict) or intent.get("local_pid") != local_pid:
+        return None
+    raw_host = intent.get("local_host")
+    if isinstance(raw_host, str) and raw_host.strip():
+        return raw_host.strip()
+    return None
+
+
 def inspect_local_process(run_dir: str, local_pid: int) -> tuple[bool, int | None, str | None]:
     """Verify whether *local_pid* for *run_dir* is still alive and matches its recorded start identity and session group.
 
     Returns `(alive, verified_pgid, reason)` where `reason` is:
     - `None`: process is alive and both `local_start_id` and `local_pgid` are present and match the live process
-    - `"not_found"`: process has exited or is a zombie
-    - `"reused_pid"`: recorded start identity (or UID) disagrees with the live process
+    - `"not_found"`: process has exited or is a zombie on its recorded launch host
+    - `"reused_pid"`: recorded start identity (or UID) disagrees with the live process on its launch host
+    - `"different_host:<host>"`: process was launched on another host, so this host's PID table cannot verify exit
     - `"unverified_identity"`: process is alive on this UID, but recorded or live start identity / session group cannot be verified
     - `"invalid_pid"`: `local_pid <= 1`
     """
@@ -721,6 +755,7 @@ def inspect_local_process(run_dir: str, local_pid: int) -> tuple[bool, int | Non
 
     recorded_pgid: int | None = None
     recorded_start_id: str | None = None
+    recorded_host: str | None = None
     intent_path = os.path.join(run_dir, "submit-intent.json")
     if os.path.isfile(intent_path) and not os.path.islink(intent_path):
         try:
@@ -733,8 +768,14 @@ def inspect_local_process(run_dir: str, local_pid: int) -> tuple[bool, int | Non
                 raw_start = intent.get("local_start_id")
                 if isinstance(raw_start, str) and raw_start.strip():
                     recorded_start_id = raw_start.strip()
+                raw_host = intent.get("local_host")
+                if isinstance(raw_host, str) and raw_host.strip():
+                    recorded_host = raw_host.strip()
         except (OSError, json.JSONDecodeError):
             pass
+
+    if recorded_host is not None and recorded_host != current_local_host():
+        return True, None, f"different_host:{recorded_host}"
 
     try:
         os.kill(local_pid, 0)
@@ -799,7 +840,20 @@ def submit_run(
     lock_fd = _acquire_run_submit_lock(d)
     try:
         if os.path.lexists(f"{d}/slurm.jobid") or os.path.lexists(f"{d}/local.pid"):
-            raise ConfigError("already submitted")
+            rname = os.path.basename(d.rstrip("/")) or d
+            state_note = ""
+            try:
+                from .status import get_run_status
+
+                st_cur = str(get_run_status(d).get("state") or "").strip()
+                if st_cur:
+                    state_note = f" (state={st_cur})"
+            except Exception:
+                state_note = ""
+            raise ConfigError(
+                f"already submitted{state_note}; check `aimip status {rname}`, or if the run finished, "
+                f"timed out, failed, or was cancelled, prepare a replacement with `aimip run ... --name {rname} --replace`"
+            )
 
         prefix = _resolve_submit_prefix(playground_dir)
         site_cfg = load_site_config(site_config_path)
@@ -1013,10 +1067,14 @@ def submit_run(
             except OSError as exc:
                 raise ConfigError(f"cannot open {log_path}: {exc}") from exc
 
+            launch_host = current_local_host()
             write_in_trusted_dir(
                 d,
                 "submit-intent.json",
-                json.dumps({"state": "submitting_local", "run_dir": d, "user": caller_user}, indent=2),
+                json.dumps(
+                    {"state": "submitting_local", "run_dir": d, "user": caller_user, "local_host": launch_host},
+                    indent=2,
+                ),
             )
             with os.fdopen(log_fd, "wb") as log_fh:
                 try:
@@ -1067,6 +1125,7 @@ def submit_run(
                         "state": "submitted_local",
                         "run_dir": d,
                         "user": caller_user,
+                        "local_host": launch_host,
                         "local_pid": local_pid_int,
                         "local_pgid": local_pgid,
                         "local_start_id": local_start_id,

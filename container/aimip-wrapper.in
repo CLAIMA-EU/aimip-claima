@@ -19,6 +19,8 @@ DATA=$PREFIX/data
 U=$(id -un); U1=${U:0:1}
 RUN_ROOT=${RUN_ROOT_TEMPLATE//'${USER}'/$U}; RUN_ROOT=${RUN_ROOT//'${U1}'/$U1}; RUN_ROOT=${RUN_ROOT//'${HOME}'/$HOME}
 STATE_DIR=${AIMIP_STATE:-$RUN_ROOT/.aimip-state}
+HOST_NODE=${AIMIP_HOST_NODE:-$(uname -n 2>/dev/null | tr -d '\r\n,; ' || true)}
+[ -n "$HOST_NODE" ] || HOST_NODE=unknown
 
 die() { echo "aimip: $*" >&2; exit 2; }
 json_escape() {
@@ -125,7 +127,7 @@ trusted_dir() {  # a run directory read again at job time must be the caller's o
   [ -O "$d" ] || die "run directory is not owned by you: $d"
   m=$(ls -ld "$d" | cut -c1-10)
   case "${m:5:1}${m:8:1}" in *w*) die "run directory is group- or world-writable ($m): $d — fix with: chmod go-w $d";; esac
-  for f in job.sbatch config.yaml emu-job.json ic_era5.pt aimip-manifest.json spin-manifest.json plan.json submit-intent.json cancel-requested.txt experiment.yaml .submit.lock slurm.jobid sacct.txt local.pid local-run.log ic_members.nc ic_members_atmosphere.nc ic_members_ocean.nc staged_om4.zarr camulator_runtime_config.yaml sdyff_runtime_config.yaml; do
+  for f in job.sbatch config.yaml emu-job.json ic_era5.pt aimip-manifest.json spin-manifest.json plan.json submit-intent.json cancel-requested.txt experiment.yaml .submit.lock slurm.jobid sacct.txt local.pid local-exited.txt local-run.log ic_members.nc ic_members_atmosphere.nc ic_members_ocean.nc staged_om4.zarr camulator_runtime_config.yaml sdyff_runtime_config.yaml; do
     [ -L "$d/$f" ] && die "refusing symlinked $d/$f"
     [ -e "$d/$f" ] || continue
     [ -O "$d/$f" ] || die "$d/$f is not owned by you"
@@ -451,7 +453,7 @@ verify_submit_in_container() {  # verify_submit_in_container <run_dir> <priv_dir
   for e in $EXTRA_RO; do [ -d "$e" ] && vmounts+=("$e:$e:ro"); done
   img_sha=$(read_expected_image_sha)
   venvs=("AIMIP_HOME=$PREFIX" "AIMIP_PLAYGROUND=$PREFIX" "AIMIP_DATA=$DATA" "AIMIP_IMAGE_SHA=$img_sha"
-         "AIMIP_DEFAULT_OUT_ROOT=$RUN_ROOT" "AIMIP_STATE=$STATE_DIR" "AIMIP_USER=$U"
+         "AIMIP_DEFAULT_OUT_ROOT=$RUN_ROOT" "AIMIP_STATE=$STATE_DIR" "AIMIP_USER=$U" "AIMIP_HOST_NODE=$HOST_NODE"
          "AIMIP_SCHEDULER=$SCHEDULER" "AIMIP_SITE_CONFIG=${scfg:-$PREFIX/site.json}" "AIMIP_EXTRA_RO_BINDS=$EXTRA_RO"
          "AIMIP_DATA_MODE=ro" "HOME=/tmp")
   vcmd=(verify-submit "$d" --script-path "$priv_s")
@@ -552,7 +554,7 @@ if [ "${1:-}" = "submit" ] && ! has_help_flag "${@:2}"; then
   trap 'cleanup_submit' EXIT
 
   if [ -e "$D/slurm.jobid" ] || [ -e "$D/local.pid" ]; then
-    die_cmd "$WANT_JSON" "CONFIG_ERROR" 2 "out" "already submitted"
+    die_cmd "$WANT_JSON" "CONFIG_ERROR" 2 "out" "already submitted (check 'aimip status $RNAME'; if it timed out, failed, or was cancelled, prepare a replacement with 'aimip run ... --name $RNAME --replace')"
   fi
   # Copy into a fresh caller-private 0700 directory, validate the copy, and submit the copy so the checked file
   # cannot be swapped before sbatch or bash reads it.
@@ -686,8 +688,9 @@ if [ "${1:-}" = "submit" ] && ! has_help_flag "${@:2}"; then
     fi
     [ -n "$lpgid" ] || lpgid=$lpid
     esc_lstart=$(json_escape "${lstart:-}")
+    esc_lhost=$(json_escape "$HOST_NODE")
     write_in_dir "$D" local.pid "$lpid"
-    write_in_dir "$D" submit-intent.json "{\"state\":\"submitted_local\",\"run_dir\":\"$D\",\"user\":\"$U\",\"local_pid\":$lpid,\"local_pgid\":$lpgid,\"local_start_id\":\"$esc_lstart\"}"
+    write_in_dir "$D" submit-intent.json "{\"state\":\"submitted_local\",\"run_dir\":\"$D\",\"user\":\"$U\",\"local_host\":\"$esc_lhost\",\"local_pid\":$lpid,\"local_pgid\":$lpgid,\"local_start_id\":\"$esc_lstart\"}"
     if [ "$WANT_JSON" = 1 ]; then
       printf '{"aimip":"1","ok":true,"result":{"out_dir":"%s","run_dir":"%s","run_name":"%s","digest":%s,"scheduler":"none","attempt_id":"%s","slurm_job_id":null,"local_pid":%s,"log_path":"%s/local-run.log","state":"RUNNING_LOCAL","reconciled":false,"host_command":null}}\n' "$D" "$D" "$RNAME" "$DIG_JSON" "$lpid" "$lpid" "$D"
     else
@@ -783,11 +786,11 @@ if [ "${1:-}" = "cancel" ] && [ $# -ge 2 ] && ! has_help_flag "${@:2}"; then
     if [ "$SCHEDULER" = slurm ] && [ -f "$CD/slurm.jobid" ]; then
       j=$(tr -dc '0-9' < "$CD/slurm.jobid")
       [ -n "$j" ] || die_cmd "$WANT_JSON" "VALIDATION_ERROR" 2 "slurm_job_id" "invalid slurm.jobid in $CD"
-      sa_st=$(sacct -n -X -P -j "$j" -o State 2>/dev/null | head -n 1 | awk '{print $1}')
-      [ -n "$sa_st" ] || [ ! -f "$CD/sacct.txt" ] || sa_st=$(cut -d'|' -f2 "$CD/sacct.txt" 2>/dev/null | head -n 1 | awk '{print $1}')
+      sa_st=$(sacct -n -X -P -j "$j" -o JobID,State 2>/dev/null | awk -F'|' -v j="$j" '($1 "")==(j "") {print $2; exit}' | awk '{print $1}')
+      [ -n "$sa_st" ] || [ ! -f "$CD/sacct.txt" ] || sa_st=$(awk -F'|' -v j="$j" '($1 "")==(j "") {print $2; exit}' "$CD/sacct.txt" 2>/dev/null | awk '{print $1}')
       case "${sa_st%+}" in
-        COMPLETED|FAILED|CANCELLED*|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|PREEMPTED|BOOT_FAIL|DEADLINE)
-          die_cmd "$WANT_JSON" "CONFIG_ERROR" 2 "run" "run $CD is already in terminal state $sa_st and cannot be cancelled";;
+        COMPLETED|FAILED|CANCELLED*|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE)
+          die_cmd "$WANT_JSON" "CONFIG_ERROR" 2 "run" "run $CD is already in terminal state $sa_st and cannot be cancelled (to re-run with the same name, use 'aimip run ... --name $CNAME --replace')";;
       esac
       scancel "$j" || die_cmd "$WANT_JSON" "EXECUTION_ERROR" 1 "" "scancel $j failed"
       write_in_dir "$CD" cancel-requested.txt "job=$j requested_by=$U"
@@ -803,16 +806,27 @@ if [ "${1:-}" = "cancel" ] && [ $# -ge 2 ] && ! has_help_flag "${@:2}"; then
       rec_pid=""
       rec_pgid=""
       rec_start=""
+      rec_host=""
       if [ -f "$CD/submit-intent.json" ] && [ ! -L "$CD/submit-intent.json" ]; then
         rec_pid=$(sed -n 's/.*"local_pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CD/submit-intent.json" | head -n 1)
         rec_pgid=$(sed -n 's/.*"local_pgid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$CD/submit-intent.json" | head -n 1)
         rec_start=$(sed -n 's/.*"local_start_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CD/submit-intent.json" | head -n 1)
+        rec_host=$(sed -n 's/.*"local_host"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$CD/submit-intent.json" | head -n 1)
+      fi
+      if [ -n "$rec_host" ] && [ "$rec_host" != "$HOST_NODE" ]; then
+        die_cmd "$WANT_JSON" "EXECUTION_ERROR" 1 "" "refusing to cancel local pid $lpid for $CD on host $HOST_NODE (launched on $rec_host)"
       fi
       if ! kill -0 "$lpid" 2>/dev/null || is_pid_zombie_sh "$lpid"; then
+        if [ -n "$rec_host" ] && [ "$rec_pid" = "$lpid" ] && [ "$rec_host" = "$HOST_NODE" ]; then
+          write_in_dir "$CD" local-exited.txt "pid=$lpid host=$HOST_NODE reason=not_found"
+        fi
         die_cmd "$WANT_JSON" "EXECUTION_ERROR" 1 "" "local process $lpid for $CD not found (already exited)"
       fi
       live_start=$(pid_start_id "$lpid")
       if [ -n "$rec_start" ] && [ -n "$live_start" ] && [ "$live_start" != "$rec_start" ]; then
+        if [ -n "$rec_host" ] && [ "$rec_pid" = "$lpid" ] && [ "$rec_host" = "$HOST_NODE" ]; then
+          write_in_dir "$CD" local-exited.txt "pid=$lpid host=$HOST_NODE reason=reused_pid"
+        fi
         die_cmd "$WANT_JSON" "EXECUTION_ERROR" 1 "" "refusing to signal local pid $lpid for $CD: process start identity changed"
       fi
       if [ "$rec_pid" != "$lpid" ] || [ -z "$rec_start" ] || [ -z "$live_start" ] || [ "$live_start" != "$rec_start" ]; then
@@ -833,6 +847,9 @@ if [ "${1:-}" = "cancel" ] && [ $# -ge 2 ] && ! has_help_flag "${@:2}"; then
       if kill -0 "-$tpgid" 2>/dev/null; then
         kill -KILL "-$tpgid" 2>/dev/null || true
       fi
+      if [ -n "$rec_host" ] && [ "$rec_host" = "$HOST_NODE" ] && { ! kill -0 "$lpid" 2>/dev/null || is_pid_zombie_sh "$lpid"; }; then
+        write_in_dir "$CD" local-exited.txt "pid=$lpid host=$HOST_NODE reason=cancelled"
+      fi
       if [ "$WANT_JSON" = 1 ]; then
         printf '{"aimip":"1","ok":true,"result":{"run_name":"%s","run_dir":"%s","scheduler":"none","attempt_id":"%s","cancelled":true,"status":"cancel_requested"}}\n' "$CNAME" "$CD" "$lpid"
       else
@@ -845,25 +862,121 @@ if [ "${1:-}" = "cancel" ] && [ $# -ge 2 ] && ! has_help_flag "${@:2}"; then
   fi
 fi
 
+is_strictly_inside_writable_run_root() {
+  local cand=${1%/} cand_phys rr rr_phys best_w_len=0 best_ro_len=0 ro ro_phys extra_roots="" IFS_OLD
+  [ -n "$cand" ] && [ "$cand" != / ] && [ -d "$cand" ] && [ ! -L "$cand" ] || return 1
+  cand_phys=$(cd "$cand" 2>/dev/null && pwd -P) || return 1
+  cand_phys=${cand_phys%/}
+  [ -n "$cand_phys" ] && [ "$cand_phys" != / ] || return 1
+
+  if [ -f "$PREFIX/site.json" ] && [ ! -L "$PREFIX/site.json" ]; then
+    extra_roots=$(tr '\n\r\t' '   ' < "$PREFIX/site.json" 2>/dev/null \
+      | sed -n 's/.*"allowed_run_roots"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p' \
+      | tr ',' '\n' | sed -n 's/^[[:space:]]*"\([^"]*\)".*/\1/p' | tr '\n' ':' || true)
+  fi
+  local all_w="${RUN_ROOT:-}:${AIMIP_RUN_ROOTS:-}:${extra_roots}"
+  IFS_OLD=$IFS; IFS=':'
+  set -f
+  for rr in $all_w; do
+    rr=${rr//'${USER}'/$U}; rr=${rr//'${U1}'/$U1}; rr=${rr//'${HOME}'/$HOME}
+    rr=${rr%/}
+    [ -n "$rr" ] && [ "$rr" != / ] || continue
+    [ "$cand" = "$rr" ] && { set +f; IFS=$IFS_OLD; return 1; }
+    if [ -d "$rr" ]; then
+      rr_phys=$(cd "$rr" 2>/dev/null && pwd -P || printf '%s' "$rr")
+    else
+      rr_phys=$rr
+    fi
+    rr_phys=${rr_phys%/}
+    [ -n "$rr_phys" ] && [ "$rr_phys" != / ] || continue
+    [ "$cand_phys" = "$rr_phys" ] && { set +f; IFS=$IFS_OLD; return 1; }
+    case "$cand_phys" in
+      "$rr_phys"/*)
+        [ "${#rr_phys}" -gt "$best_w_len" ] && best_w_len=${#rr_phys};;
+    esac
+  done
+  set +f; IFS=$IFS_OLD
+  [ "$best_w_len" -gt 0 ] || return 1
+
+  for ro in "$PREFIX" "$DATA" $EXTRA_RO; do
+    ro=${ro%/}
+    [ -n "$ro" ] && [ "$ro" != / ] || continue
+    [ "$cand" = "$ro" ] && return 1
+    if [ -d "$ro" ]; then
+      ro_phys=$(cd "$ro" 2>/dev/null && pwd -P || printf '%s' "$ro")
+    else
+      ro_phys=$ro
+    fi
+    ro_phys=${ro_phys%/}
+    [ "$cand_phys" = "$ro_phys" ] && return 1
+    case "$cand_phys" in
+      "$ro_phys"/*)
+        [ "${#ro_phys}" -gt "$best_ro_len" ] && best_ro_len=${#ro_phys};;
+    esac
+  done
+  [ "$best_ro_len" -ge "$best_w_len" ] && return 1
+  return 0
+}
+
+refresh_local_run_liveness_one() {
+  local d=$1 lpid rec_pid="" rec_start="" rec_host="" live_start=""
+  [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/local.pid" ] && [ ! -L "$d/local.pid" ] || return 0
+  is_strictly_inside_writable_run_root "$d" || return 0
+  if [ -f "$d/aimip-manifest.json" ] && grep -q '"finished"[[:space:]]*:' "$d/aimip-manifest.json" 2>/dev/null; then
+    return 0
+  fi
+  ( trusted_dir "$d" ) 2>/dev/null || return 0
+  lpid=$(tr -dc '0-9' < "$d/local.pid")
+  [ -n "$lpid" ] && [ "$lpid" -gt 1 ] || return 0
+  if [ -f "$d/submit-intent.json" ] && [ ! -L "$d/submit-intent.json" ]; then
+    rec_pid=$(sed -n 's/.*"local_pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$d/submit-intent.json" | head -n 1)
+    rec_start=$(sed -n 's/.*"local_start_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$d/submit-intent.json" | head -n 1)
+    rec_host=$(sed -n 's/.*"local_host"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$d/submit-intent.json" | head -n 1)
+  fi
+  [ -n "$rec_host" ] && [ "$rec_pid" = "$lpid" ] && [ "$rec_host" = "$HOST_NODE" ] || return 0
+  if ! kill -0 "$lpid" 2>/dev/null || is_pid_zombie_sh "$lpid"; then
+    write_in_dir "$d" local-exited.txt "pid=$lpid host=$HOST_NODE reason=not_found"
+    return 0
+  fi
+  live_start=$(pid_start_id "$lpid")
+  if [ -n "$rec_start" ] && [ -n "$live_start" ] && [ "$live_start" != "$rec_start" ]; then
+    write_in_dir "$d" local-exited.txt "pid=$lpid host=$HOST_NODE reason=reused_pid"
+    return 0
+  fi
+  if [ -f "$d/local-exited.txt" ] && [ ! -L "$d/local-exited.txt" ]; then
+    rm -f "$d/local-exited.txt" 2>/dev/null || true
+  fi
+}
+
+refresh_local_runs_liveness() {
+  [ -d "$RUN_ROOT" ] || return 0
+  local d
+  for d in "$RUN_ROOT"/*; do
+    [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/local.pid" ] || continue
+    refresh_local_run_liveness_one "$d"
+  done
+}
+
 refresh_active_runs_sacct() {
   [ "$SCHEDULER" = slurm ] && [ -d "$RUN_ROOT" ] && command -v sacct >/dev/null 2>&1 || return 0
   local d j jlist="" prev_st sa_all idx=0 n_active=0 one_d one_j sa_one
   local -a dirs=() jids=()
   for d in "$RUN_ROOT"/*; do
     [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d/slurm.jobid" ] || continue
+    is_strictly_inside_writable_run_root "$d" || continue
     if [ -f "$d/aimip-manifest.json" ] && grep -q '"finished"[[:space:]]*:' "$d/aimip-manifest.json" 2>/dev/null; then
       continue
-    fi
-    if [ -f "$d/sacct.txt" ]; then
-      prev_st=$(cut -d'|' -f2 "$d/sacct.txt" 2>/dev/null | head -n 1 | awk '{print $1}')
-      case "${prev_st%+}" in
-        COMPLETED|FAILED|CANCELLED*|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|PREEMPTED|BOOT_FAIL|DEADLINE)
-          continue;;
-      esac
     fi
     ( trusted_dir "$d" ) 2>/dev/null || continue
     j=$(tr -dc '0-9' < "$d/slurm.jobid")
     [ -n "$j" ] || continue
+    if [ -f "$d/sacct.txt" ]; then
+      prev_st=$(awk -F'|' -v j="$j" '($1 "")==(j "") {print $2; exit}' "$d/sacct.txt" 2>/dev/null | awk '{print $1}')
+      case "${prev_st%+}" in
+        COMPLETED|FAILED|CANCELLED*|TIMEOUT|OUT_OF_MEMORY|NODE_FAIL|BOOT_FAIL|DEADLINE)
+          continue;;
+      esac
+    fi
     dirs[$n_active]="$d"
     jids[$n_active]="$j"
     n_active=$((n_active + 1))
@@ -874,7 +987,7 @@ refresh_active_runs_sacct() {
   [ -n "$sa_all" ] || return 0
   for ((idx=0; idx<n_active; idx++)); do
     one_d="${dirs[$idx]}"; one_j="${jids[$idx]}"
-    sa_one=$(printf '%s\n' "$sa_all" | awk -F'|' -v j="$one_j" '$1==j || index($1, j".")==1 {print}')
+    sa_one=$(printf '%s\n' "$sa_all" | awk -F'|' -v j="$one_j" '($1 "")==(j "") {print}')
     [ -n "$sa_one" ] && write_in_dir "$one_d" sacct.txt "$sa_one"
   done
 }
@@ -895,50 +1008,57 @@ case "${1:-}" in
     TARGET_ARG=$(extract_target_arg "${@:2}" || true);;
 esac
 
-if { [ "${1:-}" = "status" ] || [ "${1:-}" = "watch" ] || [ "${1:-}" = "logs" ]; } && [ -n "$TARGET_ARG" ] && [ "$SCHEDULER" = slurm ]; then
+if { [ "${1:-}" = "status" ] || [ "${1:-}" = "watch" ] || [ "${1:-}" = "logs" ]; } && [ -n "$TARGET_ARG" ]; then
   SD=$(resolve_target "$TARGET_ARG" 2>/dev/null || true)
-  if [ -n "$SD" ] && [ -f "$SD/slurm.jobid" ] && ( trusted_dir "$SD" ) 2>/dev/null; then
-    j=$(tr -dc '0-9' < "$SD/slurm.jobid")
-    if [ -n "$j" ] && command -v sacct >/dev/null 2>&1; then
-      sa=$( ( scrub_host_secrets; sacct -n -X -P -j "$j" -o JobID,State,Elapsed,ExitCode ) 2>/dev/null )
-      [ -n "$sa" ] && write_in_dir "$SD" sacct.txt "$sa"
-      WANT_FOLLOW=0
-      [ "${1:-}" = "watch" ] && WANT_FOLLOW=1
-      if [ "${1:-}" = "logs" ]; then
-        for a in "${@:2}"; do case "$a" in -f|--follow) WANT_FOLLOW=1;; esac; done
-      fi
-      if [ "$WANT_FOLLOW" = 1 ] && [ "${SACCT_POLL_SEC}" -gt 0 ] 2>/dev/null; then
-        ( scrub_host_secrets
-          spid=""
-          trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null || true; exit 0' TERM INT HUP
-          while :; do
-            sleep "$SACCT_POLL_SEC" &
-            spid=$!
-            wait "$spid" 2>/dev/null || exit 0
-            sa_loop=$(sacct -n -X -P -j "$j" -o JobID,State,Elapsed,ExitCode 2>/dev/null || true)
-            [ -n "$sa_loop" ] && write_in_dir "$SD" sacct.txt "$sa_loop"
-          done ) </dev/null >/dev/null 2>&1 &
-        REFRESH_BG_PID=$!
-        trap 'cleanup_refresh_bg' EXIT
+  if [ -n "$SD" ] && is_strictly_inside_writable_run_root "$SD"; then
+    refresh_local_run_liveness_one "$SD"
+    if [ "$SCHEDULER" = slurm ] && [ -f "$SD/slurm.jobid" ] && ( trusted_dir "$SD" ) 2>/dev/null; then
+      j=$(tr -dc '0-9' < "$SD/slurm.jobid")
+      if [ -n "$j" ] && command -v sacct >/dev/null 2>&1; then
+        sa=$( ( scrub_host_secrets; sacct -n -X -P -j "$j" -o JobID,State,Elapsed,ExitCode ) 2>/dev/null | awk -F'|' -v j="$j" '($1 "")==(j "") {print}' )
+        [ -n "$sa" ] && write_in_dir "$SD" sacct.txt "$sa"
+        WANT_FOLLOW=0
+        [ "${1:-}" = "watch" ] && WANT_FOLLOW=1
+        if [ "${1:-}" = "logs" ]; then
+          for a in "${@:2}"; do case "$a" in -f|--follow) WANT_FOLLOW=1;; esac; done
+        fi
+        if [ "$WANT_FOLLOW" = 1 ] && [ "${SACCT_POLL_SEC}" -gt 0 ] 2>/dev/null; then
+          ( scrub_host_secrets
+            spid=""
+            trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null || true; exit 0' TERM INT HUP
+            while :; do
+              sleep "$SACCT_POLL_SEC" &
+              spid=$!
+              wait "$spid" 2>/dev/null || exit 0
+              sa_loop=$(sacct -n -X -P -j "$j" -o JobID,State,Elapsed,ExitCode 2>/dev/null | awk -F'|' -v j="$j" '($1 "")==(j "") {print}' || true)
+              [ -n "$sa_loop" ] && write_in_dir "$SD" sacct.txt "$sa_loop"
+            done ) </dev/null >/dev/null 2>&1 &
+          REFRESH_BG_PID=$!
+          trap 'cleanup_refresh_bg' EXIT
+        fi
       fi
     fi
   fi
-elif [ "${1:-}" = "ls" ] && [ "$SCHEDULER" = slurm ]; then
-  refresh_active_runs_sacct
-elif [ "${1:-}" = "ui" ] && [ "$SCHEDULER" = slurm ] && command -v sacct >/dev/null 2>&1; then
-  refresh_active_runs_sacct
-  if [ "${SACCT_POLL_SEC}" -gt 0 ] 2>/dev/null; then
-    ( scrub_host_secrets
-      spid=""
-      trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null || true; exit 0' TERM INT HUP
-      while :; do
-        sleep "$SACCT_POLL_SEC" &
-        spid=$!
-        wait "$spid" 2>/dev/null || exit 0
-        refresh_active_runs_sacct
-      done ) </dev/null >/dev/null 2>&1 &
-    REFRESH_BG_PID=$!
-    trap 'cleanup_refresh_bg' EXIT
+elif [ "${1:-}" = "ls" ] || [ "${1:-}" = "run" ]; then
+  refresh_local_runs_liveness
+  [ "$SCHEDULER" = slurm ] && refresh_active_runs_sacct
+elif [ "${1:-}" = "ui" ]; then
+  refresh_local_runs_liveness
+  if [ "$SCHEDULER" = slurm ] && command -v sacct >/dev/null 2>&1; then
+    refresh_active_runs_sacct
+    if [ "${SACCT_POLL_SEC}" -gt 0 ] 2>/dev/null; then
+      ( scrub_host_secrets
+        spid=""
+        trap '[ -n "$spid" ] && kill "$spid" 2>/dev/null || true; exit 0' TERM INT HUP
+        while :; do
+          sleep "$SACCT_POLL_SEC" &
+          spid=$!
+          wait "$spid" 2>/dev/null || exit 0
+          refresh_active_runs_sacct
+        done ) </dev/null >/dev/null 2>&1 &
+      REFRESH_BG_PID=$!
+      trap 'cleanup_refresh_bg' EXIT
+    fi
   fi
 fi
 
@@ -1096,13 +1216,61 @@ for rf in ${RO_FILES[@]+"${RO_FILES[@]}"}; do
   case "$rf" in "$RUN_ROOT"/*) continue;; esac
   MOUNTS+=("$rf:$rf:ro")
 done
+RUN_HAS_REPLACE=0
+declare -a RUN_TARGETS=()
+if [ "${1:-}" = "run" ]; then
+  for ((ri=0; ri<n; ri++)); do
+    case "${CONTAINER_ARGS[$ri]}" in
+      --replace) RUN_HAS_REPLACE=1;;
+      --name)
+        [ $((ri+1)) -lt $n ] && RUN_TARGETS+=("$RUN_ROOT/${CONTAINER_ARGS[$((ri+1))]}") ;;
+      --name=*)
+        RUN_TARGETS+=("$RUN_ROOT/${CONTAINER_ARGS[$ri]#--name=}") ;;
+    esac
+  done
+  for d in ${RW[@]+"${RW[@]}"}; do RUN_TARGETS+=("$d"); done
+fi
 for d in ${RW[@]+"${RW[@]}"}; do
   safe_path "$d"
+  if [ "${d%/}" = "${RUN_ROOT%/}" ]; then
+    if [ "$RUN_HAS_REPLACE" = 1 ]; then
+      die "Refusing --replace on $d: target is a configured run root itself; choose a run subdirectory inside $d."
+    fi
+    continue
+  fi
   case "$d" in "$RUN_ROOT"/*) continue;; esac
-  base=$d; [ -e "$base" ] || base=$(dirname "$base"); mkdir -p "$base" 2>/dev/null || true
+  base=$d
+  if [ "$RUN_HAS_REPLACE" = 1 ] || [ ! -e "$base" ]; then
+    base=$(dirname "$base")
+  fi
+  if [ "$RUN_HAS_REPLACE" = 1 ]; then
+    # --replace only renames an existing run: never create directories for it before the containment check.
+    [ -d "$base" ] || die "Refusing --replace on $d: its parent directory does not exist."
+  else
+    mkdir -p "$base" 2>/dev/null || true
+  fi
   [ -w "$base" ] || die "not writable: $base"
   MOUNTS+=("$base:$base:rw")
 done
+if [ "${1:-}" = "run" ]; then
+  for rtd in ${RUN_TARGETS[@]+"${RUN_TARGETS[@]}"}; do
+    [ -d "$rtd" ] && [ ! -L "$rtd" ] || continue
+    is_strictly_inside_writable_run_root "$rtd" || continue
+    refresh_local_run_liveness_one "$rtd"
+    if [ "$SCHEDULER" = slurm ] && [ -f "$rtd/slurm.jobid" ] && ( trusted_dir "$rtd" ) 2>/dev/null; then
+      rj=$(tr -dc '0-9' < "$rtd/slurm.jobid")
+      rsa=""
+      if [ -n "$rj" ] && command -v sacct >/dev/null 2>&1; then
+        rsa=$( ( scrub_host_secrets; sacct -n -X -P -j "$rj" -o JobID,State,Elapsed,ExitCode ) 2>/dev/null | awk -F'|' -v j="$rj" '($1 "")==(j "") {print}' || true )
+      fi
+      if [ -n "$rsa" ]; then
+        write_in_dir "$rtd" sacct.txt "$rsa"
+      elif [ "$RUN_HAS_REPLACE" = 1 ] && [ -f "$rtd/sacct.txt" ] && [ ! -L "$rtd/sacct.txt" ]; then
+        rm -f "$rtd/sacct.txt" 2>/dev/null || true
+      fi
+    fi
+  done
+fi
 [ -n "$TRAIN_TMP" ] && MOUNTS+=("$TRAIN_TMP:/tmp:rw")
 KEYENV=(); KEYNAMES=()   # credentials and proxy vars are forwarded only where needed, and never as KEY=value in argv
 warn_ca() {
@@ -1206,7 +1374,9 @@ if [ "${1:-}" = "doctor" ] || [ "${1:-}" = "ui" ]; then
     fi
   fi
   if command -v nvidia-smi >/dev/null 2>&1 && gpu_line=$(nvidia-smi -L 2>/dev/null | head -n 1 | tr ',' ';') && [ -n "$gpu_line" ]; then
+    gpu_cap=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)
     DOCENV+=("AIMIP_HOST_GPU_STATUS=present" "AIMIP_HOST_GPU_LINE=$gpu_line")
+    case "$gpu_cap" in [0-9]*.[0-9]*) DOCENV+=("AIMIP_HOST_GPU_CAP=$gpu_cap");; esac
   else
     DOCENV+=("AIMIP_HOST_GPU_STATUS=absent")
   fi
@@ -1256,7 +1426,7 @@ case "$STATE_DIR" in "$RUN_ROOT"/*) ;; *) safe_path "$STATE_DIR"; mkdir -p "$STA
 IMG_SHA=$(read_expected_image_sha)
 OMP_SAFE=${OMP_NUM_THREADS:-16}; OMP_SAFE=${OMP_SAFE//,/;}
 ENVS=("AIMIP_HOME=$PREFIX" "AIMIP_PLAYGROUND=$PREFIX" "AIMIP_DATA=$DATA" "AIMIP_IMAGE_SHA=$IMG_SHA" "AIMIP_DEFAULT_OUT_ROOT=$RUN_ROOT" "AIMIP_STATE=$STATE_DIR"
-      "AIMIP_USER=$U" "AIMIP_SCHEDULER=$SCHEDULER" "AIMIP_SITE_CONFIG=$PREFIX/site.json" "AIMIP_EXTRA_RO_BINDS=$EXTRA_RO" "AIMIP_DATA_MODE=$DATA_MODE" "AIMIP_CHAT_LOG_DIR=$RUN_ROOT/chat-logs" "HOME=/tmp" "HF_HOME=$DATA/.hf" "OMP_NUM_THREADS=$OMP_SAFE" ${KEYENV[@]+"${KEYENV[@]}"} ${DOCENV[@]+"${DOCENV[@]}"})
+      "AIMIP_USER=$U" "AIMIP_HOST_NODE=$HOST_NODE" "AIMIP_SCHEDULER=$SCHEDULER" "AIMIP_SITE_CONFIG=$PREFIX/site.json" "AIMIP_EXTRA_RO_BINDS=$EXTRA_RO" "AIMIP_DATA_MODE=$DATA_MODE" "AIMIP_CHAT_LOG_DIR=$RUN_ROOT/chat-logs" "HOME=/tmp" "HF_HOME=$DATA/.hf" "OMP_NUM_THREADS=$OMP_SAFE" ${KEYENV[@]+"${KEYENV[@]}"} ${DOCENV[@]+"${DOCENV[@]}"})
 if [ "${1:-}" = "exec-train" ]; then  # the training job only: per-run /tmp TMPDIR and the allocation's ids/devices (commas become ';')
   ENVS+=("TMPDIR=/tmp")
   for v in CUDA_VISIBLE_DEVICES SLURM_JOB_ID SLURM_ARRAY_JOB_ID SLURM_ARRAY_TASK_ID SLURM_ARRAY_TASK_COUNT SLURM_JOB_NUM_NODES SLURM_GPUS_ON_NODE; do

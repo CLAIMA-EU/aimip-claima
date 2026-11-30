@@ -309,9 +309,17 @@ def render_plan_card(plan: ResolvedPlan, *, is_tty: bool = False) -> str:
                 + "]"
             )
         elif res.get("walltime_capped"):
-            res_line += (
-                f" [CAPPED from {res.get('walltime_uncapped')}: job may stop before end; continue from restart.nc]"
-            )
+            gpu_fac = max(1, int(res.get("walltime_gpu_factor") or 1))
+            base_unc_s = _hms_seconds(str(res.get("walltime_uncapped") or "")) // gpu_fac
+            cap_s = _hms_seconds(str(res.get("time") or ""))
+            if base_unc_s > cap_s:
+                res_line += (
+                    f" [CAPPED from {res.get('walltime_uncapped')}: job may stop before end; continue from restart.nc]"
+                )
+            else:
+                res_line += (
+                    f" [{gpu_fac}x unmeasured-GPU buffer capped at {res.get('time')} from {res.get('walltime_uncapped')}]"
+                )
     else:
         res_line = (
             f"local execution (~{res.get('gpu_hours_estimate', 0):.3f} GPU-h, est. {res.get('time')}; basis: {basis})"

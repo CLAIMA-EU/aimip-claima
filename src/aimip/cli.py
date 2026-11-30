@@ -422,6 +422,7 @@ def _cmd_cite(args: argparse.Namespace) -> int:
 
 
 def _cmd_plan(args: argparse.Namespace) -> int:
+    from .runner import format_unmeasured_gpu_walltime_note
     from .services import plan as svc_plan, render_plan_card
 
     spec = _spec_from_cli_args(args)
@@ -434,6 +435,26 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     )
     if args.json:
         return _emit_json_ok(resolved.to_dict())
+    res_meta = resolved.resources
+    if (
+        res_meta.get("scheduler") == "slurm"
+        and resolved.spec.mode != "local"
+        and not resolved.spec.resources.get("time")
+        and int(res_meta.get("walltime_gpu_factor") or 1) > 1
+    ):
+        from .services.cards import _hms_seconds
+
+        gpu_fac = max(1, int(res_meta.get("walltime_gpu_factor") or 1))
+        base_unc_s = _hms_seconds(str(res_meta.get("walltime_uncapped") or "")) // gpu_fac
+        cap_s = _hms_seconds(str(res_meta.get("time") or ""))
+        print(
+            format_unmeasured_gpu_walltime_note(
+                str(res_meta.get("walltime_gpu_label") or "unmeasured"),
+                str(res_meta.get("time") or ""),
+                capped_by_multiplier=bool(res_meta.get("walltime_capped") and base_unc_s <= cap_s),
+            ),
+            file=sys.stderr,
+        )
     print(render_plan_card(resolved, is_tty=sys.stdout.isatty()))
     return 0
 
@@ -736,12 +757,14 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
     mode = _resolve_mode(args)
     spec = _spec_from_cli_args(args)
     auto_fetch = not bool(getattr(args, "no_fetch", False))
+    replace_flag = bool(getattr(args, "replace", False))
 
     if getattr(args, "approve", False):
         tty_path = os.environ.get("AIMIP_TTY_PATH") or "/dev/tty"
         attempt = execute_tty_plan_flow(
             spec,
             allow_fetch=auto_fetch,
+            replace=replace_flag,
             tty_path=tty_path,
             registry_path=args.registry,
             playground_dir=args.playground,
@@ -768,6 +791,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
     prepared = svc_prepare(
         spec,
         allow_fetch=auto_fetch,
+        replace=replace_flag,
         execute_local=(mode == "local" and not args.print_sbatch_path),
         registry_path=args.registry,
         playground_dir=args.playground,
@@ -981,6 +1005,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(f"Digest:        {st['short_digest']}")
     if "spin_members_completed" in st:
         print(f"Spin members:  {st['spin_members_completed']}/{st['members']} completed")
+    if isinstance(st.get("progress"), dict) and st["progress"].get("summary"):
+        print(f"Progress:      {st['progress']['summary']}")
     print(f"Mode:          {st['mode']}")
     print(
         f"SLURM job ID:  {st['slurm_job_id'] or 'none'} "
@@ -1222,6 +1248,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         search_dirs=args.search_dirs or (),
         force_rebuild=args.force_rebuild,
         accept_derived=args.accept_derived,
+        progress_stream=None if (args.verify_only or args.write_lock) else sys.stderr,
     )
     if args.json:
         return _emit_json_ok(result)
@@ -1604,6 +1631,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-fetch",
         action="store_true",
         help="Forbid automatic fetch-on-first-use when model files are missing.",
+    )
+    p_run.add_argument(
+        "--replace",
+        action="store_true",
+        help="Replace a terminal run directory (completed, failed, timeout, cancelled) by moving it to <dir>.replaced-<timestamp>.",
     )
     run_mode = p_run.add_mutually_exclusive_group()
     run_mode.add_argument("--dry-run", action="store_true", help="Write config, sbatch, plan.json, and manifest only.")
