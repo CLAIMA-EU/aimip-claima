@@ -481,7 +481,9 @@ def _backend_python(plan: dict[str, Any]) -> str:
     opt_path = os.path.join(_CONTAINER_AIMIP_ROOT, key, "bin", "python")
     home = (os.environ.get("AIMIP_HOME") or "").strip()
     home_path = os.path.join(home, key, "bin", "python") if home else ""
-    if home_path and (os.access(home_path, os.X_OK) or not os.access(opt_path, os.X_OK)):
+    # Only a container launch may fall back to the image's /opt/aimip; a native install uses its own prefix only.
+    native = (os.environ.get("AIMIP_IMAGE_SHA") or "native") == "native"
+    if home_path and (native or os.access(home_path, os.X_OK) or not os.access(opt_path, os.X_OK)):
         path = home_path
     else:
         path = opt_path
