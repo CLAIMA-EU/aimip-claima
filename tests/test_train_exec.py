@@ -1503,14 +1503,18 @@ def test_backend_python_prefers_aimip_home_venv_and_falls_back_to_opt_aimip(
     opt_py.chmod(0o755)
     assert train_exec._backend_python(plan) == str(opt_py)
 
-    # 2b. Native launch (AIMIP_IMAGE_SHA=native or unset) never uses an unrelated /opt/aimip interpreter.
-    for native_sha in ("native", None):
+    # 2b. Without a valid image digest (native, unknown or unset) an unrelated /opt/aimip interpreter is never used.
+    for native_sha in ("native", "unknown", "", None):
         if native_sha is None:
             monkeypatch.delenv("AIMIP_IMAGE_SHA", raising=False)
         else:
             monkeypatch.setenv("AIMIP_IMAGE_SHA", native_sha)
         with pytest.raises(ConfigError, match=str(home_root / "venv-emu" / "bin" / "python")):
             train_exec._backend_python(plan)
+        monkeypatch.delenv("AIMIP_HOME")
+        with pytest.raises(ConfigError, match="AIMIP_HOME is not set"):
+            train_exec._backend_python(plan)
+        monkeypatch.setenv("AIMIP_HOME", str(home_root))
     monkeypatch.setenv("AIMIP_IMAGE_SHA", "0" * 64)
 
     # 3. Native mode: `AIMIP_HOME/venv-emu/bin/python` exists -> prefers `AIMIP_HOME` path over `/opt`.

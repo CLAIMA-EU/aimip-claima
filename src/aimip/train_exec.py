@@ -481,12 +481,17 @@ def _backend_python(plan: dict[str, Any]) -> str:
     opt_path = os.path.join(_CONTAINER_AIMIP_ROOT, key, "bin", "python")
     home = (os.environ.get("AIMIP_HOME") or "").strip()
     home_path = os.path.join(home, key, "bin", "python") if home else ""
-    # Only a container launch may fall back to the image's /opt/aimip; a native install uses its own prefix only.
-    native = (os.environ.get("AIMIP_IMAGE_SHA") or "native") == "native"
-    if home_path and (native or os.access(home_path, os.X_OK) or not os.access(opt_path, os.X_OK)):
+    # Only a container launch (the wrapper passes the verified image digest) may use the image's /opt/aimip;
+    # anything else uses its own prefix only.
+    sha = (os.environ.get("AIMIP_IMAGE_SHA") or "").strip()
+    in_container = re.fullmatch(r"[0-9a-f]{64}", sha) is not None
+    home_ok = bool(home_path) and os.access(home_path, os.X_OK)
+    if in_container and not home_ok and (os.access(opt_path, os.X_OK) or not home_path):
+        path = opt_path
+    elif home_path:
         path = home_path
     else:
-        path = opt_path
+        raise ConfigError(f"{plan['model']} requires the training environment {key}; AIMIP_HOME is not set.")
     if not os.access(path, os.X_OK):
         raise ConfigError(f"{plan['model']} requires the training environment {path}.")
     return path
