@@ -98,8 +98,10 @@ aimip train export ft-ace2-era5
 aimip run -m ace2-era5 --lora <run root>/ft-ace2-era5/export/<file>.tar --start 2001-01-01 --length 1y
 ```
 
-**Which models.** Every model passed the smoke test above on A100 except `camulator`, `spherical-dyffusion` and
-`samudra-om4`, which need a native installation and were checked against their authors' trainers there.
+**Which models.** The smoke test above has passed on A100 in the container for the ACE and SamudrACE models, the
+ArchesWeather models, `archesclimate-ssp`, `md-1.5` and `dlesym-v1.0`. `cbottle-3d`, `dlesym-v0-isccp` and `dlesym-aimip`
+need the authors' training code first (see below); their container check is still running. `camulator`,
+`spherical-dyffusion` and `samudra-om4` need a native installation.
 
 | models | training | LoRA |
 |---|---|---|
