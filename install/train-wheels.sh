@@ -13,6 +13,11 @@ case "$site" in
   *) echo "Unknown training site: $site" >&2; exit 2 ;;
 esac
 "$python" -c 'import sys, platform; sys.exit(0 if sys.platform=="linux" and platform.machine()=="x86_64" and sys.version_info[:2]==(3,12) else "Use CPython 3.12 on Linux x86_64 for the partner wheel build.")'
+# torch-harmonics is compiled below against the torch headers, which need C++17 (GCC 8 or newer; GCC 8 is tested).
+cxx=${CXX:-g++}
+command -v "$cxx" >/dev/null 2>&1 || { echo "No C++ compiler ($cxx) on PATH; load a GCC 8+ module (on LUMI for example: module load PrgEnv-gnu)." >&2; exit 2; }
+printf '#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 8\n#error GCC older than 8\n#endif\nint main(){return 0;}\n' | "$cxx" -std=c++17 -x c++ - -o /dev/null 2>/dev/null \
+  || { echo "$cxx cannot compile C++17 ($("$cxx" -dumpversion 2>/dev/null)); load a GCC 8+ module (on LUMI for example: module load PrgEnv-gnu) or set CXX." >&2; exit 2; }
 mkdir -p "$out"
 # System CPython 3.12 builds (for example Spack) may omit pip while shipping
 # venv/ensurepip. Create the temporary venv once and run all pip calls in it.

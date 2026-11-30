@@ -909,9 +909,9 @@ class EmuFamilyAdapter:
             )
             ensemble_strategy = "seeded_noise_members" if total_members > 1 else "single_member"
             ensemble_note = (
-                f"{total_members} stochastic latent-diffusion member(s) (250 reverse DDPM steps/month, seed={seed})."
+                f"{total_members} stochastic latent-diffusion member(s) (15 reverse DDPM steps/month, seed={seed})."
                 if total_members > 1
-                else f"Single latent-diffusion trajectory (250 reverse DDPM steps/month, seed={seed})."
+                else f"Single latent-diffusion trajectory (15 reverse DDPM steps/month, seed={seed})."
             )
             if spec.ic is not None:
                 ic_src = validate_visible_input_path(spec.ic, label="--ic")

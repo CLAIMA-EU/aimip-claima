@@ -342,7 +342,7 @@ def registry_entries(p: str) -> list[dict[str, Any]]:
         "default_n_ensemble_per_ic": 1,
         "notes": "Monthly Diffusion v0.9 at 1.5 deg (UMD, Hall & Molina 2026, arXiv:2604.13481; "
                  "kjhall01/monthly-diffusion@b077d3bc MIT, MD-1p5-latest.pth): stochastic latent-diffusion "
-                 "atmosphere emulator on 121 x 240 regular lat-lon (37 prognostic channels, 250 reverse DDPM "
+                 "atmosphere emulator on 121 x 240 regular lat-lon (37 prognostic channels, 15 reverse DDPM "
                  "steps/month, single monthly state per step with counts=1). Forced by AIMIP Phase 1 monthly "
                  "SST/SIC (Zenodo 17065758, CC-BY-4.0, 556 month-start-centred points 1978-10-01 .. 2025-01-01; "
                  "training 1985-2014, independent test 2015-2022; requires >= 10-year spin-up). Upstream publishes "

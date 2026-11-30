@@ -374,6 +374,10 @@ def backend_env(
     cb_sst = data / CBOTTLE_SST_REL_PATH
     cb_sst.parent.mkdir(parents=True, exist_ok=True)
     cb_sst.write_bytes(b"fake-amip-sst-nc")
+    cb_train_coarse = data / "train-references" / "cbottle-3d" / "source" / "scripts" / "train_coarse.py"
+    cb_train_coarse.parent.mkdir(parents=True, exist_ok=True)
+    cb_train_coarse.write_text("# fake pinned cBottle train_coarse.py\n", encoding="utf-8")
+    monkeypatch.setattr(cbottle, "CBOTTLE_TRAIN_COARSE_SHA256", sha256_path(cb_train_coarse))
 
     # 6. Samudra-OM4 (`samudra-om4`) mock checkpoint (no external trainer dependency).
     sam_dir = data / "models" / "samudra-om4"
@@ -4221,3 +4225,173 @@ def test_normal_training_does_not_inherit_parity_determinism_slowdowns() -> None
     )
     assert "compile=False" not in ac_ov
     assert "cluster.cpus=8" in ac_ov
+
+
+def test_plan_extra_fails_early_when_pinned_author_sources_missing(
+    backend_env: dict[str, Any],
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`train smoke new` / `train new` for `cbottle-3d`, `dlesym-v0-isccp`, and `dlesym-aimip` fail on the login node when pinned author sources are missing, while `dlesym-v1.0` needs none."""
+    import shutil
+    import yaml
+    from aimip.train_backends import dlesym
+
+    for var in ("AIMIP_CBOTTLE_CODE", "AIMIP_CBOTTLE_TRAIN_COARSE", "AIMIP_DLESYM_CODE", "AIMIP_DLESYM_CONFIG"):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. `cbottle-3d`: removing staged `train-references/cbottle-3d` stops both `smoke=True` and `smoke=False` up front.
+    shutil.rmtree(backend_env["data"] / "train-references" / "cbottle-3d")
+    expected_cb = "cbottle-3d needs the authors' training code: run `aimip train parity cbottle-3d --fetch-reference` first"
+    with pytest.raises(ConfigError) as exc_cb_smoke:
+        _build_smoke_plan(backend_env, "cbottle-3d", "cb-no-ref-smoke")
+    assert expected_cb in str(exc_cb_smoke.value)
+
+    tr_dir = backend_env["runs"] / "early-real-tr"
+    va_dir = backend_env["runs"] / "early-real-va"
+    tr_dir.mkdir(parents=True, exist_ok=True)
+    va_dir.mkdir(parents=True, exist_ok=True)
+    (tr_dir / "a.nc").write_bytes(b"x")
+    (va_dir / "b.nc").write_bytes(b"y")
+    fake_tr = {"kind": "user", "path": str(tr_dir), "file_pattern": "*.nc", "engine": "netcdf4", "subset": None, "listing": [{"name": "a.nc", "size": 1}]}
+    fake_va = {"kind": "user", "path": str(va_dir), "file_pattern": "*.nc", "engine": "netcdf4", "subset": None, "listing": [{"name": "b.nc", "size": 1}]}
+    with pytest.raises(ConfigError) as exc_cb_new:
+        build_train_plan(
+            model="cbottle-3d",
+            run_dir=str(backend_env["runs"] / "cb-no-ref-new"),
+            site=backend_env["site"],
+            site_path=backend_env["site_path"],
+            data=fake_tr,
+            valid=fake_va,
+            smoke=False,
+            registry_path=backend_env["registry_path"],
+            playground_dir=str(backend_env["home"]),
+            data_dir=str(backend_env["data"]),
+        )
+    assert expected_cb in str(exc_cb_new.value)
+
+    # 2. Stage synthetic DLESyM v0 (`dlesym-v0-isccp`, `dlesym-aimip`) and v1 (`dlesym-v1.0`) packages in registry.
+    data = backend_env["data"]
+    v0_pkg = data / "models" / "dlesym-v0-isccp"
+    v0_pkg.mkdir(parents=True, exist_ok=True)
+    v0_atmos = v0_pkg / "atmos_model_0.mdlus"
+    v0_ocean = v0_pkg / "ocean_model_0.mdlus"
+    v0_atmos.write_bytes(b"fake-v0-atmos")
+    v0_ocean.write_bytes(b"fake-v0-ocean")
+    v0_cfg = {
+        "io": {
+            "atmos_variables": ["z500", "t2m0"],
+            "atmos_coupling_variables": ["sst"],
+            "atmos_constants": ["lsm"],
+            "ocean_constants": [],
+        },
+        "models": {"atmos_model_checkpoints": ["atmos_model_0.mdlus"], "ocean_model_checkpoints": ["ocean_model_0.mdlus"]},
+    }
+    (v0_pkg / "config.yaml").write_text(yaml.safe_dump(v0_cfg), encoding="utf-8")
+    for cname in ("hpx_lat", "hpx_lon", "lsm"):
+        (v0_pkg / f"{cname}.npy").write_bytes(b"npy")
+
+    v1_pkg = data / "models" / "dlesym-v1.0"
+    (v1_pkg / "checkpoints" / "v1.0" / "atmos").mkdir(parents=True, exist_ok=True)
+    (v1_pkg / "checkpoints" / "v1.0" / "ocean").mkdir(parents=True, exist_ok=True)
+    v1_atmos = v1_pkg / "checkpoints" / "v1.0" / "atmos" / "atmos_model_0.mdlus"
+    v1_ocean = v1_pkg / "checkpoints" / "v1.0" / "ocean" / "ocean_model_0.mdlus"
+    v1_atmos.write_bytes(b"fake-v1-atmos")
+    v1_ocean.write_bytes(b"fake-v1-ocean")
+    v1_cfg = {
+        "io": {
+            "atmos_variables": ["z500", "t2m"],
+            "atmos_coupling_variables": ["sst"],
+            "atmos_constants": ["lsm"],
+            "ocean_constants": [],
+        },
+        "models": {"atmos_model_checkpoints": ["atmos_model_0.mdlus"], "ocean_model_checkpoints": ["ocean_model_0.mdlus"]},
+    }
+    (v1_pkg / "config.yaml").write_text("schema: v1\n", encoding="utf-8")
+    (v1_pkg / "checkpoints" / "v1.0" / "config.yaml").write_text(yaml.safe_dump(v1_cfg), encoding="utf-8")
+    for cname in ("hpx_lat", "hpx_lon", "lsm"):
+        (v1_pkg / f"{cname}.npy").write_bytes(b"npy")
+
+    reg_doc = json.loads(pathlib.Path(backend_env["registry_path"]).read_text(encoding="utf-8"))
+    for m_name, ck_p in (
+        ("dlesym-v0-isccp", v0_atmos),
+        ("dlesym-aimip", v0_atmos),
+        ("dlesym-v1.0", v1_atmos),
+    ):
+        reg_doc["models"].append(
+            {
+                "name": m_name,
+                "family": "e2s-dlesym",
+                "fme_module": "aimip.emu_job",
+                "calendar": "proleptic_gregorian",
+                "checkpoint": str(ck_p),
+                "checkpoint_sha256": sha256_path(ck_p),
+                "ic_files": [],
+                "forcing_sets": [{"name": "aimip", "dir": str(data), "window": ["1979-01-01T00:00:00", "2014-12-31T18:00:00"]}],
+                "timestep_hours": 6,
+                "stochastic": False,
+                "default_n_ensemble_per_ic": 1,
+                "notes": "",
+            }
+        )
+    pathlib.Path(backend_env["registry_path"]).write_text(json.dumps(reg_doc, indent=2), encoding="utf-8")
+
+    # `dlesym-v1.0` uses the self-contained v1 loop and needs no `--fetch-reference`.
+    plan_v1 = _build_smoke_plan(backend_env, "dlesym-v1.0", "dlesym-v1-ok")
+    assert plan_v1["backend"] == "e2s-dlesym"
+
+    # Both `dlesym-v0-isccp` and `dlesym-aimip` fail early on missing reference tree (both smoke and non-smoke).
+    for m_name in ("dlesym-v0-isccp", "dlesym-aimip"):
+        expected_dl = f"{m_name} needs the authors' training code: run `aimip train parity {m_name} --fetch-reference` first"
+        with pytest.raises(ConfigError) as exc_dl_smoke:
+            _build_smoke_plan(backend_env, m_name, f"{m_name}-no-ref-smoke")
+        assert expected_dl in str(exc_dl_smoke.value)
+        with pytest.raises(ConfigError) as exc_dl_new:
+            build_train_plan(
+                model=m_name,
+                run_dir=str(backend_env["runs"] / f"{m_name}-no-ref-new"),
+                site=backend_env["site"],
+                site_path=backend_env["site_path"],
+                data=fake_tr,
+                valid=fake_va,
+                smoke=False,
+                registry_path=backend_env["registry_path"],
+                playground_dir=str(backend_env["home"]),
+                data_dir=str(data),
+            )
+        assert expected_dl in str(exc_dl_new.value)
+
+    # LFS-pointer-only `config.yaml` (without fetched LFS YAML) still fails early; once verified LFS config is staged, plan succeeds.
+    dl_src_dir = data / "train-references" / "dlesym-v0-isccp" / "source"
+    (dl_src_dir / "scripts").mkdir(parents=True)
+    (dl_src_dir / "scripts" / "train.py").write_text("# train\n", encoding="utf-8")
+    (dl_src_dir / "training" / "dlwp" / "trainer").mkdir(parents=True)
+    (dl_src_dir / "training" / "dlwp" / "trainer" / "trainer.py").write_text("# trainer\n", encoding="utf-8")
+    ptr_cfg = dl_src_dir / "models" / "dlwp" / ".hydra" / "config.yaml"
+    ptr_cfg.parent.mkdir(parents=True)
+    ptr_cfg.write_text("version https://git-lfs.github.com/spec/v1\noid sha256:00\nsize 10\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="dlesym-v0-isccp needs the authors' training code"):
+        _build_smoke_plan(backend_env, "dlesym-v0-isccp", "dlesym-lfs-ptr-only")
+
+    lfs_yaml = yaml.safe_dump(
+        {
+            "learning_rate": 2e-4,
+            "batch_size": 14,
+            "trainer": {
+                "max_epochs": 100,
+                "max_norm": 0.25,
+                "amp_mode": "fp16",
+                "criterion": {"weights": [1.5054, 0.4683]},
+                "lr_scheduler": {"eta_min": 1e-6},
+            },
+        }
+    )
+    lfs_cfg = data / "train-references" / "dlesym-v0-isccp" / "lfs" / "models" / "dlwp" / ".hydra" / "config.yaml"
+    lfs_cfg.parent.mkdir(parents=True)
+    lfs_cfg.write_text(lfs_yaml, encoding="utf-8")
+    monkeypatch.setattr(dlesym, "DLESYM_ATMOS_CONFIG_SHA256", sha256_path(lfs_cfg))
+
+    for m_name in ("dlesym-v0-isccp", "dlesym-aimip"):
+        plan_v0 = _build_smoke_plan(backend_env, m_name, f"{m_name}-with-ref-ok")
+        assert plan_v0["backend_extra"]["dlesym_code_dir"] == str(dl_src_dir)
+        assert plan_v0["backend_extra"]["dlesym_config_path"] == str(lfs_cfg)

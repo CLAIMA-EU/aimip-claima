@@ -143,6 +143,15 @@ class SlurmOptions:
     time: str | None = None
     job_name: str | None = None
     scheduler: str = "slurm"
+    qos: str = ""
+    constraint: str = ""
+    hint: str = "nomultithread"
+
+    def __post_init__(self) -> None:
+        for attr in ("account", "gres", "mem", "qos", "constraint", "hint"):
+            val = getattr(self, attr)
+            if isinstance(val, str) and val.strip().lower() == "none":
+                object.__setattr__(self, attr, "")
 
     def validate(self) -> SlurmOptions:
         """Validate all fields against shell and SLURM token allowlists."""
@@ -170,11 +179,20 @@ class SlurmOptions:
 
             if self.gres:
                 validate_slurm_token(self.gres, "SLURM --gres")
+            if self.qos:
+                validate_slurm_token(self.qos, "SLURM --qos")
+            if self.constraint:
+                validate_slurm_token(self.constraint, "SLURM --constraint")
+            if self.hint not in ("", "nomultithread"):
+                raise ValidationError(
+                    f"Invalid SLURM --hint {self.hint!r}: expected 'nomultithread' or 'none'."
+                )
 
             validate_int_range(
                 self.cpus_per_task, "SLURM --cpus-per-task", min_value=1, max_value=256
             )
-            validate_slurm_mem(self.mem)
+            if self.mem:
+                validate_slurm_mem(self.mem)
 
         if self.time is not None:
             validate_slurm_time(self.time)
@@ -192,6 +210,9 @@ class SlurmOptions:
         gres: str | None = None,
         cpus_per_task: int | None = None,
         mem: str | None = None,
+        qos: str | None = None,
+        constraint: str | None = None,
+        hint: str | None = None,
         time: str | None = None,
         job_name: str | None = None,
     ) -> SlurmOptions:
@@ -209,10 +230,13 @@ class SlurmOptions:
             cpus_per_task=(
                 cpus_per_task if cpus_per_task is not None else site.cpus_per_task
             ),
-            mem=mem if mem is not None else site.mem,
+            mem=mem.strip() if mem is not None else site.mem,
             time=time,
             job_name=job_name,
             scheduler=site.scheduler,
+            qos=qos.strip() if qos is not None else site.qos,
+            constraint=constraint.strip() if constraint is not None else site.constraint,
+            hint=hint.strip() if hint is not None else site.hint,
         ).validate()
 
 
@@ -625,13 +649,19 @@ def render_sbatch_script(
         lines.append(f"#SBATCH --partition={opts.partition}")
         if opts.account:
             lines.append(f"#SBATCH --account={opts.account}")
+        if opts.qos:
+            lines.append(f"#SBATCH --qos={opts.qos}")
+        if opts.constraint:
+            lines.append(f"#SBATCH --constraint={opts.constraint}")
         if opts.gres:
             lines.append(f"#SBATCH --gres={opts.gres}")
         lines.append(f"#SBATCH --cpus-per-task={opts.cpus_per_task}")
-        # --cpus-per-task counts physical cores: without the hint Slurm on SMT nodes (Levante: 128 cores, 256
-        # threads) hands out half as many cores with two threads each. Harmless where there is no SMT.
-        lines.append("#SBATCH --hint=nomultithread")
-        lines.append(f"#SBATCH --mem={opts.mem}")
+        if opts.hint:
+            # --cpus-per-task counts physical cores: without the hint Slurm on SMT nodes (Levante: 128 cores, 256
+            # threads) hands out half as many cores with two threads each. Harmless where there is no SMT.
+            lines.append(f"#SBATCH --hint={opts.hint}")
+        if opts.mem:
+            lines.append(f"#SBATCH --mem={opts.mem}")
         lines.append(f"#SBATCH --time={walltime}")
         lines.append(f"#SBATCH --output={validated_out}/slurm-%j.out")
         lines.append(f"#SBATCH --error={validated_out}/slurm-%j.err")
@@ -2045,6 +2075,9 @@ def prepare_run(
             "gres": effective_slurm.gres,
             "cpus_per_task": effective_slurm.cpus_per_task,
             "mem": effective_slurm.mem,
+            **({"qos": effective_slurm.qos} if effective_slurm.qos else {}),
+            **({"constraint": effective_slurm.constraint} if effective_slurm.constraint else {}),
+            **({"hint": effective_slurm.hint} if effective_slurm.hint != "nomultithread" else {}),
             "time": effective_slurm.time or default_walltime,
             "unclamped_estimated_time": unclamped_walltime,
             "walltime_capped": walltime_capped,
@@ -2215,6 +2248,73 @@ def _activate_and_verify_fme_runtime(
         )
 
     return imported_version, active_overlay_dir, inserted_sys_path
+
+
+def _parse_torch_cuda_tag(raw: str) -> str:
+    m_plus = re.search(r"\+cu(\d+)(\d)\b", raw or "")
+    if m_plus:
+        return f"{int(m_plus.group(1))}.{int(m_plus.group(2))}"
+    m_ver = re.match(r"^\s*(\d+)\.(\d+)\s*$", raw or "")
+    if m_ver:
+        return f"{int(m_ver.group(1))}.{int(m_ver.group(2))}"
+    return ""
+
+
+def _default_torch_cuda_version() -> str:
+    try:
+        import torch
+
+        ver = str(getattr(torch, "__version__", "") or "")
+        if "+cpu" in ver:
+            return ""
+        m_plus = re.search(r"\+cu(\d+)(\d)\b", ver)
+        if m_plus:
+            return f"{int(m_plus.group(1))}.{int(m_plus.group(2))}"
+        cu_attr = str(getattr(getattr(torch, "version", None), "cuda", "") or "").strip()
+        return _parse_torch_cuda_tag(cu_attr)
+    except Exception:
+        return ""
+
+
+def _query_host_driver_cuda_version() -> tuple[int, int] | None:
+    if os.environ.get("CUDA_VISIBLE_DEVICES") in ("", "-1", "none", "void"):
+        return None
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        proc = subprocess.run([smi], capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    m_drv = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", proc.stdout or "")
+    if not m_drv:
+        return None
+    return int(m_drv.group(1)), int(m_drv.group(2))
+
+
+def check_host_cuda_driver_for_torch(
+    torch_cuda_version: str | None = None,
+    *,
+    model_name: str = "",
+) -> None:
+    """Fail fast with one clear sentence when the host NVIDIA driver is older than PyTorch's CUDA runtime."""
+    req_str = (torch_cuda_version if torch_cuda_version is not None else _default_torch_cuda_version()).strip()
+    m_req = re.match(r"^(\d+)\.(\d+)", req_str)
+    if not m_req:
+        return
+    req_ver = (int(m_req.group(1)), int(m_req.group(2)))
+    drv_ver = _query_host_driver_cuda_version()
+    if drv_ver is None:
+        return
+    if drv_ver < req_ver:
+        target = f" for {model_name!r}" if model_name else ""
+        raise ConfigError(
+            f"Host NVIDIA driver supports CUDA {drv_ver[0]}.{drv_ver[1]} only, "
+            f"but the installed PyTorch runtime{target} requires CUDA {req_ver[0]}.{req_ver[1]}+ "
+            "(upgrade the node's NVIDIA driver, or use native mode with a matching AIMIP_TORCH_INDEX; see docs/installation.md)."
+        )
 
 
 def exec_fme(out_dir: str) -> dict[str, Any]:
@@ -2424,6 +2524,10 @@ def exec_fme(out_dir: str) -> dict[str, Any]:
     _write_json_atomic(manifest_path, manifest)
 
     try:
+        check_host_cuda_driver_for_torch(
+            _default_torch_cuda_version(),
+            model_name=model_name,
+        )
         imported_fme_version, active_overlay_dir, inserted_overlay = (
             _activate_and_verify_fme_runtime(
                 expected_fme_version,

@@ -112,15 +112,44 @@ grep -q SYNTHETIC_SECRET_123 "$FAKE_LOG.argv" && bad "key in argv (chat)" || ok 
 grep -q "^APPTAINERENV_GEMINI_API_KEY=SYNTHETIC_SECRET_123" "$FAKE_LOG.env" && ok "chat gets the key via APPTAINERENV_" || bad "chat did not get the key"
 # Empty arrays under set -u (bash 3.2)
 "$P/bin/aimip" --version >/dev/null 2>&1 && ok "--version with no arrays filled" || bad "--version failed under $BASH_VERSION"
-# --unsquash only when the installer wrote UNSQUASH=1 (its default on aarch64 hosts)
+# --unsquash only on GPU calls when the installer wrote UNSQUASH=1 (its default on aarch64 hosts), or when APPTAINER_UNSQUASH=1
 "$P/bin/aimip" models >/dev/null 2>&1
 grep -qx -- "--unsquash" "$FAKE_LOG.argv" && bad "--unsquash passed without UNSQUASH=1" || ok "no --unsquash unless UNSQUASH=1"
 sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
     -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#1#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-unsq"
 chmod +x "$P/bin/aimip-unsq"; rm -f "$FAKE_LOG.argv"
 "$P/bin/aimip-unsq" models >/dev/null 2>&1
+grep -qx -- "--unsquash" "$FAKE_LOG.argv" && bad "UNSQUASH=1 passed --unsquash on CPU models call" || ok "UNSQUASH=1 skips --unsquash on CPU metadata calls"
+rm -f "$FAKE_LOG.argv"
+"$P/bin/aimip-unsq" exec-fme "$W/runs/r1" >/dev/null 2>&1
 [ "$(sed -n 2p "$FAKE_LOG.argv" 2>/dev/null)" = exec ] && [ "$(sed -n 3p "$FAKE_LOG.argv" 2>/dev/null)" = --unsquash ] \
-  && ok "UNSQUASH=1 runs the image with exec --unsquash" || bad "UNSQUASH=1 did not pass --unsquash after exec"
+  && ok "UNSQUASH=1 runs exec-fme with exec --unsquash" || bad "UNSQUASH=1 did not pass --unsquash on exec-fme"
+rm -f "$FAKE_LOG.argv"
+"$P/bin/aimip-unsq" run ace2-era5 --local >/dev/null 2>&1
+[ "$(sed -n 2p "$FAKE_LOG.argv" 2>/dev/null)" = exec ] && [ "$(sed -n 3p "$FAKE_LOG.argv" 2>/dev/null)" = --unsquash ] \
+  && ok "UNSQUASH=1 runs run --local with exec --unsquash" || bad "UNSQUASH=1 did not pass --unsquash on run --local"
+rm -f "$FAKE_LOG.argv"
+"$P/bin/aimip-unsq" train parity ace2-era5 >/dev/null 2>&1
+[ "$(sed -n 2p "$FAKE_LOG.argv" 2>/dev/null)" = exec ] && [ "$(sed -n 3p "$FAKE_LOG.argv" 2>/dev/null)" = --unsquash ] \
+  && ok "UNSQUASH=1 runs GPU train parity with exec --unsquash" || bad "UNSQUASH=1 did not pass --unsquash on GPU train parity"
+rm -f "$FAKE_LOG.argv"
+"$P/bin/aimip-unsq" train parity --gpus 1 --updates 5 ace2-era5 >/dev/null 2>&1
+[ "$(sed -n 2p "$FAKE_LOG.argv" 2>/dev/null)" = exec ] && [ "$(sed -n 3p "$FAKE_LOG.argv" 2>/dev/null)" = --unsquash ] \
+  && ok "UNSQUASH=1 runs GPU train parity (options before model) with exec --unsquash" || bad "UNSQUASH=1 missed --unsquash on train parity with leading options"
+for par_fast in "--help" "--list" "ace2-era5 --plan-only" "ace2-era5 --fetch-reference" ""; do
+  rm -f "$FAKE_LOG.argv"
+  # shellcheck disable=SC2086
+  "$P/bin/aimip-unsq" train parity $par_fast >/dev/null 2>&1
+  if grep -qx -- "--unsquash" "$FAKE_LOG.argv"; then
+    bad "UNSQUASH=1 passed --unsquash on fast-path 'train parity $par_fast'"
+  else
+    ok "UNSQUASH=1 skips --unsquash on fast-path 'train parity ${par_fast:-<no-args>}'"
+  fi
+done
+rm -f "$FAKE_LOG.argv"
+APPTAINER_UNSQUASH=1 "$P/bin/aimip" models >/dev/null 2>&1
+[ "$(sed -n 2p "$FAKE_LOG.argv" 2>/dev/null)" = exec ] && [ "$(sed -n 3p "$FAKE_LOG.argv" 2>/dev/null)" = --unsquash ] \
+  && ok "APPTAINER_UNSQUASH=1 forces --unsquash" || bad "APPTAINER_UNSQUASH=1 did not force --unsquash"
 # Apptainer --env values must never contain commas (apptainer splits --env KEY=VAL on commas)
 mkdir -p "$W/docbin"
 for ucmd in id mkdir head tr cut dirname ls awk sed sha256sum shasum; do
@@ -241,7 +270,13 @@ GEMINI_API_KEY=SYNTHETIC_SECRET_123 "$P/bin/aimip" container-cmd models 2>&1 | g
 rm -f "$FAKE_LOG.argv"; "$P/bin/aimip" container-shell </dev/null >/dev/null 2>&1
 [ "$(sed -n 2p "$FAKE_LOG.argv" 2>/dev/null)" = shell ] && grep -qx -- "$P/img.sif" "$FAKE_LOG.argv" && grep -qx -- "$P/data:$P/data:rw" "$FAKE_LOG.argv" && ok "container-shell opens a shell in the image with writable data mount" || bad "container-shell argv: $(tr '\n' ' ' < "$FAKE_LOG.argv" 2>/dev/null)"
 "$P/bin/aimip" container-shell extra >/dev/null 2>&1 && bad "container-shell accepted arguments" || ok "container-shell takes no arguments"
-# exec-train binds per-run <rundir>/tmp (0700) to /tmp and sets TMPDIR=/tmp; non-train commands do not
+# exec-train binds per-run <rundir>/tmp (0700) to /tmp and passes TMPDIR=/tmp, AIMIP_HOME=<prefix>, AIMIP_IMAGE_SHA=<64 hex>; non-train commands do not bind /tmp
+EXP_IMG_SHA=$(tr -d '[:space:]' < "$P/image.sha256")
+if [ "${#EXP_IMG_SHA}" = 64 ] && case "$EXP_IMG_SHA" in *[!0-9a-f]*) false;; *) true;; esac; then
+  ok "image.sha256 holds 64 lowercase hex digest"
+else
+  bad "image.sha256 invalid digest '$EXP_IMG_SHA'"
+fi
 mkdir -p "$W/runs/r_train_tmp"
 rm -f "$FAKE_LOG.argv"
 "$P/bin/aimip" exec-train "$W/runs/r_train_tmp/" >/dev/null 2>&1
@@ -251,6 +286,14 @@ awk -v want="$W/runs/r_train_tmp/tmp:/tmp:rw" 'BEGIN {rc=1} prev=="-B" && $0==wa
   && ok "exec-train (apptainer) binds <rundir>/tmp:/tmp:rw" || bad "exec-train (apptainer) missing -B <rundir>/tmp:/tmp:rw"
 awk 'BEGIN {rc=1} prev=="--env" && $0=="TMPDIR=/tmp" {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
   && ok "exec-train (apptainer) sets TMPDIR=/tmp" || bad "exec-train (apptainer) missing --env TMPDIR=/tmp"
+awk -v want="AIMIP_HOME=$P" 'BEGIN {rc=1} prev=="--env" && $0==want {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
+  && ok "exec-train (apptainer) sets AIMIP_HOME=<prefix>" || bad "exec-train (apptainer) missing --env AIMIP_HOME=$P"
+GOT_IMG_SHA=$(awk 'prev=="--env" && index($0,"AIMIP_IMAGE_SHA=")==1 {print substr($0,17); exit} {prev=$0}' "$FAKE_LOG.argv")
+if [ "${#GOT_IMG_SHA}" = 64 ] && case "$GOT_IMG_SHA" in *[!0-9a-f]*) false;; *) true;; esac && [ "$GOT_IMG_SHA" = "$EXP_IMG_SHA" ]; then
+  ok "exec-train (apptainer) sets AIMIP_IMAGE_SHA=<64 hex> matching image.sha256"
+else
+  bad "exec-train (apptainer) AIMIP_IMAGE_SHA='$GOT_IMG_SHA' expected '$EXP_IMG_SHA'"
+fi
 mkdir -p "$W/runs/r_train_tmplink" "$W/victim_tmp"
 ln -s "$W/victim_tmp" "$W/runs/r_train_tmplink/tmp"
 rm -f "$FAKE_LOG.argv"
@@ -275,6 +318,10 @@ awk -v want="$W/runs/r_train_tmp/tmp:/tmp:rw" 'BEGIN {rc=1} prev=="-v" && $0==wa
   && ok "exec-train (docker) binds -v <rundir>/tmp:/tmp:rw" || bad "exec-train (docker) missing -v <rundir>/tmp:/tmp:rw"
 awk 'BEGIN {rc=1} prev=="-e" && $0=="TMPDIR=/tmp" {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
   && ok "exec-train (docker) sets -e TMPDIR=/tmp" || bad "exec-train (docker) missing -e TMPDIR=/tmp"
+awk -v want="AIMIP_HOME=$P" 'BEGIN {rc=1} prev=="-e" && $0==want {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
+  && ok "exec-train (docker) sets -e AIMIP_HOME=<prefix>" || bad "exec-train (docker) missing -e AIMIP_HOME=$P"
+awk -v want="AIMIP_IMAGE_SHA=$EXP_IMG_SHA" 'BEGIN {rc=1} prev=="-e" && $0==want {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
+  && ok "exec-train (docker) sets -e AIMIP_IMAGE_SHA=<64 hex> matching image.sha256" || bad "exec-train (docker) missing -e AIMIP_IMAGE_SHA=$EXP_IMG_SHA"
 for nt_label in exec-fme models train-status; do
   rm -f "$FAKE_LOG.argv"
   case "$nt_label" in
@@ -288,6 +335,111 @@ for nt_label in exec-fme models train-status; do
     ok "$nt_label does not bind /tmp or set TMPDIR=/tmp"
   fi
 done
+# train parity <model> --fetch-reference mounts $DATA rw (and only that form); all other train forms mount $DATA ro
+rm -f "$FAKE_LOG.argv"
+"$P/bin/aimip" train parity cbottle-3d --fetch-reference >/dev/null 2>&1
+if grep -qx "$P/data:$P/data:rw" "$FAKE_LOG.argv" && ! grep -qx "$P/data:$P/data:ro" "$FAKE_LOG.argv" && grep -qx "AIMIP_DATA_MODE=rw" "$FAKE_LOG.argv"; then
+  ok "train parity <model> --fetch-reference (apptainer) mounts data :rw"
+else
+  bad "train parity <model> --fetch-reference (apptainer) did not mount data :rw exclusively"
+fi
+rm -f "$FAKE_LOG.argv"
+FAKE_DOCKER_SHA="$P/image.sha256" "$P/bin/aimip-docker" train parity cbottle-3d --fetch-reference >/dev/null 2>&1
+if grep -qx "$P/data:$P/data:rw" "$FAKE_LOG.argv" && ! grep -qx "$P/data:$P/data:ro" "$FAKE_LOG.argv" && grep -qx "AIMIP_DATA_MODE=rw" "$FAKE_LOG.argv"; then
+  ok "train parity <model> --fetch-reference (docker) mounts data :rw"
+else
+  bad "train parity <model> --fetch-reference (docker) did not mount data :rw exclusively"
+fi
+for ro_train in "parity cbottle-3d" "parity --list" "parity cbottle-3d --plan-only" "parity --fetch-reference" "smoke new cbottle-3d --out $W/runs/r_ro_smk" "status $W/runs/r_train_tmp"; do
+  rm -f "$FAKE_LOG.argv"
+  # shellcheck disable=SC2086
+  "$P/bin/aimip" train $ro_train >/dev/null 2>&1
+  if grep -qx "$P/data:$P/data:ro" "$FAKE_LOG.argv" && ! grep -qx "$P/data:$P/data:rw" "$FAKE_LOG.argv" && grep -qx "AIMIP_DATA_MODE=ro" "$FAKE_LOG.argv"; then
+    ok "train $ro_train keeps data :ro"
+  else
+    bad "train $ro_train mounted data :rw"
+  fi
+done
+# setgid 2775 HPC project parent above $RUN_ROOT is refused by default, accepted only with ALLOW_GROUP_PARENTS=1, while 2775 inside $RUN_ROOT and plain 0775 parent stay refused
+mkdir -p "$W/gpfs_proj/alice/runs" "$W/plain_0775/alice/runs"
+chgrp "$(id -gn)" "$W/gpfs_proj" 2>/dev/null || true
+chmod 2775 "$W/gpfs_proj"; chmod 0755 "$W/gpfs_proj/alice" "$W/gpfs_proj/alice/runs"
+chmod 0775 "$W/plain_0775"; chmod 0755 "$W/plain_0775/alice" "$W/plain_0775/alice/runs"
+sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/gpfs_proj/alice/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#0#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-mn5-def"
+chmod +x "$P/bin/aimip-mn5-def"
+sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/gpfs_proj/alice/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#1#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-mn5"
+chmod +x "$P/bin/aimip-mn5"
+mkjob "$W/gpfs_proj/alice/runs/r_mn5" '#!/bin/bash' '# aimip-generated v1' "\"$P/bin/aimip\" exec-fme \"$W/gpfs_proj/alice/runs/r_mn5\""
+chmod go-w "$W/gpfs_proj/alice/runs/r_mn5" "$W/gpfs_proj/alice/runs/r_mn5/job.sbatch"
+mn5_def_err=$("$P/bin/aimip-mn5-def" submit "$W/gpfs_proj/alice/runs/r_mn5" 2>&1); mn5_def_rc=$?
+if [ $mn5_def_rc != 0 ] && case "$mn5_def_err" in *"--allow-group-parents"*) true;; *) false;; esac; then
+  ok "setgid 2775 parent refused by default with --allow-group-parents hint"
+else
+  bad "setgid 2775 parent accepted without opt-in or missing hint: rc=$mn5_def_rc err=$mn5_def_err"
+fi
+mn5_out=$("$P/bin/aimip-mn5" submit "$W/gpfs_proj/alice/runs/r_mn5" 2>&1) && ok "setgid 2775 HPC project parent above RUN_ROOT accepted with ALLOW_GROUP_PARENTS=1" || bad "setgid 2775 parent above RUN_ROOT refused with ALLOW_GROUP_PARENTS=1: $mn5_out"
+rm -f "$FAKE_LOG.argv"
+"$P/bin/aimip-mn5-def" doctor >/dev/null 2>&1
+grep -q "^AIMIP_HOST_ANCESTRY_ERR=.*--allow-group-parents" "$FAKE_LOG.argv" && ok "doctor forwards AIMIP_HOST_ANCESTRY_ERR when ALLOW_GROUP_PARENTS=0" || bad "doctor missing AIMIP_HOST_ANCESTRY_ERR when ALLOW_GROUP_PARENTS=0"
+rm -f "$FAKE_LOG.argv"
+mn5_grp=$(ls -ld "$W/gpfs_proj" | awk '{print $4}')
+"$P/bin/aimip-mn5" doctor >/dev/null 2>&1
+grep -q "^AIMIP_HOST_GROUP_PARENT_DIR=.*gpfs_proj$" "$FAKE_LOG.argv" && grep -qx "AIMIP_HOST_GROUP_PARENT_GROUP=${mn5_grp//,/;}" "$FAKE_LOG.argv" && ok "doctor forwards AIMIP_HOST_GROUP_PARENT_DIR and group when ALLOW_GROUP_PARENTS=1" || bad "doctor missing AIMIP_HOST_GROUP_PARENT_* when ALLOW_GROUP_PARENTS=1"
+mkdir -p "$W/gpfs_proj/alice/runs/inside_2775"
+chgrp "$(id -gn)" "$W/gpfs_proj/alice/runs/inside_2775" 2>/dev/null || true
+chmod 2775 "$W/gpfs_proj/alice/runs/inside_2775"
+mkjob "$W/gpfs_proj/alice/runs/inside_2775/r_in" '#!/bin/bash' '# aimip-generated v1' "\"$P/bin/aimip\" exec-fme \"$W/gpfs_proj/alice/runs/inside_2775/r_in\""
+chmod go-w "$W/gpfs_proj/alice/runs/inside_2775/r_in" "$W/gpfs_proj/alice/runs/inside_2775/r_in/job.sbatch"
+"$P/bin/aimip-mn5" submit "$W/gpfs_proj/alice/runs/inside_2775/r_in" >/dev/null 2>&1 && bad "2775 subdir inside RUN_ROOT accepted" || ok "2775 subdir inside RUN_ROOT refused"
+sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/plain_0775/alice/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#1#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-775"
+chmod +x "$P/bin/aimip-775"
+mkjob "$W/plain_0775/alice/runs/r_775" '#!/bin/bash' '# aimip-generated v1' "\"$P/bin/aimip\" exec-fme \"$W/plain_0775/alice/runs/r_775\""
+chmod go-w "$W/plain_0775/alice/runs/r_775" "$W/plain_0775/alice/runs/r_775/job.sbatch"
+"$P/bin/aimip-775" submit "$W/plain_0775/alice/runs/r_775" >/dev/null 2>&1 && bad "non-setgid 0775 parent accepted" || ok "non-setgid 0775 parent refused"
+# proxy and custom TLS CA bundle vars reach network commands via APPTAINERENV_ (no commas/secrets in argv), never offline exec-fme
+mkdir -p "$W/certs"; chmod 0700 "$W/certs"; printf 'FAKE_CA\n' > "$W/certs/ca.pem"; chmod 0600 "$W/certs/ca.pem"
+ln -s "$W/certs/ca.pem" "$W/certs/ca-link.pem"
+ca_phys="$(cd "$W/certs" && pwd -P)/ca.pem"
+https_proxy="http://u:secretpw@proxy.hpc:8080" no_proxy="localhost,127.0.0.1,.hpc" SSL_CERT_FILE="$W/certs/ca-link.pem" REQUESTS_CA_BUNDLE="$W/certs/ca.pem" "$P/bin/aimip" fetch -m ace2-era5 >/dev/null 2>&1
+grep -q "^APPTAINERENV_https_proxy=http://u:secretpw@proxy.hpc:8080$" "$FAKE_LOG.env" && grep -q "^APPTAINERENV_no_proxy=localhost,127.0.0.1,.hpc$" "$FAKE_LOG.env" && ok "fetch forwards https_proxy and comma-separated no_proxy via APPTAINERENV_" || bad "fetch did not forward proxy vars cleanly"
+grep -q "secretpw" "$FAKE_LOG.argv" && bad "proxy credentials leaked in argv" || ok "proxy credentials never placed in argv"
+awk 'prev=="--env" && index($0,",")>0 {found=1} {prev=$0} END {exit found}' "$FAKE_LOG.argv" && ok "no commas in apptainer --env with no_proxy set" || bad "comma leaked into apptainer --env with no_proxy"
+[ "$(grep -cx "$ca_phys:$ca_phys:ro" "$FAKE_LOG.argv" 2>/dev/null || echo 0)" = "1" ] && grep -q "^APPTAINERENV_SSL_CERT_FILE=$ca_phys$" "$FAKE_LOG.env" && ok "symlinked SSL_CERT_FILE resolved and mounted :ro once" || bad "SSL_CERT_FILE not resolved/mounted deduplicated"
+https_proxy="http://u:secretpw@proxy.hpc:8080" SSL_CERT_FILE="$W/certs/ca.pem" "$P/bin/aimip" exec-fme "$W/runs/r_sif_ok" >/dev/null 2>&1
+! grep -q "^APPTAINERENV_https_proxy=" "$FAKE_LOG.env" && ! grep -q "$ca_phys" "$FAKE_LOG.argv" && ok "offline exec-fme strips proxy vars and CA mounts" || bad "offline exec-fme received proxy or CA mount"
+miss_ca_err=$(SSL_CERT_FILE="$W/certs/no_such_ca.pem" "$P/bin/aimip" fetch -m ace2-era5 2>&1 >/dev/null); miss_ca_rc=$?
+[ $miss_ca_rc = 0 ] && case "$miss_ca_err" in *warning*SSL_CERT_FILE*) true;; *) false;; esac && ! grep -q "^APPTAINERENV_SSL_CERT_FILE=" "$FAKE_LOG.env" && ok "missing SSL_CERT_FILE warns and is not forwarded" || bad "missing SSL_CERT_FILE rc=$miss_ca_rc err=$miss_ca_err"
+# #SBATCH --qos and --constraint accepted without --mem or --hint
+mkjob "$W/runs/r_f05_qos" '#!/bin/bash' '# aimip-generated v1' '#SBATCH --partition=acc_bscls' '#SBATCH --qos=gp_acc' '#SBATCH --constraint=hopper' '#SBATCH --output='"$W/runs/r_f05_qos"'/slurm-%j.out' '' 'set -euo pipefail' "$(ex r_f05_qos)"
+expect_submit "#SBATCH --qos and --constraint without --mem/--hint accepted" 0 "$W/runs/r_f05_qos"
+# bundle resolves relative --out/--source and --source=, and mounts --out directly without mounting parent :rw
+mkdir -p "$W/bwork/src_tree"; bwork_phys=$(cd "$W/bwork" && pwd -P)
+rm -f "$FAKE_LOG.argv"
+( cd "$W/bwork" && "$P/bin/aimip" bundle -m ace2-era5 --out ./rel-bundle --source=./src_tree >/dev/null 2>&1 )
+grep -qx "$bwork_phys/rel-bundle:$bwork_phys/rel-bundle:rw" "$FAKE_LOG.argv" && ! grep -qx "$bwork_phys:$bwork_phys:rw" "$FAKE_LOG.argv" && grep -qx "$bwork_phys/src_tree:$bwork_phys/src_tree:ro" "$FAKE_LOG.argv" \
+  && ok "bundle resolves relative --out and --source= and mounts --out directly" || bad "bundle relative --out/--source= mount failed"
+# APPTAINER_TMPDIR skips shared filesystems when unset and warns when explicitly set to Lustre/GPFS
+mkdir -p "$W/lustrebin" "$W/lustre_tmp"; lustre_phys=$(cd "$W/lustre_tmp" && pwd -P)
+cat > "$W/lustrebin/df" <<EOF
+#!/bin/bash
+tgt=""; for a in "\$@"; do tgt=\$a; done
+printf 'Filesystem Type 1024-blocks Used Available Capacity Mounted on\n'
+case "\$tgt" in "$W/lustre_tmp"*|"$lustre_phys"*) printf 'dev lustre 1000 10 990 1%% /work\n';; *) printf 'tmpfs tmpfs 1000 10 990 1%% /tmp\n';; esac
+EOF
+chmod +x "$W/lustrebin/df"
+( unset APPTAINER_TMPDIR SINGULARITY_TMPDIR SLURM_TMPDIR; PATH="$W/lustrebin:$PATH" TMPDIR="$W/lustre_tmp" "$P/bin/aimip" models >/dev/null 2>&1 )
+grep -qx "APPTAINER_TMPDIR=/tmp" "$FAKE_LOG.env" && ok "wrapper skips Lustre TMPDIR and defaults APPTAINER_TMPDIR to /tmp" || bad "wrapper did not skip Lustre TMPDIR"
+lustre_warn=$(PATH="$W/lustrebin:$PATH" APPTAINER_TMPDIR="$W/lustre_tmp" "$P/bin/aimip" models 2>&1 >/dev/null)
+case "$lustre_warn" in *warning*APPTAINER_TMPDIR*shared\ filesystem*lustre*) ok "wrapper warns when APPTAINER_TMPDIR is on Lustre";; *) bad "wrapper missing Lustre warning: $lustre_warn";; esac
+# federated $HOME containing '@' names allowed characters and suggests --run-root
+sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#\${HOME}/aimip-runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#0#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-fed"
+chmod +x "$P/bin/aimip-fed"
+fed_err=$(HOME="/home/alice@uni.edu" "$P/bin/aimip-fed" ls 2>&1); fed_rc=$?
+[ $fed_rc = 2 ] && case "$fed_err" in *A-Za-z0-9._/+-*--run-root*) ok "federated HOME with @ names allowed chars and --run-root hint";; *) false;; esac || bad "federated HOME error missing hint: rc=$fed_rc err=$fed_err"
 echo "WRAPPER_TESTS pass=$pass fail=$fail bash=$BASH_VERSION"
 case "$W" in */aimip-wtest.*) rm -rf "$W";; esac
 [ $fail = 0 ]

@@ -47,6 +47,7 @@ def _isolate_aimip_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "AIMIP_EMU_PYTHON",
         "AIMIP_CAMULATOR_PYTHON",
         "AIMIP_SDYFF_PYTHON",
+        "AIMIP_CONTAINER_OPT_ROOT",
         "AIMIP_ARCHES_URL",
         "AIMIP_ARCHES_CODE",
         "AIMIP_CAMULATOR_URL",

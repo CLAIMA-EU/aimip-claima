@@ -93,9 +93,14 @@ def validate_safe_path(value: str, label: str = "path") -> str:
     if not _SAFE_PATH_RE.match(value):
         bad = sorted({ch for ch in value if not re.match(r"[A-Za-z0-9._/+-]", ch)})
         shown = ", ".join(repr(c) for c in bad)
+        at_hint = (
+            "; pass --run-root <scratch-path> if $HOME or $USER contains '@'"
+            if "@" in bad
+            else ""
+        )
         raise ValidationError(
             f"Invalid {label} {value!r}: contains forbidden character(s): {shown} "
-            "(allowed: A-Z, a-z, 0-9, '.', '_', '/', '+', '-')."
+            f"(allowed: A-Z, a-z, 0-9, '.', '_', '/', '+', '-'{at_hint})."
         )
 
     normalized = os.path.normpath(value)

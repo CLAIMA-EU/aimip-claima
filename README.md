@@ -14,8 +14,16 @@ every file, prepares the run, starts it on Slurm or on your machine, and keeps a
 ```bash
 aimip run ace2-era5 --start 1979-01-01 --length 1y --name my-first-year     # prepare one model year
 aimip submit my-first-year                                                   # start it
+aimip watch my-first-year                                                    # wait until the job finishes
 aimip summary my-first-year                                                  # global-mean temperature per month
 ```
+
+## Requirements
+
+- **System:** Linux (`x86_64` or `aarch64`) on a GPU workstation, Slurm HPC cluster, or Windows PC via [WSL2](#on-a-windows-pc-with-an-nvidia-gpu-wsl2) (macOS is not supported).
+- **GPU & driver:** NVIDIA GPU with a driver for CUDA 13 or newer (`nvidia-smi`; tested on A100 and GH200 — see [Known limits](#known-limits) for Blackwell and ARM).
+- **Runtime:** Apptainer, Singularity, Docker or Podman (recommended), **or** Python 3.12 with `venv` in native mode.
+- **Storage & network:** ~25 GB for software plus model files on a scratch/project disk (not `$HOME`); internet on the install/login node (offline clusters: `aimip bundle`).
 
 ## Where to start
 
@@ -40,7 +48,7 @@ aimip summary my-first-year                                                  # g
 
 ## What aimip-claima does for you
 
-- **Downloads each model on first use** from where its authors publish it (Hugging Face, Zenodo, GitHub, ARCO-ERA5)
+- **Downloads each model on first use** from where its authors publish it (Hugging Face, Zenodo, GitHub, ARCO-ERA5, OSN)
   and checks every file against a lock file of checksums, so everyone runs the same files.
 - **Checks a run before it starts:** dates inside the forcing data, an initial state for the start date, enough job
   time. It also shows what the model's authors say the model should not be used for.
@@ -55,6 +63,66 @@ aimip summary my-first-year                                                  # g
   [docs/training.md](docs/training.md#models), Models.
 - Ensembles, continued runs, scenarios, LoRA checkpoints, an optional assistant (`aimip chat`) and a web interface
   (`aimip ui`).
+
+## Training (`aimip train`)
+
+`aimip train` fine-tunes a model, or trains it from scratch, on a Slurm GPU cluster with the authors' training code
+where one is published. It also trains LoRA adapters. The result is a checkpoint that `aimip run --lora` uses like
+the published one.
+
+**Where it runs.** On NVIDIA GPUs it has been tested on A100 80 GB (Levante, DKRZ), with the container and with the
+native installation, on 1, 2 and 4 GPUs. Clusters without internet, such as MareNostrum 5, get an offline bundle.
+MareNostrum 5 and JUPITER have presets but have not been run yet. LUMI-G (AMD MI250X) uses a native installation with
+PyTorch for ROCm 6.4. It builds, but has not been run on MI250X yet.
+
+**How to run it.** First, a short test of about 30 minutes on one GPU with synthetic data. It checks training,
+restart, export and inference, and reports the seconds per training step:
+
+```bash
+aimip train site init --preset <levante|mn5|lumi|jupiter> --account <your-account>   # once: the Slurm settings
+aimip fetch -m ace2-era5
+aimip train smoke new ace2-era5 --out smoke-ace2                          # add --lora 8 for a LoRA model
+aimip train submit smoke-ace2
+aimip train status smoke-ace2                                             # until both segments have finished
+aimip train smoke verify smoke-ace2                                       # writes smoke-report.json
+```
+
+Then a real training run on your own data:
+
+```bash
+aimip train new ace2-era5 --data <data root>/train --train-start 1990-01-01 --train-stop 1999-12-31 \
+    --valid-start 2000-01-01 --valid-stop 2000-12-31 --epochs 4 --lr 1e-5 --gpus 4 --out ft-ace2-era5
+aimip train submit ft-ace2-era5        # one Slurm job array; long runs continue segment by segment
+aimip train status ft-ace2-era5
+aimip train export ft-ace2-era5
+aimip run -m ace2-era5 --lora <run root>/ft-ace2-era5/export/<file>.tar --start 2001-01-01 --length 1y
+```
+
+**Which models.** The smoke test above has passed on A100 in the container for the ACE and SamudrACE models, the
+ArchesWeather models, `archesclimate-ssp`, `md-1.5` and `dlesym-v1.0`. `cbottle-3d`, `dlesym-v0-isccp` and `dlesym-aimip`
+need the authors' training code first (see below); their container check is still running. `camulator`,
+`spherical-dyffusion` and `samudra-om4` need a native installation.
+
+| models | training | LoRA |
+|---|---|---|
+| `ace2-era5`, `ace2-shield`, `ace2-eamv3`, `ace2-som` | fine-tune or from scratch | no |
+| `ace2s`, `ace2s-shield-plus`, `hiro-ace`, `hiro-acev2` | fine-tune or from scratch | yes |
+| `samudrace-cm4`, `samudrace-e3smv3` | fine-tune or from scratch (no published recipe) | no |
+| `archesweather`, `archesweathergen` | fine-tune or from scratch, 1 to N GPUs | no |
+| `md-1.5` | fine-tune or from scratch, 1 GPU | no |
+| `samudra-om4` | fine-tune or from scratch, 1 GPU, native installation only | no |
+| `camulator`, `spherical-dyffusion` | smoke test only, native installation only (the authors' training data are not published in a usable form) | no |
+| `archesclimate-ssp`, `cbottle-3d`, `dlesym-v1.0`, `dlesym-v0-isccp`, `dlesym-aimip` | smoke test only | no |
+| `dlesym-v1.1`, `neuralgcm-*` | not supported (no public training recipe or code) | no |
+
+`cbottle-3d`, `dlesym-v0-isccp` and `dlesym-aimip` need the authors' training code once:
+`aimip train parity <model> --fetch-reference` on a login node with internet. How close each trainer comes to the
+authors' own training is in [docs/training-parity.md](docs/training-parity.md).
+
+**More:** [docs/training.md](docs/training.md) covers data, LoRA, segments, exports and site profiles.
+[docs/training-partner-test.md](docs/training-partner-test.md) is the step-by-step installation and test for
+MareNostrum 5 and LUMI-G. Project directories on those machines are group-writable, so install with
+`--allow-group-parents`.
 
 ## Versions
 

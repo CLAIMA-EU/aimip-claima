@@ -59,11 +59,18 @@ install/install-container.sh \
     --run-root /gpfs/scratch/<project>/<user>/aimip-runs \
     --site generic-slurm \
     --partition acc \
-    --account <project>
+    --account <project> \
+    --allow-group-parents
 export PATH=/gpfs/projects/<project>/aimip/bin:$PATH
 aimip fetch -m ace2-era5
 aimip doctor
 ```
+
+`--allow-group-parents` is needed because project and scratch directories on both machines are writable by the project group
+(`drwxrws---`), and aimip-claima otherwise refuses a run directory below such a parent. With the flag it accepts these
+set-group-ID project directories above the run root and still refuses anything group-writable inside it; the remaining
+risk is that a member of your project group could rename your run directory between the check and the job.
+`aimip doctor` names the parent directory and the group.
 
 `aimip fetch -m ace2-era5` verifies the bundled model files against `aimip.lock` and downloads nothing when all files
 are in place.
@@ -83,14 +90,19 @@ install/install-native.sh \
     --torch rocm \
     --prefix /scratch/<project>/<user>/aimip \
     --run-root /scratch/<project>/<user>/aimip-runs \
-    --account <project>
+    --account <project> \
+    --allow-group-parents
 export PATH=/scratch/<project>/<user>/aimip/bin:$PATH
 aimip doctor
 aimip fetch -m ace2-era5
 ```
 
-If `python3.12` is not the first Python 3.12 on your `PATH`, pass `--python /path/to/python3.12` to
-`install/install-native.sh`. `aimip fetch -m ace2-era5` downloads and checksum-verifies the `ace2-era5` files on the
+Two things must be in place before the installer runs, because LUMI's default environment has neither: a
+CPython 3.12 with its headers (the system Python is 3.6 and `cray-python` is 3.11; for example install one under your
+project directory with Miniforge or `uv python install 3.12`) and a C++ compiler of GCC 8 or newer for the
+`torch-harmonics` build (the default is GCC 7.5; for example `module load PrgEnv-gnu`). The wheel build stops at once
+with a message if the compiler is too old. If `python3.12` is not the first Python 3.12 on your `PATH`, pass
+`--python /path/to/python3.12` to `install/install-native.sh`. `aimip fetch -m ace2-era5` downloads and checksum-verifies the `ace2-era5` files on the
 login node so compute jobs need no internet access.
 
 ## 2. Write and check the training site profile
@@ -174,7 +186,7 @@ Once the smoke test passes, prepare and submit real fine-tuning or LoRA runs as 
 - **MareNostrum 5 (container bundle):** supports the `fme` training models (`ace2-era5`, `ace2-shield`, `ace2-eamv3`,
   `ace2-som`, `ace2s-shield-plus`, `hiro-ace`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`) and the
   offline `venv-emu` models (`archesweather`, `archesweathergen`, `md-1.5`, plus smoke tests for `archesclimate-ssp`
-  and `cbottle-3d`). Fetch each model on the connected machine and include it in `aimip bundle -m ...`, and copy your
+  and `cbottle-3d`). Fetch each model on the connected machine and include it in `aimip bundle -m ...` (for `cbottle-3d`, also run `aimip train parity cbottle-3d --fetch-reference` once on the connected login node before `aimip bundle`; DLESyM models cannot be bundled for offline clusters yet), and copy your
   training NetCDF/Zarr data onto MareNostrum 5 under your run root, `<prefix>/data`, or a directory listed in
   `extra_ro_binds` in `<prefix>/site.json`.
 - **LUMI-G (`--site lumi --torch rocm`):** installs the `fme 2026.5.1` training profile (`ace2-era5`, `ace2-shield`,

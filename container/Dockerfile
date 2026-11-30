@@ -9,8 +9,10 @@
 ARG BASE_IMAGE=python@sha256:1b48a1b13ec678be8d84974541cc007d4367aaf01f985231daad1a940106efc0
 FROM ${BASE_IMAGE}
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
+ARG CAMULATOR_TORCH_INDEX=https://download.pytorch.org/whl/cu121
+ARG SDYFF_TORCH_INDEX=https://download.pytorch.org/whl/cu121
 ENV PYTHONNOUSERSITE=1 PIP_NO_CACHE_DIR=1 PATH=/opt/aimip/venv/bin:$PATH
-COPY container/constraints.txt container/requirements-agent.txt container/constraints-emu.txt /opt/aimip/
+COPY container/constraints.txt container/requirements-agent.txt container/constraints-emu.txt container/constraints-camulator.txt container/constraints-sdyff.txt /opt/aimip/
 COPY src/aimip/geoarches_src.py /opt/aimip/geoarches_src.py
 RUN python3 -m venv /opt/aimip/venv \
  && pip install pip==25.2 \
@@ -35,6 +37,22 @@ RUN python3 -m venv /opt/aimip/venv-emu \
  && rm -rf /opt/aimip/cuda-build \
  && /opt/aimip/venv-emu/bin/python -I /opt/aimip/geoarches_src.py install /opt/aimip/geoarches \
  && /opt/aimip/venv-emu/bin/pip freeze --all > /opt/aimip/installed-inventory-emu.txt
+# Isolated x86_64 environments for CAMulator (`venv-camulator`) and Spherical DYffusion (`venv-sdyff`), matching
+# `install/install-native.sh --with-camulator --with-sdyff`. Skipped on non-x86_64 (`aarch64`) because PyTorch 2.4.1+cu121
+# publishes x86_64 CUDA wheels only.
+RUN if [ "$(uname -m)" = x86_64 ]; then python3 -m venv /opt/aimip/venv-camulator \
+ && /opt/aimip/venv-camulator/bin/pip install pip==25.2 \
+ && /opt/aimip/venv-camulator/bin/pip install -c /opt/aimip/constraints-camulator.txt setuptools setuptools-scm wheel ninja packaging "numpy==1.26.4" fsspec filelock typing_extensions sympy networkx Jinja2 MarkupSafe mpmath pillow \
+ && /opt/aimip/venv-camulator/bin/pip install --index-url ${CAMULATOR_TORCH_INDEX} -c /opt/aimip/constraints-camulator.txt "torch==2.4.1" "torchvision==0.19.1" \
+ && /opt/aimip/venv-camulator/bin/pip install -c /opt/aimip/constraints-camulator.txt xarray netCDF4 h5netcdf h5py cftime scipy pandas pyyaml einops timm tqdm zarr numcodecs scikit-learn numba bridgescaler dask distributed matplotlib gcsfs huggingface_hub safetensors segmentation-models-pytorch torch-geometric torchmetrics \
+ && PATH=/opt/aimip/venv-camulator/bin:$PATH /opt/aimip/venv-camulator/bin/pip install -c /opt/aimip/constraints-camulator.txt --no-build-isolation --no-deps "torch_harmonics==0.7.2" \
+ && python3 -m venv /opt/aimip/venv-sdyff \
+ && /opt/aimip/venv-sdyff/bin/pip install pip==25.2 \
+ && /opt/aimip/venv-sdyff/bin/pip install -c /opt/aimip/constraints-sdyff.txt setuptools setuptools-scm wheel ninja packaging "numpy==1.26.4" fsspec filelock typing_extensions sympy networkx Jinja2 MarkupSafe mpmath pillow \
+ && /opt/aimip/venv-sdyff/bin/pip install --index-url ${SDYFF_TORCH_INDEX} -c /opt/aimip/constraints-sdyff.txt "torch==2.4.1" "torchvision==0.19.1" \
+ && /opt/aimip/venv-sdyff/bin/pip install -c /opt/aimip/constraints-sdyff.txt "pytorch-lightning==2.4.0" "hydra-core==1.3.2" "omegaconf==2.3.0" dacite tensordict tensorly tensorly-torch toolz torchmetrics einops xarray netCDF4 h5netcdf h5py cftime scipy pandas pyyaml "ruamel.yaml" dask zarr numcodecs tqdm matplotlib wandb huggingface_hub rich timm boto3 requests regex \
+ && PATH=/opt/aimip/venv-sdyff/bin:$PATH /opt/aimip/venv-sdyff/bin/pip install -c /opt/aimip/constraints-sdyff.txt --no-build-isolation --no-deps "torch_harmonics==0.7.2" \
+ && /opt/aimip/venv-sdyff/bin/pip install --no-build-isolation --no-deps "nvidia-modulus @ https://github.com/ai2cm/modulus/archive/94f62e1ce2083640829ec12d80b00619c40a47f8.tar.gz#sha256=8785a70f2609746beaa5a3ff166b1a99393a9a969afef44c77fe1270ac5af246"; else echo "AIMIP_SKIP_CU121_VENVS arch=$(uname -m)"; fi
 COPY pyproject.toml LICENSE THIRD_PARTY.md THIRD_PARTY-PACKAGES.md README.md /opt/aimip/src/
 COPY src /opt/aimip/src/src
 COPY tests /opt/aimip/src/tests
@@ -43,6 +61,8 @@ COPY container /opt/aimip/src/container
 COPY install /opt/aimip/src/install
 RUN pip install --no-deps /opt/aimip/src \
  && /opt/aimip/venv-emu/bin/pip install --no-deps /opt/aimip/src \
+ && if [ -x /opt/aimip/venv-camulator/bin/pip ]; then /opt/aimip/venv-camulator/bin/pip install --no-build-isolation --no-deps /opt/aimip/src && /opt/aimip/venv-camulator/bin/python -I -B -c "from aimip.camulator import install_camulator_source_tree; install_camulator_source_tree('/opt/aimip/venv-camulator')" && /opt/aimip/venv-camulator/bin/pip freeze --all > /opt/aimip/installed-inventory-camulator.txt; fi \
+ && if [ -x /opt/aimip/venv-sdyff/bin/pip ]; then /opt/aimip/venv-sdyff/bin/pip install --no-build-isolation --no-deps /opt/aimip/src && /opt/aimip/venv-sdyff/bin/python -I -B -c "from aimip.sdyff import install_sdyff_apex_shim; install_sdyff_apex_shim('/opt/aimip/venv-sdyff')" && /opt/aimip/venv-sdyff/bin/pip freeze --all > /opt/aimip/installed-inventory-sdyff.txt; fi \
  && pip freeze --all > /opt/aimip/installed-inventory.txt \
  && (cd /opt/aimip/src && find . -type f ! -path "*/__pycache__/*" -print0 | sort -z | xargs -0 sha256sum) > /opt/aimip/src.sha256 \
  && chmod go-w /opt && chmod -R go-w /opt/aimip \
@@ -51,5 +71,7 @@ RUN pip install --no-deps /opt/aimip/src \
  && python -c "import torch, fme, aimip; from fme.core import set_seed; import fme.ace.inference; print('AIMIP_IMAGE_OK', torch.__version__, fme.__version__, aimip.__version__)" \
  && PYTHONPATH=/opt/aimip/overlay-fme-2026.10.0 python -c "import fme, fme.coupled.inference; assert fme.__version__ == '2026.10.0', fme.__version__; print('AIMIP_OVERLAY_OK', fme.__version__)"
 RUN /opt/aimip/venv-emu/bin/python -I -c "import torch, earth2studio, physicsnemo, earth2grid, healpixpad_cuda, cbottle, aimip.emu_job; from earth2studio.models.px import DLESyMLatLon; from earth2studio.models.px.dlesym_v0_isccp_era5 import DLESyMv0_ISCCP_ERA5LatLon; from earth2studio.data import ARCO_ERA5, CBottle3D; print('AIMIP_EMU_OK', torch.__version__, earth2studio.__version__, physicsnemo.__version__)" \
- && /opt/aimip/venv-emu/bin/python -I -B -c "import sys, axial_attention, fasteners; from aimip.geoarches_src import code_dir, verify; verify(code_dir()); sys.path.insert(0, code_dir()); import geoarches.lightning_modules.forecast, geoarches.lightning_modules.diffusion, geoarches.dataloaders.era5; verify(code_dir()); print('AIMIP_GEOARCHES_OK', code_dir())"
+ && /opt/aimip/venv-emu/bin/python -I -B -c "import sys, axial_attention, fasteners; from aimip.geoarches_src import code_dir, verify; verify(code_dir()); sys.path.insert(0, code_dir()); import geoarches.lightning_modules.forecast, geoarches.lightning_modules.diffusion, geoarches.dataloaders.era5; verify(code_dir()); print('AIMIP_GEOARCHES_OK', code_dir())" \
+ && if [ -x /opt/aimip/venv-camulator/bin/python ]; then /opt/aimip/venv-camulator/bin/python -I -B -c "import numpy, torch, torch_harmonics, credit, aimip.emu_job; from credit.models.camulator import Camulator; assert int(numpy.__version__.split('.')[0]) < 2 and torch.__version__.split('+')[0] == '2.4.1' and torch_harmonics.__version__ == '0.7.2'; print('AIMIP_CAMULATOR_OK', torch.__version__, torch_harmonics.__version__, numpy.__version__, Camulator.__name__)"; fi \
+ && if [ -x /opt/aimip/venv-sdyff/bin/python ]; then /opt/aimip/venv-sdyff/bin/python -I -B -c "import numpy, torch, torch_harmonics, pytorch_lightning, apex, modulus, aimip.emu_job; from apex.normalization import FusedLayerNorm; from modulus.models.sfno.sfnonet import SphericalFourierNeuralOperatorNet; assert FusedLayerNorm is torch.nn.LayerNorm and int(numpy.__version__.split('.')[0]) < 2 and torch.__version__.split('+')[0] == '2.4.1' and torch_harmonics.__version__ == '0.7.2'; print('AIMIP_SDYFF_OK', torch.__version__, torch_harmonics.__version__, pytorch_lightning.__version__, FusedLayerNorm.__name__)"; fi
 ENTRYPOINT ["python", "-B", "-m", "aimip"]

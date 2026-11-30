@@ -37,6 +37,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -715,7 +716,7 @@ def _stage_dlesym_ic(out_dir: str) -> str:
         if has_stderr_fd:
             res = subprocess.run(
                 [py, "-I", "-m", EMU_JOB_MODULE, "stage", out_dir],
-                env=_job_env(out_dir, py),
+                env=_job_env(out_dir, py, allow_network_proxy=True),
                 stdout=sys.stderr,
                 stderr=sys.stderr,
                 check=False,
@@ -723,7 +724,7 @@ def _stage_dlesym_ic(out_dir: str) -> str:
         else:
             res = subprocess.run(
                 [py, "-I", "-m", EMU_JOB_MODULE, "stage", out_dir],
-                env=_job_env(out_dir, py),
+                env=_job_env(out_dir, py, allow_network_proxy=True),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -762,7 +763,7 @@ def _stage_samudra_window(out_dir: str) -> tuple[str, str, int, int]:
         if has_stderr_fd:
             res = subprocess.run(
                 [py, "-I", "-m", EMU_JOB_MODULE, "stage", out_dir],
-                env=_job_env(out_dir, py),
+                env=_job_env(out_dir, py, allow_network_proxy=True),
                 stdout=sys.stderr,
                 stderr=sys.stderr,
                 check=False,
@@ -770,7 +771,7 @@ def _stage_samudra_window(out_dir: str) -> tuple[str, str, int, int]:
         else:
             res = subprocess.run(
                 [py, "-I", "-m", EMU_JOB_MODULE, "stage", out_dir],
-                env=_job_env(out_dir, py),
+                env=_job_env(out_dir, py, allow_network_proxy=True),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -810,7 +811,48 @@ _STRIPPED_JOB_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _job_env(out_dir: str, py_exe: str | None = None) -> dict[str, str]:
+_NETWORK_PROXY_ENV_KEYS: tuple[str, ...] = (
+    "http_proxy",
+    "https_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+)
+
+_NETWORK_CA_ENV_KEYS: tuple[str, ...] = (
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "AWS_CA_BUNDLE",
+)
+
+
+def _resolve_valid_ca_bundle(var_name: str, raw_path: str) -> str | None:
+    if not raw_path.startswith("/"):
+        print(f"aimip: warning: ignoring {var_name}={raw_path} (not an absolute path)", file=sys.stderr)
+        return None
+    try:
+        real = os.path.realpath(raw_path)
+        st = os.stat(real)
+    except OSError:
+        print(f"aimip: warning: ignoring {var_name}={raw_path} (file not found)", file=sys.stderr)
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        print(f"aimip: warning: ignoring {var_name}={raw_path} (not a regular file)", file=sys.stderr)
+        return None
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        print(f"aimip: warning: ignoring {var_name}={raw_path} (group- or world-writable)", file=sys.stderr)
+        return None
+    if st.st_uid not in (0, os.geteuid()):
+        print(f"aimip: warning: ignoring {var_name}={raw_path} (not owned by root or you)", file=sys.stderr)
+        return None
+    return real
+
+
+def _job_env(out_dir: str, py_exe: str | None = None, *, allow_network_proxy: bool = False) -> dict[str, str]:
     from .submit import sanitized_subprocess_env
 
     clean_parent = sanitized_subprocess_env()
@@ -819,6 +861,17 @@ def _job_env(out_dir: str, py_exe: str | None = None) -> dict[str, str]:
         for k, v in clean_parent.items()
         if k.startswith(("AIMIP_", "SLURM_", "CUDA_", "NVIDIA_")) and k not in _STRIPPED_JOB_ENV_KEYS
     }
+    if allow_network_proxy:
+        for pk in _NETWORK_PROXY_ENV_KEYS:
+            pval = clean_parent.get(pk)
+            if pval:
+                env[pk] = pval
+        for ck in _NETWORK_CA_ENV_KEYS:
+            cval = clean_parent.get(ck)
+            if cval:
+                resolved_ca = _resolve_valid_ca_bundle(ck, cval)
+                if resolved_ca is not None:
+                    env[ck] = resolved_ca
     if os.environ.get("LD_LIBRARY_PATH"):
         # Apptainer --nv and HPC CUDA modules expose host driver libraries via LD_LIBRARY_PATH.
         env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
@@ -924,6 +977,8 @@ def prepare_emu_run(
             pass
 
     if model_has_missing_files(model, playground_dir=playground_dir, data_dir=data_dir):
+        if auto_fetch:
+            _runtime_python_for_family(model.family)
         model = ensure_model_files_ready(model, playground_dir=playground_dir, data_dir=data_dir, auto_fetch=auto_fetch)
     data_root = resolve_data_dir(data_dir, playground_dir=resolved_playground)
 
@@ -942,6 +997,7 @@ def prepare_emu_run(
             f"got {pkg_sha[model.checkpoint]}."
         )
 
+    runtime_py = _runtime_python_for_family(model.family)
     effective_slurm = slurm_opts.validate() if slurm_opts is not None else SlurmOptions.from_site(active_site)
     makedirs_no_group_other_write(validated_out)
 
@@ -1454,13 +1510,16 @@ def prepare_emu_run(
             "scheduler": effective_slurm.scheduler, "partition": effective_slurm.partition,
             "account": effective_slurm.account, "gres": effective_slurm.gres,
             "cpus_per_task": effective_slurm.cpus_per_task, "mem": effective_slurm.mem,
+            **({"qos": effective_slurm.qos} if effective_slurm.qos else {}),
+            **({"constraint": effective_slurm.constraint} if effective_slurm.constraint else {}),
+            **({"hint": effective_slurm.hint} if effective_slurm.hint != "nomultithread" else {}),
             "time": effective_slurm.time or default_walltime, "unclamped_estimated_time": unclamped,
             "walltime_capped": walltime_capped,
         },
         "slurm_job_id": None,
         "image_sha": (os.environ.get("AIMIP_IMAGE_SHA") or "")[:256],
-        "runtime_env": os.path.dirname(os.path.dirname(_runtime_python_for_family(model.family))),
-        "runtime_python": _runtime_python_for_family(model.family),
+        "runtime_env": os.path.dirname(os.path.dirname(runtime_py)),
+        "runtime_python": runtime_py,
         "config_sha256": _config_sha(config_path),
         "created_utc": _now_utc(),
     }
@@ -1855,8 +1914,33 @@ def exec_emu(validated_out: str, manifest: dict[str, Any], manifest_path: str) -
     t0 = time.monotonic()
     rc = 1
     err: str | None = None
+    caught_cfg_err: ConfigError | None = None
     try:
         py = _runtime_python_for_family(str(job["family"]))
+        from .runner import _parse_torch_cuda_tag, _query_host_driver_cuda_version, check_host_cuda_driver_for_torch
+
+        drv_ver = _query_host_driver_cuda_version()
+        if drv_ver is not None and drv_ver < (13, 0):
+            probe = subprocess.run(
+                [
+                    py,
+                    "-I",
+                    "-c",
+                    "import torch; print(getattr(getattr(torch, 'version', None), 'cuda', '') or getattr(torch, '__version__', '') or '')",
+                ],
+                env=_job_env(validated_out, py),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if probe.returncode == 0:
+                py_cu = _parse_torch_cuda_tag(probe.stdout or "")
+                if py_cu:
+                    check_host_cuda_driver_for_torch(
+                        py_cu,
+                        model_name=str((manifest.get("registry_entry") or {}).get("name") or job.get("model") or ""),
+                    )
         res = subprocess.run([py, "-I", "-m", EMU_JOB_MODULE, "run", validated_out],
                              env=_job_env(validated_out, py), check=False)
         rc = int(res.returncode)
@@ -1864,6 +1948,10 @@ def exec_emu(validated_out: str, manifest: dict[str, Any], manifest_path: str) -
             err = "the rollout became unstable (non-finite or out-of-band month): see result.unstable_from"
         elif rc != 0:
             err = f"emulator job exited with rc={rc} (see slurm-*.err)"
+    except ConfigError as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        rc = 1
+        caught_cfg_err = exc
     except BaseException as exc:   # noqa: BLE001 - recorded, then re-raised below
         err = f"{type(exc).__name__}: {exc}"
         rc = 1
@@ -1886,6 +1974,8 @@ def exec_emu(validated_out: str, manifest: dict[str, Any], manifest_path: str) -
             except (OSError, json.JSONDecodeError):
                 pass
         _write_json_atomic(manifest_path, manifest)
+    if caught_cfg_err is not None:
+        raise caught_cfg_err
     if rc != 0:
         raise SystemExit(rc)
     return manifest

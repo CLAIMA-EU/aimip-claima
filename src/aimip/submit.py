@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import fcntl
+import grp
 import json
 import os
 import pwd
@@ -68,6 +69,8 @@ ALLOWED_SBATCH_KEYS: frozenset[str] = frozenset(
         "job-name",
         "partition",
         "account",
+        "qos",
+        "constraint",
         "gres",
         "cpus-per-task",
         "mem",
@@ -107,7 +110,10 @@ def check_safe_path(path: str) -> str:
     if not isinstance(path, str) or not path.startswith("/"):
         raise ValidationError(f"path must be absolute: {path}")
     if ".." in path or not _WRAPPER_SAFE_PATH_RE.match(path):
-        raise ValidationError(f"refusing path: {path}")
+        hint = "; pass --run-root <scratch-path> if $HOME contains '@'" if "@" in path else ""
+        raise ValidationError(
+            f"refusing path: {path} (allowed characters: A-Za-z0-9._/+- without '..' or spaces{hint})"
+        )
     return path
 
 
@@ -118,15 +124,193 @@ def _uid_name(uid: int) -> str:
         return str(uid)
 
 
-def check_ancestry(path: str, *, caller_uid: int | None = None) -> None:
+def _group_name(gid: int) -> str:
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def _site_allows_group_parents(site_config_path: str | None = None) -> bool:
+    try:
+        return bool(load_site_config(site_config_path).allow_group_parents)
+    except Exception:
+        return False
+
+
+def _resolve_active_run_roots(explicit_run_root: str | None = None) -> tuple[str, str]:
+    """Return `(logical_run_root, realpath_run_root)` if configured, else `('', '')`."""
+    raw = (explicit_run_root or os.environ.get("AIMIP_DEFAULT_OUT_ROOT") or "").strip()
+    if not raw:
+        try:
+            raw = load_site_config().expand_run_root()
+        except Exception:
+            raw = ""
+    raw = raw.rstrip("/")
+    if not raw or raw == "/":
+        return "", ""
+    try:
+        phys = os.path.realpath(raw).rstrip("/")
+    except OSError:
+        phys = ""
+    if phys == "/":
+        phys = ""
+    return raw, phys
+
+
+def _is_strict_ancestor(ancestor: str, child: str) -> bool:
+    anc = ancestor.rstrip("/")
+    ch = child.rstrip("/")
+    return bool(anc and anc != "/" and ch and ch != "/" and ch.startswith(anc + "/"))
+
+
+def _is_at_or_under(path: str, root: str) -> bool:
+    p = path.rstrip("/")
+    r = root.rstrip("/")
+    return bool(r and r != "/" and (p == r or p.startswith(r + "/")))
+
+
+def _is_setgid_project_ancestor_shape(
+    ancestor: str,
+    target_path: str,
+    *,
+    ast_mode: int,
+    caller_uid: int,
+    explicit_run_root: str | None = None,
+    require_existing_run_root: bool = True,
+) -> bool:
+    """Return True ONLY when *ancestor* is a `setgid` (`2775`/`2770`, non-world-writable) HPC project root
+    strictly above a caller-owned, non-symlink, `go-w` `run_root`, and *target_path* lies at/under `run_root`.
+
+    Refused by default (`allow_group_parents=False` in `site.json`). Even when enabled at install time via
+    `--allow-group-parents`, the following 7 threats remain unconditionally blocked:
+    1. Group-writable / setgid directory AT `run_root` or INSIDE `run_root` (`_is_strict_ancestor` is False).
+    2. Group-writable / setgid parent for any path OUTSIDE `run_root` (`_is_at_or_under` is False).
+    3. Caller-owned symlink inside `run_root` escaping to an external `2775` tree (`realpath` check fails `_is_at_or_under`).
+    4. `run_root` symlinked, owned by another user (`st_uid != caller_uid`), or itself `g+w`/`o+w` (`st_mode & 0o022`).
+    5. Non-setgid `0775` group-writable parent (`S_ISGID` absent).
+    6. Any world-writable (`0777` / `2777`) parent without sticky bit (`S_IWOTH` without `S_ISVTX`).
+    7. Any symlink in logical or physical ancestry owned by a user other than `root` or `caller_uid`.
+
+    Residual limit when `--allow-group-parents` is enabled: a member of the `setgid` parent directory's group
+    can rename `run_root` (or an intermediate directory under that parent) after checks run; native installs
+    read the job's config by path, so users should enable `--allow-group-parents` only when they trust the
+    members of that project group (`aimip doctor` warns naming the parent and its group).
+    """
+    if (ast_mode & stat.S_IWOTH) or not (ast_mode & stat.S_ISGID):
+        return False
+    logical_rr, phys_rr = _resolve_active_run_roots(explicit_run_root)
+    if not logical_rr:
+        return False
+    if os.path.lexists(logical_rr):
+        try:
+            rst = os.lstat(logical_rr)
+        except OSError:
+            return False
+        if (
+            stat.S_ISLNK(rst.st_mode)
+            or not stat.S_ISDIR(rst.st_mode)
+            or rst.st_uid != caller_uid
+            or (rst.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+        ):
+            return False
+    elif require_existing_run_root:
+        return False
+    for rr in (logical_rr, phys_rr):
+        if rr and _is_at_or_under(target_path, rr) and _is_strict_ancestor(ancestor, rr):
+            return True
+    return False
+
+
+def _is_allowed_setgid_project_ancestor(
+    ancestor: str,
+    target_path: str,
+    *,
+    ast_mode: int,
+    caller_uid: int,
+    explicit_run_root: str | None = None,
+    require_existing_run_root: bool = True,
+    allow_group_parents: bool | None = None,
+    site_config_path: str | None = None,
+) -> bool:
+    enabled = (
+        _site_allows_group_parents(site_config_path)
+        if allow_group_parents is None
+        else bool(allow_group_parents)
+    )
+    if not enabled:
+        return False
+    return _is_setgid_project_ancestor_shape(
+        ancestor,
+        target_path,
+        ast_mode=ast_mode,
+        caller_uid=caller_uid,
+        explicit_run_root=explicit_run_root,
+        require_existing_run_root=require_existing_run_root,
+    )
+
+
+def find_group_writable_setgid_ancestors(path: str) -> list[tuple[str, str]]:
+    """Return `[(parent_dir, group_name), ...]` for non-sticky `setgid` group-writable ancestors above *path*."""
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    probes = [path]
+    try:
+        phys = os.path.realpath(path)
+        if phys and phys != path:
+            probes.append(phys)
+    except OSError:
+        pass
+    for start in probes:
+        cur = start
+        while True:
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur or parent == "/":
+                break
+            cur = parent
+            if cur in seen or not os.path.lexists(cur):
+                continue
+            try:
+                ast = os.lstat(cur)
+            except OSError:
+                continue
+            if stat.S_ISLNK(ast.st_mode):
+                continue
+            if (
+                (ast.st_mode & stat.S_IWGRP)
+                and not (ast.st_mode & stat.S_ISVTX)
+                and (ast.st_mode & stat.S_ISGID)
+                and not (ast.st_mode & stat.S_IWOTH)
+            ):
+                seen.add(cur)
+                found.append((cur, _group_name(ast.st_gid)))
+    return found
+
+
+def check_ancestry(
+    path: str,
+    *,
+    caller_uid: int | None = None,
+    run_root: str | None = None,
+    allow_missing_parents: bool = False,
+    allow_group_parents: bool | None = None,
+    site_config_path: str | None = None,
+) -> None:
     """Verify no parent directory above *path* allows unprivileged rename/replacement."""
     euid = os.geteuid() if caller_uid is None else caller_uid
+    agp_enabled = (
+        _site_allows_group_parents(site_config_path)
+        if allow_group_parents is None
+        else bool(allow_group_parents)
+    )
     cur = path
     while True:
         parent = os.path.dirname(cur)
         if not parent or parent == cur or parent == "/":
             break
         cur = parent
+        if allow_missing_parents and not os.path.lexists(cur):
+            continue
         try:
             ast = os.lstat(cur)
         except OSError as exc:
@@ -142,16 +326,34 @@ def check_ancestry(path: str, *, caller_uid: int | None = None) -> None:
                 )
             continue
 
-        if (ast.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not (
-            ast.st_mode & stat.S_ISVTX
-        ):
+        if (ast.st_mode & stat.S_IWOTH) and not (ast.st_mode & stat.S_ISVTX):
             mode_str = stat.filemode(ast.st_mode)
             raise ValidationError(
                 f"a parent directory is writable by others without sticky bit ({mode_str}): {cur}"
             )
+        if (ast.st_mode & stat.S_IWGRP) and not (ast.st_mode & stat.S_ISVTX):
+            shape_ok = _is_setgid_project_ancestor_shape(
+                cur,
+                path,
+                ast_mode=ast.st_mode,
+                caller_uid=euid,
+                explicit_run_root=run_root,
+                require_existing_run_root=not allow_missing_parents,
+            )
+            if not (agp_enabled and shape_ok):
+                mode_str = stat.filemode(ast.st_mode)
+                hint = (
+                    " (if this is a trusted shared HPC project directory, re-run the installer with "
+                    "--allow-group-parents; see docs/installation.md)"
+                    if shape_ok
+                    else ""
+                )
+                raise ValidationError(
+                    f"a parent directory is writable by others without sticky bit ({mode_str}): {cur}{hint}"
+                )
 
 
-def check_trusted_run_dir(run_dir: str) -> str:
+def check_trusted_run_dir(run_dir: str, *, run_root: str | None = None) -> str:
     """Verify *run_dir* and its control files are caller-owned, non-symlinked, and non-group/world-writable."""
     check_safe_path(run_dir)
     d = run_dir.rstrip("/") or "/"
@@ -195,7 +397,7 @@ def check_trusted_run_dir(run_dir: str) -> str:
                 f"{fpath} is group- or world-writable ({mode_str}) — fix with: chmod go-w {fpath}"
             )
 
-    check_ancestry(d, caller_uid=euid)
+    check_ancestry(d, caller_uid=euid, run_root=run_root)
     try:
         phys = os.path.realpath(d)
     except OSError as exc:
@@ -203,7 +405,7 @@ def check_trusted_run_dir(run_dir: str) -> str:
     if not os.path.isdir(phys):
         raise ValidationError(f"cannot resolve {d}")
     if phys != d:
-        check_ancestry(phys, caller_uid=euid)
+        check_ancestry(phys, caller_uid=euid, run_root=run_root)
 
     return d
 

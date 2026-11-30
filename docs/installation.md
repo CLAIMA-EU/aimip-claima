@@ -1,7 +1,7 @@
 # Installing aimip-claima
 
 This page takes you from an empty directory to a working installation of aimip-claima and a first test run. The command
-is `aimip`. Plan for about an hour: 10–45 minutes for the installer, then a 20 GB download and a few minutes on a GPU
+is `aimip`. Plan for about an hour: 20–40 minutes for the installer, then a 20 GB download and a few minutes on a GPU
 for the test run.
 
 Everything goes into one directory of your choice, the **prefix**:
@@ -25,9 +25,9 @@ These pages describe the development version on `main`. For the latest release, 
 | you need | how to check |
 |---|---|
 | an NVIDIA GPU: A100, H100, GH200 or newer | `nvidia-smi` on a GPU node |
-| an NVIDIA driver for CUDA 13.0 or newer | `nvidia-smi` shows `CUDA Version: 13.0` (or higher) in its first lines |
-| a container runtime (Apptainer, Singularity, Docker or Podman), **or** Python 3.12 | `apptainer --version`, `singularity --version`, `docker --version`, `podman --version`, `python3.12 --version` |
-| disk space: about 25 GB for the software, plus the models you use (20 GB for the first test model, about 260 GB for all of them) | `df -h /big/disk` |
+| an NVIDIA driver for CUDA 13.0 or newer | `nvidia-smi` shows `CUDA Version: 13.0` (or higher) in its first lines (older CUDA 12.x drivers: see [Special situations](#special-situations)) |
+| a container runtime (Apptainer, Singularity, Docker or Podman), **or** Python 3.12 with `venv` (`python3.12 -m venv --help`) | `apptainer --version`, `singularity --version`, `docker --version`, `podman --version`, `python3.12 --version` |
+| disk space: ~10 GB for the software in container mode (~25 GB while `--build` runs) or ~15–35 GB in native mode, plus the models you use (20 GB for the first test model, ~250 GB / ~230 GiB on disk for all 22 models) | `df -h /big/disk` |
 | internet access where you install and where you prepare runs (none at all: see [clusters without internet](#clusters-without-internet-for-example-marenostrum-5)) | `python3 -c "import urllib.request; urllib.request.urlopen('https://huggingface.co')"` |
 | `bash`, `git`, `python3` (3.8 or newer, for the installer itself), `tar`, `sha256sum` | |
 
@@ -42,15 +42,14 @@ Answer one question: **does your machine have Apptainer, Singularity, Docker or 
 
 - **Yes: use container mode.** Every library comes inside one image, so nothing on the machine can break it, and
   results are reproducible across machines. On HPC clusters this is usually Apptainer or Singularity.
-- **No: use native mode.** The installer creates Python virtual environments. You need Python 3.12 and, for the
-  DLESyM, ArchesClimate-SSP and ArchesWeather models, a C/C++ compiler.
+- **No: use native mode.** The installer creates Python virtual environments. You need Python 3.12 (including `venv` / `ensurepip`) and, when building `--with-emu`, `--with-camulator` or `--with-sdyff`, a C/C++ compiler (`c++`, `g++` or `clang++`).
 
-Both modes give the same `aimip` command, the same run directories and, in our tests, the same numbers.
+Both modes give the same `aimip` command, the same run directories and, in our tests, the same numbers. Use `install/install-container.sh` or `install/install-native.sh` rather than plain `pip install .`: the 22 models span conflicting software stacks and require the isolated environments the installers set up.
 
 ## 3. Choose two directories
 
 - **The prefix** holds the software and the model data. Put it on a large disk, not in a home directory with a
-  small quota: the models alone can take up to 260 GB.
+  small quota: all 22 models take about 250 GB (~230 GiB) on disk (~175 GB / ~163 GiB downloaded).
 - **The run root** is where your runs are written. A ten-year run writes tens of gigabytes. A scratch file system is
   fine, but copy results you want to keep if your site deletes old files there.
 
@@ -72,7 +71,7 @@ takes a while, and a dropped connection would stop it.
 ### 5a. Container mode on a Slurm cluster (Apptainer or Singularity)
 
 ```bash
-export APPTAINER_TMPDIR=/tmp        # unpack images on a local disk (see "Apptainer is slow" below)
+export APPTAINER_TMPDIR=/tmp        # node-local disk, NEVER Lustre or GPFS (see "Apptainer is slow" below)
 
 install/install-container.sh \
     --prefix /big/disk/aimip \
@@ -86,10 +85,15 @@ install/install-container.sh \
 | option | what to give |
 |---|---|
 | `--site generic-slurm` | the settings preset. Use `levante` on DKRZ Levante (then `--partition` is not needed), `local` for a machine without a scheduler |
+| `--run-root /big/disk/aimip-runs` | where runs are written (recommended on clusters so runs do not fill `$HOME`) |
 | `--partition gpu` | the Slurm partition with GPUs on your cluster (`sinfo` lists them) |
 | `--account myproject` | the account your GPU hours are charged to, or `none` if your cluster has no accounts |
-| `--gres gpu:1` | optional: how to ask for one GPU, if your cluster needs another form (for example `gpu:a100:1`) |
-| `--build` | builds the image on this machine (30–40 minutes, no root needed). Leave it out only for a release version: then the installer downloads the ready image `ghcr.io/claima-eu/aimip-claima:<version>` instead |
+| `--gres gpu:1` | optional: how to ask for one GPU, if your cluster needs another form (for example `gpu:a100:1`), or `none` if your partition assigns GPUs automatically |
+| `--mem 64G` | optional: memory per job, or `none` to omit `#SBATCH --mem` on clusters whose GPU partitions allocate memory per GPU automatically |
+| `--qos <qos>` / `--constraint <arch>` | optional: default Slurm `--qos` or `--constraint` (`--constraint` takes one feature token, no `&` or `\|`; for a boolean expression such as `a100&80gb`, use `SBATCH_CONSTRAINT`; `--hint none` omits `#SBATCH --hint=nomultithread`) |
+| `--build` | builds the image on this machine (20–40 minutes, no root needed). Leave it out only for a release version: then the installer downloads the ready image `ghcr.io/claima-eu/aimip-claima:<version>` instead |
+
+For any other cluster-specific Slurm flag that aimip-claima does not write into `job.sbatch` (such as a reservation), export the matching `SBATCH_*` environment variable before `aimip submit` (for example `export SBATCH_RESERVATION=myres`, `SBATCH_QOS=...`, or `SBATCH_CONSTRAINT=...`); `sbatch` reads them directly.
 
 The installer first writes the settings, so a missing option stops it within seconds. It then builds the image (log
 in `/big/disk/aimip/build/build-<version>.log`), writes the command `/big/disk/aimip/bin/aimip` and tests it. It ends
@@ -104,7 +108,7 @@ Next:
   ...
 ```
 
-The container sees your files read-only, except the run root and the data directory.
+The container sees your files read-only, except the run root and the data directory (pass `--ro-bind <dir>` to mount extra read-only directories). Note that the launcher pins the absolute path of the container runtime (`apptainer` or `singularity`) found during installation, so GPU compute nodes must provide it at that same path.
 
 ### 5b. Container mode on a workstation (Docker or Podman, no Slurm)
 
@@ -141,8 +145,8 @@ The `--site`, `--partition` and `--account` options are the same as in 5a (`--si
 |---|---|---|
 | none | the Ai2 models: the ACE family and SamudrACE | |
 | `--with-emu` | also DLESyM, ArchesClimate-SSP, ArchesWeather and ArchesWeatherGen, Samudra-OM4, MD-1.5, cBottle-3d | needs a C/C++ compiler |
-| `--with-camulator` | also CAMulator | a separate environment |
-| `--with-sdyff` | also Spherical DYffusion | a separate environment |
+| `--with-camulator` | also CAMulator | a separate x86_64 environment (needs a C/C++ compiler; PyTorch 2.4.1 for CUDA 12.1 — A100/H100 only, not ARM or Blackwell) |
+| `--with-sdyff` | also Spherical DYffusion | a separate x86_64 environment (needs a C/C++ compiler; PyTorch 2.4.1 for CUDA 12.1 — A100/H100 only, not ARM or Blackwell) |
 
 `--python /path/to/python3.12` picks the interpreter if `python3.12` is not on your `PATH`. `--dry-run` checks the
 options without installing anything. At the end the installer runs the test suite in the new environment and prints
@@ -210,10 +214,10 @@ every file and prints what it downloads. To download in advance:
 
 ```bash
 aimip fetch -m ace2-era5           # one model
-aimip setup --models all           # all models: about 160 GiB of downloads, about 260 GB on disk
+aimip setup --models all           # all 22 models: ~175 GB (~163 GiB) of downloads, ~250 GB (~230 GiB) on disk
 ```
 
-On clusters that limit work on login nodes, run `aimip setup` in a CPU job. `aimip show <model>` shows whether a
+On clusters that limit work on login nodes, run `aimip setup` in a CPU job if your compute nodes have internet access, or on a login or data-transfer node otherwise. `aimip show <model>` shows whether a
 model is installed and how much it needs.
 
 | model | download |
@@ -239,6 +243,8 @@ own run roots. Only the owner can download models: when someone else needs a mod
 
 aimip-claima refuses checkpoints and input files that someone else could have changed: they must belong to `root`, to you
 or to the owner of the installation, and must not be writable by group or others (`chmod go-w <file>`).
+
+If your `--run-root` (`'/gpfs/scratch/myproject/${USER}/aimip-runs'`) sits under a shared project directory that is group-writable with the `setgid` bit (`drwxrws---`, `drwxrwsr-x`), aimip-claima refuses it by default; pass `--allow-group-parents` to the installer to accept a `setgid` project parent strictly above your private run root (the choice applies to everyone who uses this installation, and `aimip doctor` will note the parent and its group). Members of that project group can rename your run root, and while aimip-claima refuses a replacement it finds at a check, it cannot notice one made while a native job is starting — if you do not trust every member of the group, use a run root whose parents are not group-writable.
 
 ## Special situations
 
@@ -270,28 +276,29 @@ where there is internet (`aimip run …` without `--local`), and put the `aimip 
 **No internet anywhere on the cluster** (you can log in and copy files in, but nothing can be downloaded): see
 [the next section](#clusters-without-internet-for-example-marenostrum-5).
 
-**A web proxy.** Set `https_proxy` (and `http_proxy`) before installing and before `aimip run`.
+**A web proxy.** Export `https_proxy` and `http_proxy` (plus `no_proxy` and, if your site uses a custom TLS certificate bundle, `SSL_CERT_FILE` or `REQUESTS_CA_BUNDLE`) before installing and before `aimip fetch`, `aimip setup`, or `aimip run`; container and native modes forward them for downloads and staging while keeping compute-node `exec-fme` jobs offline. Custom CA files must belong to `root` or you (missing or shared-account CA files are ignored with a warning); files in `aimip.lock` are verified by SHA-256 after download, whereas per-run staged data (DLESyM, Samudra-OM4) and `aimip chat` traffic rely on your trust in the site proxy.
 
-**Apptainer is slow** (every `aimip` command takes minutes and prints "Converting SIF file to temporary sandbox").
-Apptainer is unpacking the image on a slow shared file system. Point its temporary directory at a local disk, and add
-the line to your `~/.bashrc`:
+**Apptainer is slow** (every `aimip` command takes minutes or hangs and prints "Converting SIF file to temporary sandbox" / `tmp-rootfs`).
+On clusters where unprivileged Apptainer cannot mount `.sif` squashfs images directly, Apptainer unpacks the image into `APPTAINER_TMPDIR` on **every** `aimip` call. Putting `APPTAINER_TMPDIR` on a shared parallel file system (**Lustre, GPFS or NFS**, such as `/work` or `/scratch`) creates hundreds of thousands of small-file metadata operations and can hang `aimip doctor` for 45+ minutes instead of ~1 minute on node-local `/tmp`. Always keep `APPTAINER_TMPDIR` on a **node-local disk** (`/tmp`, `/dev/shm`, or node-local NVMe `$SLURM_TMPDIR` — never Lustre or GPFS; check `df -hT /tmp` and allow at least 20 GB per concurrent unpacked container), and add the line to your `~/.bashrc` (the installer and `aimip` launcher also skip shared file systems when `APPTAINER_TMPDIR` is unset and warn if it points to one):
 
 ```bash
-export APPTAINER_TMPDIR=/tmp
+export APPTAINER_TMPDIR=/tmp        # or node-local $SLURM_TMPDIR — NEVER Lustre or GPFS
 ```
 
 **The image build stops at `mksquashfs`** on a shared login node: too many threads. Run the installer again with
-`AIMIP_BUILD_THREADS=2` in front of it.
+`AIMIP_BUILD_THREADS=2` in front of it. If the login node disables unprivileged user namespaces / fakeroot for `apptainer build`, build the `.sif` image on a workstation or VM of the same architecture and copy it into `<prefix>/images/aimip-<version>.sif` (or prepare an offline bundle with `aimip bundle`), then run `install-container.sh` without `--build`.
 
-**aarch64 machines (NVIDIA GH200).** There is no published aarch64 image, so the installer builds one (it switches
+**Clusters with CUDA 12.x drivers.** The default environments install PyTorch `2.14.0+cu130` (requiring an NVIDIA driver supporting CUDA 13.0+). On a cluster whose host driver supports CUDA 12.x only, use native mode with a matching PyTorch wheel index (for example `AIMIP_TORCH_INDEX=https://download.pytorch.org/whl/cu128 install/install-native.sh ...`); note that bit-for-bit agreement is qualified against CUDA 13.0 (`cu130`).
+
+**aarch64 machines (ARM GPU nodes such as GH200) and Blackwell GPUs (B100/B200, RTX 50 series).** There is no published aarch64 image, so the installer builds one (it switches
 to `--build` by itself; about 10 minutes on a GH200 node with a fast local `/tmp`). The image runs only on the
 architecture it was built for. Where the login nodes are x86_64 and the GPU nodes aarch64, install and use aimip-claima
-on a GPU node, in a batch job or an interactive allocation, and run with `--local`.
+on a GPU node, in a batch job or an interactive allocation, and run with `--local` (if the aarch64 GPU nodes have no internet while the x86_64 login nodes do, download model data into `<prefix>/data` from an x86_64 login node or prepare an offline bundle on an internet-connected aarch64 machine with `aimip bundle`). Note that `camulator` and `spherical-dyffusion` run in their own environment pinned to PyTorch 2.4.1 for CUDA 12.1 (`2.4.1+cu121`), which has no build for Blackwell GPUs (`B100/B200`, `RTX 50` series; `sm_100+`) or for ARM (`aarch64`). Run these two models on an A100 or H100 node; all other models use PyTorch for CUDA 13 (`2.14.0+cu130`; see [Known limits](../README.md#known-limits)).
 
-On aarch64, the `aimip` command unpacks the image for every call (about 9 seconds and 15 GB in `APPTAINER_TMPDIR`). On
+On aarch64, the `aimip` command unpacks the image (`--unsquash`) only for GPU runs (`exec-fme`, and `run` or `ic` with `--local`; about 9 seconds and 15 GB in `APPTAINER_TMPDIR`, so ensure at least 20 GB free per concurrent GPU job via `df -hT /tmp` or point `APPTAINER_TMPDIR` at a node-local NVMe `$SLURM_TMPDIR` — never Lustre or GPFS), while lightweight metadata and status commands mount the image file directly. On
 the GH200 nodes we tested, the fme models failed at their first step with `cuFFT error: CUFFT_INTERNAL_ERROR` when the
 image was read from a mounted image file, and worked when it was unpacked. `--unsquash no` (or `yes`) on the installer
-switches this off (or on, on other machines).
+switches this off (or on, on other machines), and `APPTAINER_UNSQUASH=1` (or `0`) overrides it per command.
 
 **GPUs older than A100.** The DLESyM HEALPix kernel is compiled for A100, H100 and GH200 (compute capability 8.0 and
 9.0). For another GPU, add its compute capability to `TORCH_CUDA_ARCH_LIST` in `container/Dockerfile` (then install
@@ -338,7 +345,7 @@ workstation will do.
 4. Copy it to the cluster, to where the installation should live there:
 
    ```bash
-   rsync -a /big/disk/aimip-bundle/ mycluster:/gpfs/projects/myproject/aimip/
+   rsync -a --chmod=go-w /big/disk/aimip-bundle/ mycluster:/gpfs/projects/myproject/aimip/
    ```
 
 **On the cluster:**
@@ -351,9 +358,11 @@ workstation will do.
    ```bash
    cd /gpfs/projects/myproject/aimip/aimip-claima
    install/install-container.sh --prefix /gpfs/projects/myproject/aimip \
-       --run-root /gpfs/scratch/myproject/aimip-runs \
+       --run-root '/gpfs/scratch/myproject/${USER}/aimip-runs' \
        --site generic-slurm --partition <partition> --account <project>
    ```
+
+   If the installer refuses a group-writable parent directory, read [One installation for a whole group](#one-installation-for-a-whole-group) before adding `--allow-group-parents`.
 
 6. Check the copied files against the lock file (nothing is downloaded when they are all there) and the installation:
 
@@ -368,7 +377,7 @@ workstation will do.
    instead of waiting for a network that is not there.
 
 To add models later, fetch them on the machine with internet, make a bundle of the new models, copy its `data/`
-directory into the installation on the cluster (`rsync -a <bundle>/data/ mycluster:/gpfs/projects/myproject/aimip/data/`)
+directory into the installation on the cluster (`rsync -a --chmod=go-w <bundle>/data/ mycluster:/gpfs/projects/myproject/aimip/data/`)
 and run `aimip fetch -m <model>` there. To update aimip-claima, make a new bundle with the new version and install
 from it.
 
@@ -382,15 +391,13 @@ What does not work on such a cluster:
   --start …` downloads the extra files) before you make the bundle; it includes the extra files it finds.
 - **Docker or Podman** on the machine with internet: `aimip bundle` needs the Apptainer or Singularity image file.
 
-**Job options that aimip-claima does not write,** such as the QoS that MareNostrum 5 uses to choose a queue: set them as
-Slurm environment variables before `aimip submit`, for example `export SBATCH_QOS=<your QoS>`. `sbatch` reads
-these variables, and they take precedence over the job script.
+**Extra Slurm flags,** such as the QoS that MareNostrum 5 uses to choose a queue: pass `--qos <your QoS>` (and `--mem none` if the partition forbids `#SBATCH --mem`) to the installer or `aimip run`, or set Slurm environment variables before `aimip submit` (for example `export SBATCH_QOS=<your QoS>` or `export SBATCH_RESERVATION=<res>`).
 
 ## Changing the settings later
 
 `aimip site show` prints the current defaults. Every run can override them (`--partition`, `--account`, `--gres`,
-`--cpus-per-task`, `--mem`, `--time`; see the [user guide](user-guide.md#running-on-a-cluster)). To change the
-defaults, run the installer again with the same `--prefix` and the new options: it keeps the image and the data that
+`--cpus-per-task`, `--mem`, `--qos`, `--constraint`, `--hint`, `--time`; see the [user guide](user-guide.md#running-on-a-cluster)). To change the
+defaults, run the installer again with the same `--prefix` and the new options (in native mode, pass `--reconfigure` so `site.json` and `bin/aimip` are updated offline without rebuilding the Python environments): it keeps the image, environments and data that
 are already there.
 
 ## Updating
@@ -401,8 +408,9 @@ git pull
 install/install-container.sh --prefix /big/disk/aimip ... --build    # the same options as before
 ```
 
-Run the installer again with the same options (native mode: `install/install-native.sh` as before). A new version
-builds a new image; the model data are kept. Each run directory records the aimip-claima version it was prepared with.
+Run the installer again with the same options (native mode: `install/install-native.sh` as before; existing optional environments `venv-emu`, `venv-camulator` and `venv-sdyff` are rebuilt cleanly in lockstep so `aimip` stays at the same version everywhere). Passing `--build`
+(or installing a new release version) builds a new image and replaces the old one; the model data are kept. Each run
+directory records the aimip-claima version it was prepared with.
 
 ## Uninstalling
 
@@ -416,13 +424,15 @@ nothing else, except `~/.aimip/` if you stored credentials for the assistant the
 | `--prefix DIR` | yes | yes | where to install (required) |
 | `--site generic-slurm \| local \| levante` | yes | yes | the settings preset: any Slurm cluster, a machine without a scheduler, or DKRZ Levante |
 | `--partition P`, `--account A\|none`, `--gres G\|none` | yes | yes | Slurm defaults for every run |
-| `--run-root R` | yes | yes | where runs go (default: `$HOME/aimip-runs`; on Levante `/scratch/<letter>/<user>/aimip-runs`) |
+| `--run-root R` | yes | yes | where runs go (default: `$HOME/aimip-runs`, with a warning on Slurm presets — pass a scratch/project path on clusters; on Levante `/scratch/<letter>/<user>/aimip-runs`) |
+| `--allow-group-parents` | yes | yes | allow a `setgid` (`2775`/`2770`) group-writable project parent strictly above your private `--run-root` (default: refused; see [One installation for a whole group](#one-installation-for-a-whole-group)) |
 | `--build` | yes | | build the image here instead of downloading it |
 | `--image REF` | yes | | use another image, for example a copy in your site's registry |
 | `--runtime auto\|apptainer\|singularity\|docker\|podman` | yes | | which container runtime to use (default: the first one found, in this order: Apptainer, Singularity, Podman, Docker) |
-| `--unsquash auto\|yes\|no` | yes | | unpack the image for every call (default: on aarch64 only) |
+| `--unsquash auto\|yes\|no` | yes | | unpack the image for GPU runs (default: on aarch64 only) |
 | `--with-emu`, `--with-camulator`, `--with-sdyff` | | yes | which model environments to build (table in 5c) |
 | `--python PATH` | | yes | the Python 3.12 interpreter to use |
+| `--reconfigure` | | yes | update `site.json` and `bin/aimip` in an existing native installation without rebuilding Python environments |
 | `--dry-run` | | yes | check the options and write the settings only |
 
 The presets are in `install/presets/`. The defaults of `generic-slurm`: one GPU (`gpu:1`), 16 CPUs, 64 GB of memory,

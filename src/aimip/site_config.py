@@ -93,6 +93,16 @@ class SiteConfig:
     extra_ro_binds: tuple[str, ...] = ("/work",)
     allowed_run_roots: tuple[str, ...] = ()
     gpu_check: str = "nvidia-smi"
+    qos: str = ""
+    constraint: str = ""
+    hint: str = "nomultithread"
+    allow_group_parents: bool = False
+
+    def __post_init__(self) -> None:
+        for attr in ("account", "gres", "mem", "qos", "constraint", "hint"):
+            val = getattr(self, attr)
+            if isinstance(val, str) and val.strip().lower() == "none":
+                object.__setattr__(self, attr, "")
 
     def validate(self, *, allow_change_me: bool = False) -> SiteConfig:
         """Validate all fields of this `SiteConfig`."""
@@ -128,11 +138,20 @@ class SiteConfig:
 
             if self.gres:
                 validate_slurm_token(self.gres, "site gres")
+            if self.qos:
+                validate_slurm_token(self.qos, "site qos")
+            if self.constraint:
+                validate_slurm_token(self.constraint, "site constraint")
+            if self.hint not in ("", "nomultithread"):
+                raise ValidationError(
+                    f"Invalid site hint {self.hint!r}: expected 'nomultithread' or 'none'."
+                )
 
             validate_int_range(
                 self.cpus_per_task, "site cpus_per_task", min_value=1, max_value=256
             )
-            validate_slurm_mem(self.mem)
+            if self.mem:
+                validate_slurm_mem(self.mem)
             validate_slurm_time(self.max_time)
         else:
             if self.partition and self.partition != "CHANGE_ME":
@@ -141,16 +160,27 @@ class SiteConfig:
                 validate_slurm_token(self.account, "site account")
             if self.gres:
                 validate_slurm_token(self.gres, "site gres")
+            if self.qos:
+                validate_slurm_token(self.qos, "site qos")
+            if self.constraint:
+                validate_slurm_token(self.constraint, "site constraint")
+            if self.hint not in ("", "nomultithread"):
+                raise ValidationError(
+                    f"Invalid site hint {self.hint!r}: expected 'nomultithread' or 'none'."
+                )
             validate_int_range(
                 self.cpus_per_task, "site cpus_per_task", min_value=1, max_value=256
             )
-            validate_slurm_mem(self.mem)
+            if self.mem:
+                validate_slurm_mem(self.mem)
             validate_slurm_time(self.max_time)
 
         for bind_path in self.extra_ro_binds:
             validate_safe_path(bind_path, label="site extra_ro_binds entry")
         for root_path in self.allowed_run_roots:
             validate_safe_path(root_path, label="site allowed_run_roots entry")
+        if not isinstance(self.allow_group_parents, bool):
+            raise ValidationError("site.json 'allow_group_parents' must be a boolean.")
 
         return self
 
@@ -166,6 +196,12 @@ class SiteConfig:
                 "mem": self.mem,
                 "max_time": self.max_time,
             }
+            if self.qos:
+                sbatch_block["qos"] = self.qos
+            if self.constraint:
+                sbatch_block["constraint"] = self.constraint
+            if self.hint != "nomultithread":
+                sbatch_block["hint"] = self.hint
         else:
             sbatch_block = {}
 
@@ -180,6 +216,8 @@ class SiteConfig:
         }
         if self.allowed_run_roots:
             payload["allowed_run_roots"] = list(self.allowed_run_roots)
+        if self.allow_group_parents:
+            payload["allow_group_parents"] = True
         return payload
 
     @classmethod
@@ -280,6 +318,9 @@ class SiteConfig:
             "cpus_per_task", "cpus_per_task", "cpus", default=def_cpus
         )
         mem = str(_pick("mem", "mem", default=def_mem))
+        qos = str(_pick("qos", "qos", default=""))
+        constraint = str(_pick("constraint", "constraint", default=""))
+        hint = str(_pick("hint", "hint", default="nomultithread"))
         max_time = str(
             _pick(
                 "max_time",
@@ -302,6 +343,9 @@ class SiteConfig:
         allowed_run_roots = tuple(str(x) for x in raw_allowed if x)
 
         gpu_check = str(raw.get("gpu_check") or "nvidia-smi")
+        raw_agp = raw.get("allow_group_parents", False)
+        if not isinstance(raw_agp, bool):
+            raise ValidationError("site.json 'allow_group_parents' must be a boolean.")
 
         return cls(
             name=name,
@@ -317,6 +361,10 @@ class SiteConfig:
             extra_ro_binds=extra_ro_binds,
             allowed_run_roots=allowed_run_roots,
             gpu_check=gpu_check,
+            qos=qos,
+            constraint=constraint,
+            hint=hint,
+            allow_group_parents=raw_agp,
         ).validate(allow_change_me=True)
 
 
@@ -371,7 +419,7 @@ def load_site_config(explicit_path: str | None = None) -> SiteConfig:
 
 def init_site_config(
     *,
-    preset: str = "levante",
+    preset: str = "generic-slurm",
     out_path: str | None = None,
     scheduler: str | None = None,
     runtime: str | None = None,
@@ -380,10 +428,14 @@ def init_site_config(
     gres: str | None = None,
     cpus_per_task: int | None = None,
     mem: str | None = None,
+    qos: str | None = None,
+    constraint: str | None = None,
+    hint: str | None = None,
     max_time: str | None = None,
     run_root: str | None = None,
     extra_ro_binds: Sequence[str] | None = None,
     allowed_run_roots: Sequence[str] | None = None,
+    allow_group_parents: bool | None = None,
     overwrite: bool = False,
 ) -> tuple[str, SiteConfig]:
     """Build, validate, and write `site.json` (`$AIMIP_HOME/site.json` or `out_path`)."""
@@ -411,7 +463,10 @@ def init_site_config(
         account=norm_account if norm_account is not None else base.account,
         gres=norm_gres if norm_gres is not None else base.gres,
         cpus_per_task=cpus_per_task if cpus_per_task is not None else base.cpus_per_task,
-        mem=mem if mem is not None else base.mem,
+        mem=mem.strip() if mem is not None else base.mem,
+        qos=qos.strip() if qos is not None else base.qos,
+        constraint=constraint.strip() if constraint is not None else base.constraint,
+        hint=hint.strip() if hint is not None else base.hint,
         max_time=max_time if max_time is not None else base.max_time,
         run_root=run_root if run_root is not None else base.run_root,
         extra_ro_binds=(
@@ -421,6 +476,11 @@ def init_site_config(
             tuple(allowed_run_roots)
             if allowed_run_roots is not None
             else base.allowed_run_roots
+        ),
+        allow_group_parents=(
+            bool(allow_group_parents)
+            if allow_group_parents is not None
+            else base.allow_group_parents
         ),
     ).validate(allow_change_me=False)
 

@@ -1077,6 +1077,42 @@ def _atomic_stage_file(src_path: str, dst_path: str) -> None:
                 pass
 
 
+_OFFLINE_NETWORK_TOKENS: tuple[str, ...] = (
+    "offline",
+    "localentrynotfound",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "nodename nor servname",
+    "getaddrinfo failed",
+    "connection refused",
+    "connection reset",
+    "network is unreachable",
+    "no route to host",
+    "max retries exceeded",
+    "connecttimeout",
+    "readtimeout",
+    "timed out",
+)
+
+_OFFLINE_DOWNLOAD_HINT = (
+    " (if this node has no internet access, run 'aimip fetch' on a login node, or prepare an "
+    "offline bundle with 'aimip bundle' and pass '--no-fetch' — see docs/installation.md#clusters-without-internet-for-example-marenostrum-5)"
+)
+
+
+def _offline_download_hint(exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return ""
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return _OFFLINE_DOWNLOAD_HINT
+    combined = f"{type(exc).__name__}: {exc}".lower()
+    if exc.__cause__ is not None:
+        combined += f" {type(exc.__cause__).__name__}: {exc.__cause__}".lower()
+    if any(tok in combined for tok in _OFFLINE_NETWORK_TOKENS):
+        return _OFFLINE_DOWNLOAD_HINT
+    return ""
+
+
 def download_hf_artifact(
     *,
     repo: str,
@@ -1121,7 +1157,7 @@ def download_hf_artifact(
         )
     except Exception as exc:  # noqa: BLE001
         raise ConfigError(
-            f"Failed to download {repo}/{path_in_repo} (revision={revision}): {exc}"
+            f"Failed to download {repo}/{path_in_repo} (revision={revision}): {exc}{_offline_download_hint(exc)}"
         ) from exc
 
     _atomic_stage_file(cached_blob, validated_dst)
@@ -1193,18 +1229,26 @@ def download_zenodo_artifact(
             ) from exc
     except OSError as exc:
         raise ConfigError(
-            f"Failed to download Zenodo {record}/{filename} from {url}: {exc}"
+            f"Failed to download Zenodo {record}/{filename} from {url}: {exc}{_offline_download_hint(exc)}"
         ) from exc
 
     if expected_size is not None:
         got_size = os.path.getsize(part_path)
         if got_size != expected_size:
+            try:
+                os.unlink(part_path)
+            except OSError:
+                pass
             raise ValidationError(
                 f"Zenodo download {filename} size mismatch: expected {expected_size}, got {got_size}."
             )
     if expected_md5 and expected_md5 != MD5_TBD:
         got_md5 = md5_file(part_path)
         if got_md5.lower() != expected_md5.lower():
+            try:
+                os.unlink(part_path)
+            except OSError:
+                pass
             raise ValidationError(
                 f"Zenodo download {filename} MD5 mismatch: expected {expected_md5.lower()}, got {got_md5}."
             )
@@ -1523,7 +1567,8 @@ def ensure_arches_code(
 
     code_parent = os.path.dirname(target_dir) or "/"
     os.makedirs(code_parent, exist_ok=True)
-    tmp_archive = os.path.join(code_parent, f".arches_{ARCHES_COMMIT[:12]}_{uuid.uuid4().hex}.tar.gz")
+    tmp_archive = os.path.join(code_parent, f".arches_{ARCHES_COMMIT[:12]}.tar.gz")
+    part_archive = f"{tmp_archive}.part"
     try:
         if archive_url.startswith("file://"):
             local_src = validate_safe_path(
@@ -1533,29 +1578,23 @@ def ensure_arches_code(
                 raise ConfigError(f"ArchesClimate-SSP local archive not found: {local_src}")
             shutil.copyfile(local_src, tmp_archive)
         else:
-            req = urllib.request.Request(
-                archive_url, headers={"User-Agent": f"aimip-setup/{__version__}"}
-            )  # noqa: S310 - pinned HTTPS GitHub archive URL
-            try:
-                with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310
-                    with open(tmp_archive, "wb") as out_fh:
-                        while True:
-                            chunk = resp.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            out_fh.write(chunk)
-            except urllib.error.HTTPError as exc:
-                raise ConfigError(
-                    f"Failed to download ArchesClimate-SSP archive from {archive_url}: HTTP {exc.code}"
-                ) from exc
-            except OSError as exc:
-                raise ConfigError(
-                    f"Failed to download ArchesClimate-SSP archive from {archive_url}: {exc}"
-                ) from exc
+            download_url_artifact(
+                url=archive_url,
+                dst_path=tmp_archive,
+                expected_size=ARCHES_ARCHIVE_SIZE,
+                timeout_seconds=timeout_seconds,
+            )
 
         res = extract_and_verify_arches_archive(tmp_archive, target_dir)
         res["downloaded"] = True
         return res
+    except ValidationError:
+        if os.path.exists(part_archive):
+            try:
+                os.unlink(part_archive)
+            except OSError:
+                pass
+        raise
     finally:
         if os.path.exists(tmp_archive):
             try:
@@ -1618,11 +1657,15 @@ def download_url_artifact(
         else:
             raise ConfigError(f"Failed to download {fname} from {url}: HTTP {exc.code}") from exc
     except OSError as exc:
-        raise ConfigError(f"Failed to download {fname} from {url}: {exc}") from exc
+        raise ConfigError(f"Failed to download {fname} from {url}: {exc}{_offline_download_hint(exc)}") from exc
 
     if expected_size is not None:
         got_size = os.path.getsize(part_path)
         if got_size != expected_size:
+            try:
+                os.unlink(part_path)
+            except OSError:
+                pass
             raise ValidationError(
                 f"Download {fname} size mismatch: expected {expected_size}, got {got_size}."
             )
@@ -1709,8 +1752,9 @@ def ensure_md15_code_and_weights(
     code_parent = os.path.dirname(code_target) or "/"
     os.makedirs(code_parent, exist_ok=True)
     tmp_archive = os.path.join(
-        code_parent, f".md15_{_md15_mod.MD15_COMMIT[:12]}_{uuid.uuid4().hex}.tar.gz"
+        code_parent, f".md15_{_md15_mod.MD15_COMMIT[:12]}.tar.gz"
     )
+    part_archive = f"{tmp_archive}.part"
     try:
         download_url_artifact(
             url=eff_url,
@@ -1729,6 +1773,13 @@ def ensure_md15_code_and_weights(
         )
         res["downloaded"] = True
         return res
+    except ValidationError:
+        if os.path.exists(part_archive):
+            try:
+                os.unlink(part_archive)
+            except OSError:
+                pass
+        raise
     finally:
         if os.path.exists(tmp_archive):
             try:
@@ -1802,8 +1853,9 @@ def ensure_camulator_code(
     os.makedirs(code_parent, exist_ok=True)
     tmp_archive = os.path.join(
         code_parent,
-        f".camulator_{_camulator_mod.CAMULATOR_CODE_COMMIT[:12]}_{uuid.uuid4().hex}.tar.gz",
+        f".camulator_{_camulator_mod.CAMULATOR_CODE_COMMIT[:12]}.tar.gz",
     )
+    part_archive = f"{tmp_archive}.part"
     try:
         download_url_artifact(
             url=eff_url,
@@ -1821,6 +1873,13 @@ def ensure_camulator_code(
         )
         res["downloaded"] = True
         return res
+    except ValidationError:
+        if os.path.exists(part_archive):
+            try:
+                os.unlink(part_archive)
+            except OSError:
+                pass
+        raise
     finally:
         if os.path.exists(tmp_archive):
             try:
@@ -1894,8 +1953,9 @@ def ensure_sdyff_code(
     os.makedirs(code_parent, exist_ok=True)
     tmp_archive = os.path.join(
         code_parent,
-        f".sdyff_{_sdyff_mod.SDYFF_CODE_COMMIT[:12]}_{uuid.uuid4().hex}.tar.gz",
+        f".sdyff_{_sdyff_mod.SDYFF_CODE_COMMIT[:12]}.tar.gz",
     )
+    part_archive = f"{tmp_archive}.part"
     try:
         download_url_artifact(
             url=eff_url,
@@ -1913,6 +1973,13 @@ def ensure_sdyff_code(
         )
         res["downloaded"] = True
         return res
+    except ValidationError:
+        if os.path.exists(part_archive):
+            try:
+                os.unlink(part_archive)
+            except OSError:
+                pass
+        raise
     finally:
         if os.path.exists(tmp_archive):
             try:

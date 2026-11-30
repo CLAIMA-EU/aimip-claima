@@ -1545,3 +1545,280 @@ def test_ensure_writable_home_moves_read_only_home_to_tmpdir(tmp_path: pathlib.P
     monkeypatch.setenv("HOME", str(own_home))
     train_exec._ensure_writable_home()
     assert os.environ["HOME"] == str(own_home)
+
+
+def _collect_backend_supported_models() -> list[tuple[str, str, str]]:
+    from aimip.train_plan import TRAIN_BACKENDS, train_backend
+
+    rows: list[tuple[str, str, str]] = []
+    for family in sorted(TRAIN_BACKENDS):
+        backend = train_backend(family)
+        if backend is None:
+            continue
+        for model_name, meta in sorted(backend.SUPPORTED.items()):
+            rows.append((family, model_name, str(meta["venv"])))
+    assert len(rows) >= 11
+    return rows
+
+
+_ALL_BACKEND_SUPPORTED_MODELS = _collect_backend_supported_models()
+
+
+@pytest.mark.parametrize(
+    ("family", "model_name", "venv_key"),
+    _ALL_BACKEND_SUPPORTED_MODELS,
+    ids=[f"{fam}:{mdl}" for fam, mdl, _ in _ALL_BACKEND_SUPPORTED_MODELS],
+)
+def test_backend_python_all_supported_models(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    model_name: str,
+    venv_key: str,
+) -> None:
+    """Every backend `SUPPORTED` entry picks `/opt/aimip/<venv>` in containers, `<AIMIP_HOME>/<venv>` natively, and raises with the prefix path when missing natively."""
+    opt_root = tmp_path / "opt_aimip"
+    home_root = tmp_path / "native_prefix"
+    home_root.mkdir()
+    opt_py = opt_root / venv_key / "bin" / "python"
+    opt_py.parent.mkdir(parents=True)
+    opt_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    opt_py.chmod(0o755)
+
+    monkeypatch.setattr(train_exec, "_CONTAINER_AIMIP_ROOT", str(opt_root))
+    monkeypatch.setenv("AIMIP_HOME", str(home_root))
+    plan = {"backend": family, "model": model_name}
+
+    # Container case: 64-hex AIMIP_IMAGE_SHA and host prefix without venv -> /opt/aimip/<venv>/bin/python.
+    monkeypatch.setenv("AIMIP_IMAGE_SHA", "a" * 64)
+    assert train_exec._backend_python(plan) == str(opt_py)
+
+    # Native without the venv (even when /opt/aimip/<venv> exists) -> raises ConfigError with the prefix path.
+    monkeypatch.setenv("AIMIP_IMAGE_SHA", "native")
+    expected_home_py = home_root / venv_key / "bin" / "python"
+    with pytest.raises(ConfigError) as exc_info:
+        train_exec._backend_python(plan)
+    assert str(expected_home_py) in str(exc_info.value)
+
+    # Native with the venv -> picks <AIMIP_HOME>/<venv>/bin/python over /opt/aimip/<venv>/bin/python.
+    expected_home_py.parent.mkdir(parents=True)
+    expected_home_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    expected_home_py.chmod(0o755)
+    assert train_exec._backend_python(plan) == str(expected_home_py)
+
+
+# Explicit allow-list for direct HOME / tilde-cache accesses across `src/aimip/train*.py` and `src/aimip/train_backends/*.py`.
+_HOME_GUARD_ALLOWLIST: dict[tuple[str, str, str], str] = {
+    (
+        "src/aimip/train_exec.py",
+        "_ensure_writable_home",
+        'os.environ.get("HOME"',
+    ): "Reads current HOME to verify whether it is an existing writable directory.",
+    (
+        "src/aimip/train_exec.py",
+        "_ensure_writable_home",
+        'os.environ["HOME"]',
+    ): "Redirects non-writable container HOME to the per-run writable TMPDIR.",
+}
+
+
+def test_readonly_home_static_guard() -> None:
+    """Static guard over `src/aimip/train*.py` and `src/aimip/train_backends/*.py` for HOME/tilde accesses and `_ensure_writable_home()` entry points."""
+    import ast
+    import io
+    import tokenize
+
+    for key, reason in _HOME_GUARD_ALLOWLIST.items():
+        assert isinstance(reason, str) and reason.strip() and "\n" not in reason, f"Missing one-line reason for {key}"
+
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    targets = sorted({*repo_root.glob("src/aimip/train*.py"), *repo_root.glob("src/aimip/train_backends/*.py")})
+    assert len(targets) >= 17
+
+    patterns: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ('expanduser("~', ('expanduser("~', "expanduser('~")),
+        ("Path.home()", ("Path.home(",)),
+        ('os.environ.get("HOME"', ('os.environ.get("HOME"', "os.environ.get('HOME'", 'os.getenv("HOME"', "os.getenv('HOME'")),
+        (
+            'os.environ["HOME"]',
+            (
+                'os.environ["HOME"]',
+                "os.environ['HOME']",
+                'os.environ.setdefault("HOME"',
+                "os.environ.setdefault('HOME'",
+            ),
+        ),
+        ('"~/.cache"', ('"~/.cache"', "'~/.cache'")),
+    )
+
+    def _starts_with_ensure_writable_home(stmts: list[ast.stmt]) -> bool:
+        idx = 0
+        if (
+            idx < len(stmts)
+            and isinstance(stmts[idx], ast.Expr)
+            and isinstance(stmts[idx].value, ast.Constant)
+            and isinstance(stmts[idx].value.value, str)
+        ):
+            idx += 1
+        if (
+            idx < len(stmts)
+            and isinstance(stmts[idx], ast.ImportFrom)
+            and stmts[idx].module == "train_exec"
+            and len(stmts[idx].names) == 1
+            and stmts[idx].names[0].name == "_ensure_writable_home"
+            and stmts[idx].names[0].asname is None
+        ):
+            idx += 1
+        if idx >= len(stmts):
+            return False
+        stmt = stmts[idx]
+        return (
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Name)
+            and stmt.value.func.id == "_ensure_writable_home"
+            and not stmt.value.args
+            and not stmt.value.keywords
+        )
+
+    def _is_dunder_main_if(node: ast.AST) -> bool:
+        if not isinstance(node, ast.If):
+            return False
+        test = node.test
+        if not isinstance(test, ast.Compare):
+            return False
+        if len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or len(test.comparators) != 1:
+            return False
+        left, right = test.left, test.comparators[0]
+        return (
+            isinstance(left, ast.Name)
+            and left.id == "__name__"
+            and isinstance(right, ast.Constant)
+            and right.value == "__main__"
+        ) or (
+            isinstance(right, ast.Name)
+            and right.id == "__name__"
+            and isinstance(left, ast.Constant)
+            and left.value == "__main__"
+        )
+
+    unexpected_hits: list[str] = []
+    seen_allow_keys: set[tuple[str, str, str]] = set()
+    main_blocks: list[str] = []
+    unchecked_mains: list[str] = []
+    exec_train_checked = False
+
+    for path in targets:
+        rel = path.relative_to(repo_root).as_posix()
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel)
+
+        func_spans: list[tuple[int, int, str]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                func_spans.append((node.lineno, node.end_lineno or node.lineno, node.name))
+                if rel == "src/aimip/train_exec.py" and node.name == "exec_train":
+                    assert _starts_with_ensure_writable_home(node.body), "exec_train must call _ensure_writable_home() first"
+                    exec_train_checked = True
+            elif _is_dunder_main_if(node):
+                loc = f"{rel}:{node.lineno}"
+                main_blocks.append(loc)
+                if not _starts_with_ensure_writable_home(node.body):
+                    unchecked_mains.append(loc)
+
+        comment_cols: dict[int, int] = {}
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.COMMENT:
+                comment_cols[tok.start[0]] = tok.start[1]
+
+        for lineno, raw_line in enumerate(src.splitlines(), start=1):
+            code_line = raw_line[: comment_cols[lineno]] if lineno in comment_cols else raw_line
+            enclosing = "<module>"
+            best_span = 10**9
+            for start_ln, end_ln, fn_name in func_spans:
+                if start_ln <= lineno <= end_ln and (end_ln - start_ln) <= best_span:
+                    enclosing = fn_name
+                    best_span = end_ln - start_ln
+            for canonical, needles in patterns:
+                if any(needle in code_line for needle in needles):
+                    hit_key = (rel, enclosing, canonical)
+                    if hit_key in _HOME_GUARD_ALLOWLIST:
+                        seen_allow_keys.add(hit_key)
+                    else:
+                        unexpected_hits.append(f"{rel}:{lineno} ({enclosing}) matched {canonical}: {code_line.strip()}")
+
+    assert exec_train_checked, "src/aimip/train_exec.py:exec_train not found"
+    assert len(main_blocks) >= 10, f"Expected __main__ blocks in train_exec + backends, saw {main_blocks}"
+    assert unchecked_mains == [], f"__main__ blocks missing leading _ensure_writable_home(): {unchecked_mains}"
+    assert unexpected_hits == [], "Disallowed HOME / tilde-cache hits:\n" + "\n".join(unexpected_hits)
+    assert seen_allow_keys == set(_HOME_GUARD_ALLOWLIST), (
+        f"Stale _HOME_GUARD_ALLOWLIST entries: {set(_HOME_GUARD_ALLOWLIST) - seen_allow_keys}"
+    )
+
+
+def test_readonly_home_behaviour_subprocess(tmp_path: pathlib.Path) -> None:
+    """`python -I -c` with non-existent HOME and writable TMPDIR keeps all library caches inside TMPDIR."""
+    root = tmp_path.resolve()
+    ro_parent = root / "ro_parent"
+    ro_parent.mkdir()
+    bad_home = ro_parent / "nonexistent_home"
+    job_tmp = root / "job_tmpdir"
+    job_tmp.mkdir()
+    src_dir = pathlib.Path(__file__).resolve().parents[1] / "src"
+
+    script = (
+        "import importlib, json, os, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "bad_home, job_tmp = sys.argv[2], sys.argv[3]\n"
+        "assert os.environ.get('HOME') == bad_home\n"
+        "assert not os.path.exists(bad_home)\n"
+        "import aimip.train_exec as train_exec\n"
+        "train_exec._ensure_writable_home()\n"
+        "assert os.environ['HOME'] == job_tmp, os.environ['HOME']\n"
+        "assert os.environ['XDG_CACHE_HOME'] == os.path.join(job_tmp, '.cache'), os.environ['XDG_CACHE_HOME']\n"
+        "imported = []\n"
+        "for mod_name in ('physicsnemo', 'warp', 'hydra', 'lightning'):\n"
+        "    try:\n"
+        "        importlib.import_module(mod_name)\n"
+        "        imported.append(mod_name)\n"
+        "    except ImportError:\n"
+        "        continue\n"
+        "print(json.dumps({'home': os.environ['HOME'], 'xdg': os.environ['XDG_CACHE_HOME'], 'imported': imported}))\n"
+    )
+
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "USER": os.environ.get("USER", "aimip"),
+        "HOME": str(bad_home),
+        "TMPDIR": str(job_tmp),
+        "TMP": str(job_tmp),
+        "TEMP": str(job_tmp),
+        "LC_ALL": "C",
+    }
+    if "LD_LIBRARY_PATH" in os.environ:
+        env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
+
+    ro_parent.chmod(0o555)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(src_dir), str(bad_home), str(job_tmp)],
+            env=env,
+            cwd=str(job_tmp),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        ro_parent.chmod(0o755)
+
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["home"] == str(job_tmp)
+    assert payload["xdg"] == str(job_tmp / ".cache")
+    assert not bad_home.exists()
+    outside = [
+        str(p)
+        for p in root.rglob("*")
+        if p not in (ro_parent, job_tmp) and job_tmp not in p.parents
+    ]
+    assert outside == [], f"Unexpected writes outside TMPDIR: {outside}"
