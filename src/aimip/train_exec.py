@@ -1052,8 +1052,22 @@ def _run_bounded_smoke_finalize(plan: dict[str, Any], segment_deadline: float) -
 # ----------------------------------------------------------------------------- exec-train
 
 
+def _ensure_writable_home() -> None:
+    """Point HOME (and the XDG cache) at TMPDIR when HOME cannot be written.
+
+    In the container HOME stays the read-only host path (Apptainer does not let the wrapper override it), and
+    trainer libraries create caches there (physicsnemo, warp kernels). The job's TMPDIR is the per-run /tmp."""
+    home = os.environ.get("HOME") or ""
+    if home and os.path.isdir(home) and os.access(home, os.W_OK | os.X_OK):
+        return
+    tmp = tempfile.gettempdir()
+    os.environ["HOME"] = tmp
+    os.environ.setdefault("XDG_CACHE_HOME", os.path.join(tmp, ".cache"))
+
+
 def exec_train(run_dir: str) -> int:
     """One array task: decide, run one segment of the trainer, record it. Returns the process exit code."""
+    _ensure_writable_home()
     from .submit import check_trusted_run_dir
 
     segment_started = time.monotonic()
@@ -1488,6 +1502,7 @@ TRAIN_TRUSTED_FILES = (PLAN_FILE, CONFIG_FILE, SCRIPT_FILE, JOBID_FILE)
 
 
 if __name__ == "__main__":
+    _ensure_writable_home()
     if sys.argv[1:2] == ["--smoke-forecast"]:
         sys.exit(_smoke_forecast_cli(sys.argv[2:]))
     if len(sys.argv) == 3 and sys.argv[1] in ("--smoke-finalize", "--smoke-data"):

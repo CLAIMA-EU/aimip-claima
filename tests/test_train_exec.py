@@ -1526,3 +1526,22 @@ def test_backend_python_prefers_aimip_home_venv_and_falls_back_to_opt_aimip(
 
     # 4. `fme` models return `sys.executable` directly without probing `venv-*`.
     assert train_exec._backend_python({"backend": "fme", "model": "ace2-era5"}) == sys.executable
+
+
+def test_ensure_writable_home_moves_read_only_home_to_tmpdir(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A HOME the job cannot write (the container case) is replaced by TMPDIR; a writable HOME stays."""
+    job_tmp = tmp_path / "job-tmp"
+    job_tmp.mkdir()
+    monkeypatch.setattr(train_exec.tempfile, "gettempdir", lambda: str(job_tmp))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+
+    monkeypatch.setenv("HOME", str(tmp_path / "missing-home"))
+    train_exec._ensure_writable_home()
+    assert os.environ["HOME"] == str(job_tmp)
+    assert os.environ["XDG_CACHE_HOME"] == str(job_tmp / ".cache")
+
+    own_home = tmp_path / "own-home"
+    own_home.mkdir()
+    monkeypatch.setenv("HOME", str(own_home))
+    train_exec._ensure_writable_home()
+    assert os.environ["HOME"] == str(own_home)
