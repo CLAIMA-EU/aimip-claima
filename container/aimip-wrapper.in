@@ -888,6 +888,7 @@ for ((i=0; i<n; i++)); do
 done
 # Training outputs are validated inside the caller's already-mounted run root.
 if [ "${1:-}" = train ] && { [ "${2:-}" = new ] || [ "${2:-}" = smoke ]; }; then RW=(); fi
+TRAIN_TMP=""
 if [ "${1:-}" = "exec-fme" ]; then
   [ -n "${2:-}" ] || die "usage: aimip exec-fme <run-dir>"
   safe_path "$2"; trusted_dir "${2%/}"
@@ -895,8 +896,13 @@ if [ "${1:-}" = "exec-fme" ]; then
   RW+=("$2")
 elif [ "${1:-}" = "exec-train" ]; then
   [ -n "${2:-}" ] || die "usage: aimip exec-train <run-dir>"
-  safe_path "$2"; trusted_dir "${2%/}"; trusted_train_files "${2%/}"
+  safe_path "$2"; TRAIN_DIR=${2%/}; [ -n "$TRAIN_DIR" ] || die "usage: aimip exec-train <run-dir>"
+  trusted_dir "$TRAIN_DIR"; trusted_train_files "$TRAIN_DIR"
   verify_container_image
+  TRAIN_TMP="$TRAIN_DIR/tmp"
+  [ -L "$TRAIN_TMP" ] && die "refusing symlinked $TRAIN_TMP"
+  mkdir -p "$TRAIN_TMP" && chmod 700 "$TRAIN_TMP" || die "cannot create $TRAIN_TMP"
+  [ ! -L "$TRAIN_TMP" ] && [ -d "$TRAIN_TMP" ] && [ -O "$TRAIN_TMP" ] || die "untrusted $TRAIN_TMP"
   RW+=("$2")
 else
   verify_container_image
@@ -931,6 +937,7 @@ for d in ${RW[@]+"${RW[@]}"}; do
   [ -w "$base" ] || die "not writable: $base"
   MOUNTS+=("$base:$base:rw")
 done
+[ -n "$TRAIN_TMP" ] && MOUNTS+=("$TRAIN_TMP:/tmp:rw")
 KEYENV=(); KEYNAMES=()   # credentials are forwarded only for `chat` or `ui`, and never as KEY=value in argv
 if [ "${1:-}" = "chat" ] || [ "${1:-}" = "ui" ]; then
   for v in AIMIP_AGENT_MODEL AIMIP_GEMINI_VERTEX_PROJECT AIMIP_GEMINI_VERTEX_LOCATION; do
@@ -982,7 +989,8 @@ IMG_SHA=$(read_expected_image_sha)
 OMP_SAFE=${OMP_NUM_THREADS:-16}; OMP_SAFE=${OMP_SAFE//,/;}
 ENVS=("AIMIP_HOME=$PREFIX" "AIMIP_PLAYGROUND=$PREFIX" "AIMIP_DATA=$DATA" "AIMIP_IMAGE_SHA=$IMG_SHA" "AIMIP_DEFAULT_OUT_ROOT=$RUN_ROOT" "AIMIP_STATE=$STATE_DIR"
       "AIMIP_USER=$U" "AIMIP_SCHEDULER=$SCHEDULER" "AIMIP_SITE_CONFIG=$PREFIX/site.json" "AIMIP_EXTRA_RO_BINDS=$EXTRA_RO" "AIMIP_DATA_MODE=$DATA_MODE" "AIMIP_CHAT_LOG_DIR=$RUN_ROOT/chat-logs" "HOME=/tmp" "HF_HOME=$DATA/.hf" "OMP_NUM_THREADS=$OMP_SAFE" ${KEYENV[@]+"${KEYENV[@]}"} ${DOCENV[@]+"${DOCENV[@]}"})
-if [ "${1:-}" = "exec-train" ]; then  # the training job only: the allocation's ids and devices (commas become ';')
+if [ "${1:-}" = "exec-train" ]; then  # the training job only: per-run /tmp TMPDIR and the allocation's ids/devices (commas become ';')
+  ENVS+=("TMPDIR=/tmp")
   for v in CUDA_VISIBLE_DEVICES SLURM_JOB_ID SLURM_ARRAY_JOB_ID SLURM_ARRAY_TASK_ID SLURM_ARRAY_TASK_COUNT SLURM_JOB_NUM_NODES SLURM_GPUS_ON_NODE; do
     val=${!v:-}; val=${val//,/;}
     case "$val" in ""|*[!A-Za-z0-9_:\;.-]*) continue;; esac
