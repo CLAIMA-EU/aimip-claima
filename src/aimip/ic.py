@@ -184,13 +184,19 @@ def inspect_ic_file(path: str) -> ICFileInfo:
     )
 
 
-def list_model_ics(model: ModelSpec) -> list[ICFileInfo]:
+def list_model_ics(
+    model: ModelSpec,
+    *,
+    data_dir: str | None = None,
+    playground_dir: str | None = None,
+) -> list[ICFileInfo]:
     """Decode and return `ICFileInfo` for every shipped/staged atmosphere IC file of *model*."""
     paths = list(model.ic_files)
     if not paths and model.family == "md":
-        from .registry import resolve_data_dir
+        from .registry import resolve_data_dir, resolve_playground_dir
 
-        data_root = resolve_data_dir()
+        resolved_pg = resolve_playground_dir(playground_dir)
+        data_root = resolve_data_dir(data_dir, playground_dir=resolved_pg)
         if data_root:
             md_ic_dir = os.path.join(data_root, "inputs", model.name, "ic")
             if os.path.isdir(md_ic_dir) and not os.path.islink(md_ic_dir):
@@ -364,6 +370,10 @@ def prepare_spin(
         raise ValidationError("Spin --from requires at least one shipped IC timestamp.")
 
     if lora_path is not None:
+        if model.is_coupled:
+            raise ConfigError(
+                f"--lora single-module checkpoint override is not supported for coupled model {model.name!r}."
+            )
         validate_visible_input_path(lora_path, label="--lora checkpoint path")
 
     normalized_from = [

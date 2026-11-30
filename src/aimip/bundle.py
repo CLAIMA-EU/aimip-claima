@@ -17,10 +17,11 @@ import datetime
 import json
 import os
 import shutil
+import stat
 from collections.abc import Sequence
 from typing import Any
 
-from . import __version__
+from . import SOURCE_IGNORE_PATTERNS, __version__
 from .errors import ConfigError
 
 # models that download data each time a run is prepared, so they cannot run without internet
@@ -82,8 +83,37 @@ def _copy_file(src: str, dst: str) -> None:
         shutil.copy2(src, dst)
 
 
+def _verify_in_tree_symlinks(tree_dir: str) -> None:
+    """Ensure *tree_dir* is not a symlink and every symlink inside it stays strictly within *tree_dir*."""
+    if os.path.islink(tree_dir):
+        raise ConfigError(f"Refusing symlinked directory when bundling: {tree_dir}", field="models")
+    root_abs = os.path.abspath(tree_dir)
+    root_real = os.path.realpath(tree_dir)
+    for dirpath, dirnames, filenames in os.walk(root_abs, followlinks=False):
+        for name in (*dirnames, *filenames):
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full):
+                link_target = os.readlink(full)
+                if os.path.isabs(link_target):
+                    raise ConfigError(
+                        f"Refusing absolute symlink inside bundled directory: {full} -> {link_target}",
+                        field="models",
+                    )
+                lex_dest = os.path.normpath(os.path.join(dirpath, link_target))
+                real_dest = os.path.realpath(os.path.join(dirpath, link_target))
+                if (lex_dest != root_abs and not lex_dest.startswith(root_abs + os.sep)) or (
+                    real_dest != root_real and not real_dest.startswith(root_real + os.sep)
+                ):
+                    raise ConfigError(
+                        f"Refusing escaping symlink inside bundled directory: {full} -> {link_target}",
+                        field="models",
+                    )
+
+
 def _source_tree(source: str | None) -> str:
     """A source tree of this version that holds the installer: --source, or the copy inside the image."""
+    if isinstance(source, str) and source.strip() and not source.startswith("/"):
+        source = os.path.abspath(source.strip())
     for cand in ([source] if source else []) + ["/opt/aimip/src"]:
         if cand and os.path.isfile(os.path.join(cand, "install", "install-container.sh")):
             ver_file = os.path.join(cand, "container", "VERSION")
@@ -112,6 +142,8 @@ def make_bundle(models: Sequence[str], out: str, *, source: str | None = None, p
     data_dir = resolve_data_dir(data_dir, playground_dir=prefix)
     if not prefix or not data_dir:
         raise ConfigError("Cannot find the installation (AIMIP_HOME / AIMIP_DATA are not set).", field="prefix")
+    if isinstance(out, str) and out.strip() and not out.startswith("/"):
+        out = os.path.abspath(out.strip())
     out = validate_safe_path(out, label="--out")
     if os.path.exists(out) and os.listdir(out):
         raise ConfigError(f"{out} exists and is not empty; give a new directory.", field="out")
@@ -120,32 +152,112 @@ def make_bundle(models: Sequence[str], out: str, *, source: str | None = None, p
         raise ConfigError(f"The image {image} is missing.", field="image")
     src_tree = _source_tree(source)
     contents = bundle_contents(models, data_dir)
+    croot = (os.environ.get("AIMIP_CONTAINER_OPT_ROOT") or "").strip().rstrip("/")
+    if not croot:
+        import sys
+
+        if os.path.realpath(sys.executable).startswith("/opt/aimip/"):
+            croot = "/opt/aimip"
+    if croot:
+        from .registry import build_default_registry_payload
+
+        reg_by_name = {m["name"]: m for m in build_default_registry_payload()["models"]}
+        for m in models:
+            fam = (reg_by_name.get(m) or {}).get("family")
+            if fam == "camulator" and not os.access(os.path.join(croot, "venv-camulator", "bin", "python"), os.X_OK):
+                raise ConfigError(
+                    f"Cannot bundle {m}: this container image does not include {croot}/venv-camulator "
+                    "(PyTorch 2.4.1+cu121 provides x86_64 CUDA wheels only; rebuild on x86_64 with --build).",
+                    field="models",
+                )
+            if fam == "sdyff" and not os.access(os.path.join(croot, "venv-sdyff", "bin", "python"), os.X_OK):
+                raise ConfigError(
+                    f"Cannot bundle {m}: this container image does not include {croot}/venv-sdyff "
+                    "(PyTorch 2.4.1+cu121 provides x86_64 CUDA wheels only; rebuild on x86_64 with --build).",
+                    field="models",
+                )
     if contents["missing"]:
         raise ConfigError(
             "Some files of these models are not here yet: " + ", ".join(contents["missing"][:5])
             + (" …" if len(contents["missing"]) > 5 else "") + f". Download them first: "
             + " ".join(f"aimip fetch -m {m};" for m in models), field="models")
+    if "cbottle-3d" in set(models):
+        from .train_backends.cbottle import CBOTTLE_TRAIN_COARSE_SHA256
+        from .train_plan import sha256_file
+
+        cb_cands = (
+            os.path.join(data_dir, "train-references", "cbottle-3d", "source", "scripts", "train_coarse.py"),
+            os.path.join(data_dir, "code", "cBottle", "scripts", "train_coarse.py"),
+        )
+        cb_ok = False
+        for cand in cb_cands:
+            if os.path.islink(cand):
+                raise ConfigError(f"Refusing symlinked cBottle scripts/train_coarse.py: {cand}", field="models")
+            if os.path.isfile(cand):
+                if sha256_file(cand) != CBOTTLE_TRAIN_COARSE_SHA256:
+                    raise ConfigError(
+                        f"cBottle scripts/train_coarse.py SHA-256 mismatch at {cand}; "
+                        "re-run `aimip train parity cbottle-3d --fetch-reference`.",
+                        field="models",
+                    )
+                cb_ok = True
+                break
+        if not cb_ok:
+            raise ConfigError(
+                "cbottle-3d needs the authors' training code: run "
+                "`aimip train parity cbottle-3d --fetch-reference` first",
+                field="models",
+                next_command="aimip train parity cbottle-3d --fetch-reference",
+            )
+
+    extra_data_dirs: list[str] = []
+    seen_dirs = set(contents["code_dirs"])
+    for m in models:
+        ref_rel = f"train-references/{m}"
+        ref_path = os.path.join(data_dir, ref_rel)
+        if ref_rel not in seen_dirs and (os.path.isdir(ref_path) or os.path.islink(ref_path)):
+            extra_data_dirs.append(ref_rel)
+            seen_dirs.add(ref_rel)
+    cb_code_path = os.path.join(data_dir, "code", "cBottle")
+    if "cbottle-3d" in set(models) and "code/cBottle" not in seen_dirs and (
+        os.path.isdir(cb_code_path) or os.path.islink(cb_code_path)
+    ):
+        extra_data_dirs.append("code/cBottle")
+        seen_dirs.add("code/cBottle")
+    all_code_dirs = list(contents["code_dirs"]) + extra_data_dirs
+    for rel in all_code_dirs:
+        _verify_in_tree_symlinks(os.path.join(data_dir, rel))
+        if rel.startswith("train-references/"):
+            ref_src_dir = os.path.join(data_dir, rel, "source")
+            if os.path.lexists(ref_src_dir):
+                _verify_in_tree_symlinks(ref_src_dir)
 
     os.makedirs(out, exist_ok=True)
     total = os.path.getsize(image) + sum(contents["files"].values())
     progress(f"aimip bundle: {len(contents['files'])} files of {', '.join(models)} and the image "
              f"({total / 2**30:.1f} GiB) -> {out}")
     _copy_file(image, os.path.join(out, "images", os.path.basename(image)))
+    src_sha_file = os.path.join(prefix, "image.src.sha256")
+    if os.path.isfile(src_sha_file):
+        src_sha = open(src_sha_file, encoding="utf-8").read().strip()
+        if src_sha:
+            with open(os.path.join(out, "images", f"aimip-{__version__}.src.sha256"), "w", encoding="utf-8") as sfh:
+                sfh.write(src_sha + "\n")
     for i, (rel, _) in enumerate(sorted(contents["files"].items()), 1):
         _copy_file(os.path.join(data_dir, rel), os.path.join(out, "data", rel))
         if i % 50 == 0:
             progress(f"  {i}/{len(contents['files'])} files")
-    for rel in contents["code_dirs"]:
-        shutil.copytree(os.path.join(data_dir, rel), os.path.join(out, "data", rel), symlinks=False)
+    for rel in all_code_dirs:
+        shutil.copytree(os.path.join(data_dir, rel), os.path.join(out, "data", rel), symlinks=True)
     shutil.copytree(src_tree, os.path.join(out, "aimip-claima"), symlinks=False,
-                    ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache", "build", "*.egg-info"))
+                    ignore=shutil.ignore_patterns(*SOURCE_IGNORE_PATTERNS))
     manifest = {
         "aimip_version": __version__,
         "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "models": list(models),
         "image": f"images/{os.path.basename(image)}",
         "files": contents["files"],
-        "code_dirs": contents["code_dirs"],
+        "code_dirs": all_code_dirs,
         "bytes": total,
     }
     with open(os.path.join(out, "bundle.json"), "w", encoding="utf-8") as fh:
@@ -153,6 +265,15 @@ def make_bundle(models: Sequence[str], out: str, *, source: str | None = None, p
         fh.write("\n")
     with open(os.path.join(out, "BUNDLE.md"), "w", encoding="utf-8") as fh:
         fh.write(_instructions(models))
+    for dirpath, _dirnames, filenames in os.walk(out, followlinks=False):
+        dst_st = os.lstat(dirpath)
+        if not stat.S_ISLNK(dst_st.st_mode) and (dst_st.st_mode & 0o022):
+            os.chmod(dirpath, dst_st.st_mode & ~0o022)
+        for fname in filenames:
+            fpath = os.path.join(dirpath, fname)
+            fst = os.lstat(fpath)
+            if not stat.S_ISLNK(fst.st_mode) and (fst.st_mode & 0o022):
+                os.chmod(fpath, fst.st_mode & ~0o022)
     progress(f"aimip bundle: done. Next: copy {out} to the cluster and follow {out}/BUNDLE.md")
     return manifest
 
@@ -167,7 +288,7 @@ It becomes the installation directory (the prefix) on a cluster without internet
 1. Copy it to the cluster, to where the installation should live:
 
    ```bash
-   rsync -a <this directory>/ mycluster:/path/to/aimip/
+   rsync -a --chmod=go-w <this directory>/ mycluster:/path/to/aimip/
    ```
 
 2. On the cluster, load Apptainer or Singularity if it is a module, then run the installer with that directory as

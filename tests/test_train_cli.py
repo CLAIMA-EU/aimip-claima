@@ -604,3 +604,75 @@ def test_parity_json_exit_status_follows_verdict(monkeypatch, capsys, verdict, r
     doc = json.loads(capsys.readouterr().out)
     assert doc["ok"] is ok_expected
     assert doc["result"]["verdict"] == verdict
+
+
+def test_fetch_reference_failure_exits_nonzero_with_clean_message(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`aimip train parity <model> --fetch-reference` returns non-zero with one clean message (no traceback) on read-only data or network failure."""
+    import subprocess
+    import sys
+    import urllib.error
+    import urllib.request
+    import aimip.train_parity as train_parity_mod
+
+    src_dir = pathlib.Path(__file__).resolve().parents[1] / "src"
+    ro_data = tmp_path / "ro_data"
+    ro_data.mkdir()
+    ro_data.chmod(0o555)
+    try:
+        for model in ("dlesym-v0-isccp", "cbottle-3d"):
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "HOME": str(tmp_path),
+                "AIMIP_DATA": str(ro_data),
+                "LC_ALL": "C",
+            }
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); from aimip.cli import main; raise SystemExit(main(sys.argv[2:]))",
+                    str(src_dir),
+                    "train",
+                    "parity",
+                    model,
+                    "--fetch-reference",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if os.geteuid() != 0:
+                assert proc.returncode != 0, f"{model}: expected non-zero exit on read-only AIMIP_DATA"
+                assert "Traceback" not in proc.stderr and "Traceback" not in proc.stdout
+                assert proc.stderr.strip().startswith("aimip error:")
+    finally:
+        ro_data.chmod(0o755)
+
+    # Network failure on a writable data dir also frames cleanly via AimipError and returns non-zero (text and --json).
+    rw_data = tmp_path / "rw_data"
+    rw_data.mkdir()
+    monkeypatch.setenv("AIMIP_DATA", str(rw_data))
+
+    def _offline_urlretrieve(*_a: Any, **_kw: Any) -> Any:
+        raise urllib.error.URLError("network unreachable")
+
+    monkeypatch.setattr(urllib.request, "urlretrieve", _offline_urlretrieve)
+    capsys.readouterr()
+    rc_txt = main(["train", "parity", "cbottle-3d", "--fetch-reference"])
+    captured_txt = capsys.readouterr()
+    assert rc_txt != 0
+    assert "Traceback" not in captured_txt.err and "Traceback" not in captured_txt.out
+    assert captured_txt.err.strip().startswith("aimip error:")
+
+    rc_json = main(["train", "parity", "cbottle-3d", "--fetch-reference", "--json"])
+    captured_json = capsys.readouterr()
+    assert rc_json != 0
+    assert "Traceback" not in captured_json.err
+    err_doc = json.loads(captured_json.out)
+    assert err_doc["ok"] is False

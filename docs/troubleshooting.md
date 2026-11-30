@@ -17,7 +17,7 @@ Every error message of aimip-claima says what was wrong, and most end with a `ne
 | `no container runtime found` | install Apptainer, Singularity, Docker or Podman, or use [native mode](installation.md#5c-native-mode-no-container) |
 | the installer cannot fetch the image | development versions have no published image: add `--build`. For a release, check internet access to `ghcr.io` (and `https_proxy`) |
 | the image build stops at `mksquashfs` | too many threads on a shared login node: run the installer again with `AIMIP_BUILD_THREADS=2` in front of it |
-| every `aimip` command takes minutes ("Converting SIF file to temporary sandbox") | Apptainer unpacks the image on a slow file system: `export APPTAINER_TMPDIR=/tmp` |
+| every `aimip` command takes minutes or hangs ("Converting SIF file to temporary sandbox" / `tmp-rootfs`) | Apptainer is unpacking the image on Lustre/GPFS/NFS instead of a node-local disk: `export APPTAINER_TMPDIR=/tmp` (never Lustre or GPFS) |
 | `environment is missing` (DLESyM, ArchesClimate-SSP, ArchesWeather, ...) | container mode: install again with the current version; native mode: install with `--with-emu` (or `--with-camulator`, `--with-sdyff`) |
 | `the geoarches source is not installed` (ArchesWeather) | the installation is older than ArchesWeather support: install again |
 
@@ -42,7 +42,7 @@ Every error message of aimip-claima says what was wrong, and most end with a `ne
 | `path must be absolute`, `refusing path` | use absolute paths with only letters, digits and `. _ / + -`; no spaces, no `~`, no `..` |
 | `run/output paths must live under <run root>` | `--out` points outside your run root: use `--name` instead, or a path under the run root |
 | `path will not be visible inside the container` | your `--ic` or `--lora` file is outside the run root and the installation: copy it into your run root |
-| `Unknown model '<model>'` from `aimip ic list` | `ic list` reads the files of downloaded models: download the model first (`aimip fetch -m <model>`), or use `aimip show <model>` |
+| `Model '<model>' is not downloaded yet` from `aimip ic list` | `ic list` reads the NetCDF IC files of downloaded models: download the model first (`aimip fetch -m <model>`), or use `aimip show <model>` for its published start dates |
 
 ## While starting a run (`aimip submit`)
 
@@ -50,6 +50,7 @@ Every error message of aimip-claima says what was wrong, and most end with a `ne
 |---|---|
 | `not an aimip-generated script`, `unexpected line` | `job.sbatch` was edited. aimip-claima submits only the scripts it wrote: prepare the run again with the options you need (`--time`, `--partition`, ...) |
 | `run directory is group- or world-writable` | `chmod go-w <run directory>` |
+| `a parent directory is writable by others without sticky bit` | choose a `--run-root` whose parents are not group-writable (a personal scratch directory); or, if it sits under a shared `setgid` (`2775`) project directory whose group members you trust, re-run the installer with `--allow-group-parents` ([installation.md](installation.md#one-installation-for-a-whole-group)) |
 | `run directory is not owned by you` | you tried to start somebody else's run: prepare your own |
 | `plan changed, approve again` | something in the run (a file, a resource) changed after it was approved: approve the new plan ([console.md](console.md)) |
 

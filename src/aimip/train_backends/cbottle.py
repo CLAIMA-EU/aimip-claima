@@ -594,6 +594,14 @@ def plan_extra(spec: Any, init_mode: str, opts: dict[str, Any]) -> dict[str, Any
             f"{model_name}: LoRA is not supported by cBottle-3d (use full fine-tuning).",
             field="lora",
         )
+    data_root = _resolve_data_root(opts)
+    train_coarse_path = resolve_cbottle_train_coarse_path({"data_root": data_root}, required=False)
+    if train_coarse_path is None:
+        raise ConfigError(
+            f"{model_name} needs the authors' training code: run `aimip train parity {model_name} --fetch-reference` first",
+            field="model",
+            next_command=f"aimip train parity {model_name} --fetch-reference",
+        )
     if not bool(opts.get("smoke", False)):
         raise ConfigError(
             f"{model_name}: non-smoke training is not yet supported because the full HPX-6 "
@@ -611,8 +619,6 @@ def plan_extra(spec: Any, init_mode: str, opts: dict[str, Any]) -> dict[str, Any
             "requires a separate multi-GPU configuration.",
             field="gpus",
         )
-
-    data_root = _resolve_data_root(opts)
 
     experts: dict[str, dict[str, Any]] = {}
     model_summary: dict[str, Any] | None = None
@@ -644,8 +650,6 @@ def plan_extra(spec: Any, init_mode: str, opts: dict[str, Any]) -> dict[str, Any
     if req_batch < 1:
         raise ConfigError(f"{model_name}: batch_size must be >= 1 (got {req_batch}).", field="batch_size")
     effective_batch_size = max(MIN_EFFECTIVE_BATCH_SIZE, req_batch)
-
-    train_coarse_path = resolve_cbottle_train_coarse_path({"data_root": data_root}, required=False)
 
     return {
         "backend": "cbottle",
@@ -1420,6 +1424,9 @@ def _train_segment(run_dir: str, segment: int) -> int:
 
 
 if __name__ == "__main__":
+    from ..train_exec import _ensure_writable_home
+
+    _ensure_writable_home()
     if len(sys.argv) == 4 and sys.argv[1] == "--train":
         try:
             sys.exit(_train_segment(sys.argv[2], int(sys.argv[3])))

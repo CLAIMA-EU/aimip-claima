@@ -49,6 +49,7 @@ PLAN_FLAGS: tuple[str, ...] = (
     "--forcing-set",
     "--name",
     "--out",
+    "--output",
     "--config",
     "--monthly",
     "--no-monthly",
@@ -63,6 +64,9 @@ PLAN_FLAGS: tuple[str, ...] = (
     "--gres",
     "--cpus-per-task",
     "--mem",
+    "--qos",
+    "--constraint",
+    "--hint",
     "--time",
     "--job-name",
     "--site-config",
@@ -108,11 +112,11 @@ _aimip_completions() {{
             return 0
             ;;
         --task)
-            COMPREPLY=( $(compgen -W "amip slab-ocean coupled scenario ocean" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "amip slab-ocean coupled scenario ocean generator" -- "${{cur}}") )
             return 0
             ;;
         --family)
-            COMPREPLY=( $(compgen -W "fme e2s-dlesym arches samudra md camulator cbottle sdyff emu" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "fme e2s-dlesym arches geoarches samudra md camulator cbottle sdyff emu" -- "${{cur}}") )
             return 0
             ;;
         --status)
@@ -211,18 +215,48 @@ _aimip_completions() {{
                 COMPREPLY=( $(compgen -W "list spin" -- "${{cur}}") )
                 return 0
             fi
+            case "${{subcmd}}" in
+                list)
+                    COMPREPLY=( $(compgen -W "-m --model --json --registry --playground --data" -- "${{cur}}") )
+                    return 0
+                    ;;
+                spin)
+                    COMPREPLY=( $(compgen -W "-m --model --from --to --out --ocean-out --spin-dir --seed --lora --forcing-set --no-fetch --dry-run --submit --local --collect --print-sbatch-path --json --registry --playground --data --partition --account --gres --cpus-per-task --mem --qos --constraint --hint --time --job-name --site-config" -- "${{cur}}") )
+                    return 0
+                    ;;
+            esac
             ;;
         lora)
             if [[ ${{COMP_CWORD}} -eq 2 ]]; then
                 COMPREPLY=( $(compgen -W "info scale" -- "${{cur}}") )
                 return 0
             fi
+            case "${{subcmd}}" in
+                info)
+                    COMPREPLY=( $(compgen -W "--json" -- "${{cur}}") )
+                    return 0
+                    ;;
+                scale)
+                    COMPREPLY=( $(compgen -W "--alpha --out --json" -- "${{cur}}") )
+                    return 0
+                    ;;
+            esac
             ;;
         site)
             if [[ ${{COMP_CWORD}} -eq 2 ]]; then
                 COMPREPLY=( $(compgen -W "init show" -- "${{cur}}") )
                 return 0
             fi
+            case "${{subcmd}}" in
+                init)
+                    COMPREPLY=( $(compgen -W "--preset --out --scheduler --runtime --partition --account --gres --cpus-per-task --mem --qos --constraint --hint --max-time --run-root --allow-group-parents --no-allow-group-parents --overwrite --json" -- "${{cur}}") )
+                    return 0
+                    ;;
+                show)
+                    COMPREPLY=( $(compgen -W "--site-config --json" -- "${{cur}}") )
+                    return 0
+                    ;;
+            esac
             ;;
         completion)
             COMPREPLY=( $(compgen -W "bash zsh --json" -- "${{cur}}") )
@@ -265,11 +299,11 @@ _aimip() {{
             return
             ;;
         --task)
-            compadd amip slab-ocean coupled scenario ocean
+            compadd amip slab-ocean coupled scenario ocean generator
             return
             ;;
         --family)
-            compadd fme e2s-dlesym arches samudra md camulator cbottle sdyff emu
+            compadd fme e2s-dlesym arches geoarches samudra md camulator cbottle sdyff emu
             return
             ;;
         --status)
@@ -348,16 +382,53 @@ _aimip() {{
             compadd -- --help
             ;;
         ic)
-            (( CURRENT == 3 )) && compadd list spin
+            if (( CURRENT == 3 )); then
+                compadd list spin
+                return
+            fi
+            case "${{words[3]}}" in
+                list)
+                    compadd -- -m --model --json --registry --playground --data
+                    ;;
+                spin)
+                    compadd -- -m --model --from --to --out --ocean-out --spin-dir --seed --lora --forcing-set --no-fetch --dry-run --submit --local --collect --print-sbatch-path --json --registry --playground --data --partition --account --gres --cpus-per-task --mem --qos --constraint --hint --time --job-name --site-config
+                    ;;
+            esac
             ;;
         lora)
-            (( CURRENT == 3 )) && compadd info scale
+            if (( CURRENT == 3 )); then
+                compadd info scale
+                return
+            fi
+            case "${{words[3]}}" in
+                info)
+                    compadd -- --json
+                    ;;
+                scale)
+                    compadd -- --alpha --out --json
+                    ;;
+            esac
             ;;
         site)
-            (( CURRENT == 3 )) && compadd init show
+            if (( CURRENT == 3 )); then
+                compadd init show
+                return
+            fi
+            case "${{words[3]}}" in
+                init)
+                    compadd -- --preset --out --scheduler --runtime --partition --account --gres --cpus-per-task --mem --qos --constraint --hint --max-time --run-root --allow-group-parents --no-allow-group-parents --overwrite --json
+                    ;;
+                show)
+                    compadd -- --site-config --json
+                    ;;
+            esac
             ;;
         completion)
-            (( CURRENT == 3 )) && compadd bash zsh
+            if (( CURRENT == 3 )) && [[ "${{words[CURRENT]}}" != -* ]]; then
+                compadd bash zsh
+                return
+            fi
+            compadd -- --json
             ;;
         logs)
             compadd -- -f --follow --max-bytes --interval --max-polls --json --site-config

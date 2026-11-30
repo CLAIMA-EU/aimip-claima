@@ -141,6 +141,7 @@ class Transcript:
     def clean(self, text: str) -> str:
         for secret in self.secrets:
             text = text.replace(secret, "[REDACTED]")
+        text = re.sub(r"(://[^/\s:@]+:)[^@\s/]+@", r"\1[REDACTED]@", text)
         return re.sub(
             r"""([?&](?:key|api_key)=)[^&\s"']+""",
             r"\1[REDACTED]",

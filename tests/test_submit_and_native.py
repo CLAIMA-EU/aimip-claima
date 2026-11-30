@@ -1436,7 +1436,7 @@ def test_install_container_version_checks_aarch64_autobuild_image_ref_and_error_
                 if "--version" in args:
                     print({real_version!r})
                     sys.exit(0)
-                if "python" in args:
+                if "python" in args and "-c" in args:
                     py_idx = args.index("python")
                     py_args = args[py_idx + 1:]
                     code_idx = py_args.index("-c")
@@ -1629,14 +1629,21 @@ def test_install_container_version_checks_aarch64_autobuild_image_ref_and_error_
     assert "BASE_IMAGE=python:3.12.11-bookworm" in arm_calls
     assert 'UNSQUASH="0"' in (pfx_arm / "bin" / "aimip").read_text(encoding="utf-8")
 
-    # 8. aarch64 host with Apptainer: the wrapper unpacks the SIF for each call (--unsquash) unless `--unsquash no`.
+    # 8. aarch64 host with Apptainer: the wrapper unpacks the SIF for GPU calls (--unsquash) unless `--unsquash no`,
+    #    while lightweight CPU calls (such as `aimip --version`) skip `--unsquash`.
     rt_log.write_text("", encoding="utf-8")
     pfx_arm_app = safe_gate_root / "arm64_apptainer"
     r_arm_app = _run_cnt(pfx_arm_app, ["--runtime", "apptainer"], {"FAKE_UNAME_ARCH": "aarch64", "FAKE_IMAGE_VER": real_version})
     assert r_arm_app.returncode == 0, r_arm_app.stderr + r_arm_app.stdout
     assert "--unsquash no turns this off" in r_arm_app.stdout
     assert 'UNSQUASH="1"' in (pfx_arm_app / "bin" / "aimip").read_text(encoding="utf-8")
-    assert "APPTAINER -s exec --unsquash" in rt_log.read_text(encoding="utf-8")  # the installer's `aimip --version` check
+    assert "APPTAINER -s exec --unsquash" not in rt_log.read_text(encoding="utf-8")  # the installer's `aimip --version` check skips --unsquash
+    rt_log.write_text("", encoding="utf-8")
+    gpu_env = dict(os.environ)
+    gpu_env["PATH"] = f"{fakebin}:{gpu_env.get('PATH', '')}"
+    r_arm_gpu = subprocess.run([str(pfx_arm_app / "bin" / "aimip"), "exec-fme", str(runs_root)], env=gpu_env, capture_output=True, text=True, check=False)
+    assert r_arm_gpu.returncode == 0, r_arm_gpu.stderr
+    assert "APPTAINER -s exec --unsquash" in rt_log.read_text(encoding="utf-8")
 
     pfx_arm_off = safe_gate_root / "arm64_apptainer_off"
     r_arm_off = _run_cnt(
@@ -1989,3 +1996,880 @@ def test_image_workflow_push_gate_version_validation_env_passing_and_digest_summ
         version_txt="1.3.0;id\n", event_name="workflow_dispatch", ref_type="branch", ref_name="main"
     )
     assert rc5 != 0 and dlog5 == ""
+
+
+def test_install_container_option_validation_precedes_version_and_state_guards(
+    safe_gate_root: pathlib.Path,
+) -> None:
+    """Every option-validation `die` in `install-container.sh` fires before the `.dev` VERSION or existing-state guards."""
+    import shutil
+
+    # Stage a repo view whose `container/VERSION` is guaranteed to be a `.dev` version even on release commits.
+    dev_repo = safe_gate_root / "dev_repo_opt_order"
+    (dev_repo / "install").mkdir(parents=True)
+    shutil.copy2(INSTALL_CONTAINER_PATH, dev_repo / "install" / "install-container.sh")
+    (dev_repo / "install" / "presets").symlink_to(REPO_ROOT / "install" / "presets")
+    (dev_repo / "container").mkdir()
+    (dev_repo / "container" / "VERSION").write_text("9.9.0.dev0\n", encoding="utf-8")
+    for cname in ("Dockerfile", "aimip-wrapper.in", "gen_apptainer_def.py"):
+        (dev_repo / "container" / cname).symlink_to(REPO_ROOT / "container" / cname)
+    installer = dev_repo / "install" / "install-container.sh"
+
+    fakebin = safe_gate_root / "opt_order_bin"
+    fakebin.mkdir()
+    fake_uname = fakebin / "uname"
+    fake_uname.write_text("#!/bin/sh\necho x86_64\n", encoding="utf-8")
+    fake_uname.chmod(0o755)
+    for rt_name in ("apptainer", "docker", "podman"):
+        rt_stub = fakebin / rt_name
+        rt_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        rt_stub.chmod(0o755)
+
+    # Isolated PATH without `singularity` so `--runtime singularity` fails deterministically on every host.
+    nosing_bin = safe_gate_root / "opt_order_nosing"
+    nosing_bin.mkdir()
+    (nosing_bin / "uname").symlink_to(fake_uname)
+    (nosing_bin / "python3").symlink_to(pathlib.Path(shutil.which("python3") or sys.executable))
+    for tool in ("bash", "sh", "tr", "sed", "ls", "cat", "dirname", "pwd", "awk", "printf"):
+        found = shutil.which(tool)
+        if found:
+            (nosing_bin / tool).symlink_to(pathlib.Path(found))
+
+    default_path = f"{fakebin}:{os.environ.get('PATH', '')}"
+    nosing_path = str(nosing_bin)
+
+    def _run_opt(argv: list[str], path_val: str) -> subprocess.CompletedProcess[str]:
+        env = dict(os.environ)
+        env["PATH"] = path_val
+        env["TMPDIR"] = str(safe_gate_root)
+        return subprocess.run(
+            ["/bin/bash", str(installer), *argv],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Baseline sanity check: valid options against the `.dev` VERSION hit the `.dev` guard.
+    base_pfx = safe_gate_root / "opt_order_baseline"
+    r_base = _run_opt(["--prefix", str(base_pfx), "--site", "local", "--runtime", "apptainer"], default_path)
+    assert r_base.returncode == 2
+    assert "this is a development version; no published image exists" in r_base.stderr
+    assert not base_pfx.exists()
+
+    cases: list[tuple[str, list[str], str, str]] = [
+        (
+            "unknown_flag",
+            ["--unknown-flag", "--prefix", "{pfx}", "--site", "local", "--runtime", "apptainer"],
+            "unknown option --unknown-flag",
+            default_path,
+        ),
+        (
+            "missing_runtime_val",
+            ["--prefix", "{pfx}", "--site", "local", "--runtime"],
+            "option --runtime requires a value",
+            default_path,
+        ),
+        (
+            "missing_unsquash_val",
+            ["--prefix", "{pfx}", "--site", "local", "--unsquash"],
+            "option --unsquash requires a value",
+            default_path,
+        ),
+        (
+            "missing_prefix_val",
+            ["--prefix"],
+            "option --prefix requires a value",
+            default_path,
+        ),
+        (
+            "missing_prefix_opt",
+            ["--site", "local", "--runtime", "apptainer"],
+            "--prefix is required",
+            default_path,
+        ),
+        (
+            "bad_unsquash_val",
+            ["--prefix", "{pfx}", "--site", "local", "--runtime", "apptainer", "--unsquash", "invalid"],
+            "--unsquash takes auto, yes or no",
+            default_path,
+        ),
+        (
+            "unsafe_prefix_dotdot",
+            ["--prefix", "{pfx}/../escape", "--site", "local", "--runtime", "apptainer"],
+            "prefix must be a plain absolute path",
+            default_path,
+        ),
+        (
+            "bad_image_dash",
+            ["--prefix", "{pfx}", "--site", "local", "--runtime", "apptainer", "--image", "-badref"],
+            "--image must be a plain registry reference",
+            default_path,
+        ),
+        (
+            "bad_image_slash",
+            ["--prefix", "{pfx}", "--site", "local", "--runtime", "apptainer", "--image", "/local/file.sif"],
+            "--image must be a plain registry reference",
+            default_path,
+        ),
+        (
+            "unknown_site",
+            ["--prefix", "{pfx}", "--site", "no-such-site", "--runtime", "apptainer"],
+            "no preset no-such-site",
+            default_path,
+        ),
+        (
+            "unknown_runtime",
+            ["--prefix", "{pfx}", "--site", "local", "--runtime", "lxc"],
+            "no container runtime found",
+            default_path,
+        ),
+        (
+            "missing_runtime_binary",
+            ["--prefix", "{pfx}", "--site", "local", "--runtime", "singularity"],
+            "singularity not found",
+            nosing_path,
+        ),
+        (
+            "unsquash_yes_docker",
+            ["--prefix", "{pfx}", "--site", "local", "--runtime", "docker", "--unsquash", "yes"],
+            "--unsquash applies to apptainer and singularity only",
+            default_path,
+        ),
+        (
+            "unsquash_yes_podman",
+            ["--prefix", "{pfx}", "--site", "local", "--runtime", "podman", "--unsquash", "yes"],
+            "--unsquash applies to apptainer and singularity only",
+            default_path,
+        ),
+        (
+            "missing_slurm_preset_opts",
+            ["--prefix", "{pfx}", "--site", "generic-slurm", "--runtime", "apptainer"],
+            "site preset needs --partition --account",
+            default_path,
+        ),
+    ]
+
+    for label, raw_argv, expected_msg, path_val in cases:
+        pfx = safe_gate_root / f"opt_case_{label}"
+        argv = [arg.replace("{pfx}", str(pfx)) for arg in raw_argv]
+        res = _run_opt(argv, path_val)
+        assert res.returncode == 2, f"{label}: expected rc=2, got {res.returncode} ({res.stderr})"
+        assert expected_msg in res.stderr, f"{label}: expected {expected_msg!r} in {res.stderr!r}"
+        assert "development version" not in res.stderr, f"{label}: hit VERSION guard before option check: {res.stderr!r}"
+        assert not pfx.exists(), f"{label}: unexpected directory created at {pfx}"
+
+
+def test_install_container_all_or_nothing_rollback_and_offline_reuse(
+    safe_gate_root: pathlib.Path,
+) -> None:
+    """`install-container.sh` rolls back SIF, `image.sha256`, `image.ref`, `bin/aimip`, `VERSION`, and `site.json` on launcher-render or self-test failure, deletes `*.prev` on success, and keeps offline SIF reuse working."""
+    import hashlib
+    import shutil
+    import textwrap
+
+    real_version = (REPO_ROOT / "container" / "VERSION").read_text(encoding="utf-8").strip()
+    fakebin = safe_gate_root / "rb_fakebin"
+    fakebin.mkdir()
+    rt_log = safe_gate_root / "rb_rt.log"
+    rt_log.write_text("", encoding="utf-8")
+    runs_v1 = safe_gate_root / "rb_runs_v1"
+    runs_v2 = safe_gate_root / "rb_runs_v2"
+    runs_v1.mkdir()
+    runs_v2.mkdir()
+
+    fake_uname = fakebin / "uname"
+    fake_uname.write_text("#!/bin/sh\necho x86_64\n", encoding="utf-8")
+    fake_uname.chmod(0o755)
+
+    real_sed = shutil.which("sed") or "/usr/bin/sed"
+    fake_sed = fakebin / "sed"
+    fake_sed.write_text(
+        "#!/bin/sh\n"
+        'if [ "${FAKE_FAIL_LAUNCHER_SED:-0}" = "1" ]; then\n'
+        '  case "$*" in *aimip-wrapper.in*) echo "simulated launcher rendering failure" >&2; exit 1;; esac\n'
+        "fi\n"
+        f'exec "{real_sed}" "$@"\n',
+        encoding="utf-8",
+    )
+    fake_sed.chmod(0o755)
+
+    fake_apptainer = fakebin / "apptainer"
+    fake_apptainer.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import os, pathlib, sys, types
+            log_path = pathlib.Path({str(rt_log)!r})
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write("APPTAINER " + " ".join(sys.argv[1:]) + "\\n")
+            args = sys.argv[1:]
+            while args and args[0] == "-s":
+                args = args[1:]
+            if args and args[0] == "build":
+                dst = pathlib.Path(next(a for a in args[1:] if ".sif" in a))
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(os.environ.get("FAKE_SIF_CONTENT", "DEFAULT_SIF").encode("utf-8"))
+                sys.exit(0)
+            if args and args[0] == "exec":
+                if "train" in args and "--help" in args:
+                    sys.exit(0)
+                if "--version" in args:
+                    if os.environ.get("FAKE_FAIL_SELFTEST") == "1":
+                        sys.stderr.write("simulated self-test failure\\n")
+                        sys.exit(1)
+                    print({real_version!r})
+                    sys.exit(0)
+                if "python" in args and "-c" in args:
+                    py_idx = args.index("python")
+                    py_args = args[py_idx + 1 :]
+                    c_idx = py_args.index("-c")
+                    code = py_args[c_idx + 1]
+                    rest = py_args[c_idx + 2 :]
+                    sys.modules["aimip"] = types.SimpleNamespace(__version__={real_version!r})
+                    sys.argv = ["-c", *rest]
+                    exec(compile(code, "<string>", "exec"), {{"__name__": "__main__"}})
+                sys.exit(0)
+            sys.exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    fake_apptainer.chmod(0o755)
+
+    def _base_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
+        env["TMPDIR"] = str(safe_gate_root)
+        for k in ("FAKE_SIF_CONTENT", "FAKE_FAIL_LAUNCHER_SED", "FAKE_FAIL_SELFTEST"):
+            env.pop(k, None)
+        if overrides:
+            env.update(overrides)
+        return env
+
+    def _run_install(prefix: pathlib.Path, run_root: pathlib.Path, extra: list[str], env_ov: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "/bin/bash",
+                str(INSTALL_CONTAINER_PATH),
+                "--prefix",
+                str(prefix),
+                "--site",
+                "local",
+                "--run-root",
+                str(run_root),
+                "--runtime",
+                "apptainer",
+                *extra,
+            ],
+            env=_base_env(env_ov),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Initial `--build` succeeds and leaves zero `*.prev` files.
+    pfx = safe_gate_root / "rb_live_prefix"
+    r_init = _run_install(pfx, runs_v1, ["--build"], {"FAKE_SIF_CONTENT": "GOOD_SIF_BYTES_V1"})
+    assert r_init.returncode == 0, r_init.stderr + r_init.stdout
+    assert list(pfx.rglob("*.prev")) == []
+    assert list(pfx.rglob("*.new")) == []
+
+    sif_path = pfx / "images" / f"aimip-{real_version}.sif"
+    v1_bytes = b"GOOD_SIF_BYTES_V1"
+    v1_sha = hashlib.sha256(v1_bytes).hexdigest()
+    assert sif_path.read_bytes() == v1_bytes
+    assert (pfx / "image.sha256").read_text(encoding="utf-8").strip() == v1_sha
+    v1_ref = (pfx / "image.ref").read_text(encoding="utf-8")
+    v1_site = (pfx / "site.json").read_text(encoding="utf-8")
+    v1_ver = (pfx / "VERSION").read_text(encoding="utf-8")
+    v1_launcher = (pfx / "bin" / "aimip").read_text(encoding="utf-8")
+
+    def _assert_v1_restored_and_runnable(case_name: str) -> None:
+        assert list(pfx.rglob("*.prev")) == [], f"{case_name}: leftover *.prev files"
+        assert list(pfx.rglob("*.new")) == [], f"{case_name}: leftover *.new files"
+        assert list(pfx.rglob("*.incoming")) == [], f"{case_name}: leftover *.incoming files"
+        assert sif_path.read_bytes() == v1_bytes, f"{case_name}: old SIF bytes were not restored"
+        assert (pfx / "image.sha256").read_text(encoding="utf-8").strip() == v1_sha
+        assert (pfx / "image.ref").read_text(encoding="utf-8") == v1_ref
+        assert (pfx / "site.json").read_text(encoding="utf-8") == v1_site
+        assert (pfx / "VERSION").read_text(encoding="utf-8") == v1_ver
+        assert (pfx / "bin" / "aimip").read_text(encoding="utf-8") == v1_launcher
+
+        rt_log.write_text("", encoding="utf-8")
+        r_ver = subprocess.run(
+            [str(pfx / "bin" / "aimip"), "--version"],
+            env=_base_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_ver.returncode == 0, f"{case_name}: restored bin/aimip failed: {r_ver.stderr}"
+        assert r_ver.stdout.strip() == real_version
+        assert f"AIMIP_IMAGE_SHA={v1_sha}" in rt_log.read_text(encoding="utf-8")
+
+    # 2a. Failure at launcher rendering (after new SIF + image.sha256 + image.ref were moved in) rolls everything back.
+    r_sed_fail = _run_install(
+        pfx,
+        runs_v2,
+        ["--build"],
+        {"FAKE_SIF_CONTENT": "ABORTED_SED_SIF_V2", "FAKE_FAIL_LAUNCHER_SED": "1"},
+    )
+    assert r_sed_fail.returncode == 2
+    assert "cannot write" in r_sed_fail.stderr
+    _assert_v1_restored_and_runnable("launcher_render_failure")
+
+    # 2b. Failure in the self-test (after all 6 files including bin/aimip were replaced) rolls everything back.
+    r_st_fail = _run_install(
+        pfx,
+        runs_v2,
+        ["--build"],
+        {"FAKE_SIF_CONTENT": "ABORTED_SELFTEST_SIF_V2", "FAKE_FAIL_SELFTEST": "1"},
+    )
+    assert r_st_fail.returncode == 2
+    assert "self-test failed" in r_st_fail.stderr
+    _assert_v1_restored_and_runnable("selftest_failure")
+
+    # 3. Subsequent clean `--build` succeeds, activates the new SIF + digest, and deletes all `*.prev` files.
+    r_ok_v3 = _run_install(pfx, runs_v2, ["--build"], {"FAKE_SIF_CONTENT": "CLEAN_UPGRADE_SIF_V3"})
+    assert r_ok_v3.returncode == 0, r_ok_v3.stderr + r_ok_v3.stdout
+    assert list(pfx.rglob("*.prev")) == []
+    v3_bytes = b"CLEAN_UPGRADE_SIF_V3"
+    v3_sha = hashlib.sha256(v3_bytes).hexdigest()
+    assert sif_path.read_bytes() == v3_bytes
+    assert (pfx / "image.sha256").read_text(encoding="utf-8").strip() == v3_sha
+
+    # 4. Offline receiving side (pre-staged SIF, no `--build`) verifies and reuses without pulling or building.
+    pfx_off = safe_gate_root / "rb_offline_recv"
+    off_sif = pfx_off / "images" / f"aimip-{real_version}.sif"
+    off_sif.parent.mkdir(parents=True)
+    off_bytes = b"OFFLINE_RECEIVED_SIF_BYTES"
+    off_sif.write_bytes(off_bytes)
+    rt_log.write_text("", encoding="utf-8")
+    r_off = _run_install(pfx_off, runs_v1, [], {})
+    assert r_off.returncode == 0, r_off.stderr + r_off.stdout
+    assert "APPTAINER build" not in rt_log.read_text(encoding="utf-8")
+    assert list(pfx_off.rglob("*.prev")) == []
+    off_sha = hashlib.sha256(off_bytes).hexdigest()
+    assert off_sif.read_bytes() == off_bytes
+    assert (pfx_off / "image.sha256").read_text(encoding="utf-8").strip() == off_sha
+    r_off_ver = subprocess.run(
+        [str(pfx_off / "bin" / "aimip"), "--version"],
+        env=_base_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_off_ver.returncode == 0, r_off_ver.stderr
+
+
+def test_install_container_recovers_interrupted_prev_files_before_anything_else(
+    safe_gate_root: pathlib.Path,
+) -> None:
+    """`install-container.sh` restores `*.prev` files at start when live files are missing, and removes stale `*.prev` when both exist."""
+    import hashlib
+    import textwrap
+
+    real_version = (REPO_ROOT / "container" / "VERSION").read_text(encoding="utf-8").strip()
+    fakebin = safe_gate_root / "rec_fakebin"
+    fakebin.mkdir()
+    rt_log = safe_gate_root / "rec_rt.log"
+    rt_log.write_text("", encoding="utf-8")
+    runs_dir = safe_gate_root / "rec_runs"
+    runs_dir.mkdir()
+
+    fake_uname = fakebin / "uname"
+    fake_uname.write_text(
+        "#!/bin/sh\n"
+        'case "${1:-}" in -s) echo Linux;; *) echo x86_64;; esac\n',
+        encoding="utf-8",
+    )
+    fake_uname.chmod(0o755)
+
+    fake_apptainer = fakebin / "apptainer"
+    fake_apptainer.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import os, pathlib, sys, types
+            with pathlib.Path({str(rt_log)!r}).open("a", encoding="utf-8") as fh:
+                fh.write("APPTAINER " + " ".join(sys.argv[1:]) + "\\n")
+            args = sys.argv[1:]
+            while args and args[0] == "-s":
+                args = args[1:]
+            if args and args[0] == "build":
+                if os.environ.get("FAKE_BUILD_FAIL") == "1":
+                    sys.stderr.write("simulated early build failure\\n")
+                    sys.exit(1)
+                dst = pathlib.Path(next(a for a in args[1:] if ".sif" in a))
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(os.environ.get("FAKE_SIF_CONTENT", "REC_SIF_V1").encode("utf-8"))
+                sys.exit(0)
+            if args and args[0] == "exec":
+                if "train" in args and "--help" in args:
+                    sys.exit(0)
+                if "--version" in args:
+                    print({real_version!r})
+                    sys.exit(0)
+                if "python" in args and "-c" in args:
+                    py_args = args[args.index("python") + 1 :]
+                    c_idx = py_args.index("-c")
+                    sys.modules["aimip"] = types.SimpleNamespace(__version__={real_version!r})
+                    sys.argv = ["-c", *py_args[c_idx + 2 :]]
+                    exec(compile(py_args[c_idx + 1], "<string>", "exec"), {{"__name__": "__main__"}})
+                sys.exit(0)
+            sys.exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    fake_apptainer.chmod(0o755)
+
+    def _env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
+        env["TMPDIR"] = str(safe_gate_root)
+        env.pop("FAKE_BUILD_FAIL", None)
+        env.pop("FAKE_SIF_CONTENT", None)
+        if overrides:
+            env.update(overrides)
+        return env
+
+    def _run_cnt(prefix: pathlib.Path, extra: list[str], env_ov: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "/bin/bash",
+                str(INSTALL_CONTAINER_PATH),
+                "--prefix",
+                str(prefix),
+                "--site",
+                "local",
+                "--run-root",
+                str(runs_dir),
+                "--runtime",
+                "apptainer",
+                *extra,
+            ],
+            env=_env(env_ov),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    pfx = safe_gate_root / "rec_prefix"
+    r0 = _run_cnt(pfx, ["--build"], {"FAKE_SIF_CONTENT": "RECOVERABLE_SIF_V1"})
+    assert r0.returncode == 0, r0.stderr + r0.stdout
+
+    tracked_paths = [
+        pfx / "images" / f"aimip-{real_version}.sif",
+        pfx / "image.sha256",
+        pfx / "image.ref",
+        pfx / "bin" / "aimip",
+        pfx / "VERSION",
+        pfx / "site.json",
+        pfx / "image.src.sha256",
+    ]
+    expected_bytes = {p: p.read_bytes() for p in tracked_paths}
+
+    # 1. Simulate a hard kill right after live files were moved to `*.prev`: ONLY `*.prev` files exist.
+    #    Force an early build failure before activation so we prove `*.prev` recovery ran at start before anything else.
+    for p in tracked_paths:
+        p.rename(pathlib.Path(f"{p}.prev"))
+        assert not p.exists()
+
+    r_early = _run_cnt(pfx, ["--build"], {"FAKE_BUILD_FAIL": "1"})
+    assert r_early.returncode == 2
+    for p in tracked_paths:
+        assert f"install-container: restored {p} from an interrupted install" in r_early.stdout
+        assert p.read_bytes() == expected_bytes[p]
+    assert list(pfx.rglob("*.prev")) == []
+    r_ver = subprocess.run([str(pfx / "bin" / "aimip"), "--version"], env=_env(), capture_output=True, text=True, check=False)
+    assert r_ver.returncode == 0, r_ver.stderr
+
+    # 2. Both `X` and `X.prev` exist (previous activation completed before cleanup): keep current `X` and delete `X.prev`.
+    for p in tracked_paths:
+        pathlib.Path(f"{p}.prev").write_bytes(b"STALE_OLD_BACKUP")
+    rt_log.write_text("", encoding="utf-8")
+    r_both = _run_cnt(pfx, [], {})
+    assert r_both.returncode == 0, r_both.stderr + r_both.stdout
+    assert "from an interrupted install" not in r_both.stdout
+    assert "APPTAINER build" not in rt_log.read_text(encoding="utf-8")
+    assert list(pfx.rglob("*.prev")) == []
+    assert (pfx / "images" / f"aimip-{real_version}.sif").read_bytes() == b"RECOVERABLE_SIF_V1"
+    assert (pfx / "image.sha256").read_text(encoding="utf-8").strip() == hashlib.sha256(b"RECOVERABLE_SIF_V1").hexdigest()
+
+
+def test_install_native_partner_reconfigure_updates_only_site_json(
+    safe_gate_root: pathlib.Path,
+) -> None:
+    """`install-native.sh --reconfigure --site lumi --partition X` succeeds on an existing `lumi` prefix and modifies only `site.json`."""
+    import json
+    import textwrap
+
+    real_version = (REPO_ROOT / "container" / "VERSION").read_text(encoding="utf-8").strip()
+    fakebin = safe_gate_root / "lumi_reconf_bin"
+    fakebin.mkdir()
+    fake_uname = fakebin / "uname"
+    fake_uname.write_text(
+        "#!/bin/sh\n"
+        'case "${1:-}" in -s) echo Linux;; *) echo x86_64;; esac\n',
+        encoding="utf-8",
+    )
+    fake_uname.chmod(0o755)
+
+    base_env = dict(os.environ)
+    base_env["PATH"] = f"{fakebin}:{base_env.get('PATH', '')}"
+    base_env["TMPDIR"] = str(safe_gate_root)
+
+    lumi_pfx = safe_gate_root / "lumi_partner_pfx"
+    runs_dir = safe_gate_root / "lumi_partner_runs"
+    runs_dir.mkdir()
+
+    # Seed the initial LUMI prefix via `--dry-run` plus a lightweight `venv/bin/python` and `train-runtime.json`.
+    r_dry = subprocess.run(
+        [
+            "/bin/bash",
+            str(INSTALL_NATIVE_PATH),
+            "--prefix",
+            str(lumi_pfx),
+            "--site",
+            "lumi",
+            "--torch",
+            "rocm",
+            "--account",
+            "project_462000",
+            "--run-root",
+            str(runs_dir),
+            "--python",
+            sys.executable,
+            "--dry-run",
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_dry.returncode == 0, r_dry.stderr + r_dry.stdout
+
+    venv_py = lumi_pfx / "venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True, exist_ok=True)
+    venv_py.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import sys
+            args = sys.argv[1:]
+            while args and args[0] in ("-I", "-B"):
+                args = args[1:]
+            if args[:2] == ["-m", "aimip"] and "--version" in args:
+                print({real_version!r})
+                sys.exit(0)
+            if args and args[0] == "-c":
+                code = args[1]
+                sys.argv = ["-c", *args[2:]]
+                exec(compile(code, "<string>", "exec"), {{"__name__": "__main__"}})
+                sys.exit(0)
+            if args and args[0] == "-":
+                code = sys.stdin.read()
+                sys.argv = ["-", *args[1:]]
+                exec(compile(code, "<stdin>", "exec"), {{"__name__": "__main__"}})
+                sys.exit(0)
+            if args and args[0] == "-V":
+                print("Python 3.12.0")
+                sys.exit(0)
+            sys.exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    venv_py.chmod(0o755)
+    (lumi_pfx / "train-runtime.json").write_text(
+        '{"variant":"rocm-x86_64","torch":"2.9.1+rocm6.4","fme":"2026.5.1"}\n',
+        encoding="utf-8",
+    )
+
+    past = 1_700_000_000
+    for item in lumi_pfx.rglob("*"):
+        if item.is_file():
+            os.utime(item, (past, past))
+
+    before = {
+        p.relative_to(lumi_pfx).as_posix(): (p.stat().st_mtime_ns, p.read_bytes())
+        for p in lumi_pfx.rglob("*")
+        if p.is_file()
+    }
+
+    # 1. `--reconfigure --site lumi --partition dev-g` succeeds and modifies ONLY `site.json`.
+    r_reconf = subprocess.run(
+        [
+            "/bin/bash",
+            str(INSTALL_NATIVE_PATH),
+            "--prefix",
+            str(lumi_pfx),
+            "--reconfigure",
+            "--site",
+            "lumi",
+            "--partition",
+            "dev-g",
+        ],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_reconf.returncode == 0, r_reconf.stderr + r_reconf.stdout
+
+    after = {
+        p.relative_to(lumi_pfx).as_posix(): (p.stat().st_mtime_ns, p.read_bytes())
+        for p in lumi_pfx.rglob("*")
+        if p.is_file()
+    }
+    assert set(after) == set(before)
+    changed = [rel for rel in after if after[rel] != before[rel]]
+    assert changed == ["site.json"], f"Expected only site.json to change, got {changed}"
+
+    updated_site = json.loads((lumi_pfx / "site.json").read_text(encoding="utf-8"))
+    assert updated_site["name"] == "lumi"
+    assert updated_site["sbatch"]["partition"] == "dev-g"
+    assert updated_site["sbatch"]["account"] == "project_462000"
+    assert updated_site["run_root"] == str(runs_dir)
+    assert updated_site["gpu_check"] == "rocminfo"
+
+    # 2. New install (no `--reconfigure`) on an existing prefix still refuses, as does cross-site `--reconfigure --site mn5`.
+    r_fresh_refuse = subprocess.run(
+        ["/bin/bash", str(INSTALL_NATIVE_PATH), "--prefix", str(lumi_pfx), "--site", "lumi", "--account", "project_462000"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_fresh_refuse.returncode == 2
+    assert "use a fresh training prefix" in r_fresh_refuse.stderr
+
+    r_wrong_site = subprocess.run(
+        ["/bin/bash", str(INSTALL_NATIVE_PATH), "--prefix", str(lumi_pfx), "--reconfigure", "--site", "mn5", "--partition", "acc"],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r_wrong_site.returncode == 2
+    assert "use a fresh training prefix" in r_wrong_site.stderr
+    assert json.loads((lumi_pfx / "site.json").read_text(encoding="utf-8"))["name"] == "lumi"
+
+
+def test_install_container_bundle_sidecar_src_digest_verify_and_refuse(
+    safe_gate_root: pathlib.Path,
+) -> None:
+    """`aimip bundle` writes `images/aimip-<version>.src.sha256`; matching sidecar installs, mismatching sidecar refuses before touching prefix, and missing sidecar prints a one-line note."""
+    import shutil
+    import textwrap
+    from aimip.bundle import make_bundle
+    from aimip.registry import build_default_registry_payload
+    from aimip.setup_data import build_artifact_catalog
+
+    real_version = (REPO_ROOT / "container" / "VERSION").read_text(encoding="utf-8").strip()
+    fakebin = safe_gate_root / "bnd_fakebin"
+    fakebin.mkdir()
+    rt_log = safe_gate_root / "bnd_rt.log"
+    rt_log.write_text("", encoding="utf-8")
+    runs_dir = safe_gate_root / "bnd_runs"
+    runs_dir.mkdir()
+
+    fake_uname = fakebin / "uname"
+    fake_uname.write_text(
+        "#!/bin/sh\n"
+        'case "${1:-}" in -s) echo Linux;; *) echo x86_64;; esac\n',
+        encoding="utf-8",
+    )
+    fake_uname.chmod(0o755)
+
+    fake_apptainer = fakebin / "apptainer"
+    fake_apptainer.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import os, pathlib, sys, types
+            with pathlib.Path({str(rt_log)!r}).open("a", encoding="utf-8") as fh:
+                fh.write("APPTAINER " + " ".join(sys.argv[1:]) + "\\n")
+            args = sys.argv[1:]
+            while args and args[0] == "-s":
+                args = args[1:]
+            if args and args[0] == "build":
+                dst = pathlib.Path(next(a for a in args[1:] if ".sif" in a))
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(b"BUNDLED_SIF_BYTES")
+                sys.exit(0)
+            if args and args[0] == "exec":
+                if "train" in args and "--help" in args:
+                    sys.exit(0)
+                if "--version" in args:
+                    print({real_version!r})
+                    sys.exit(0)
+                if "python" in args and "-c" in args:
+                    py_args = args[args.index("python") + 1 :]
+                    c_idx = py_args.index("-c")
+                    sys.modules["aimip"] = types.SimpleNamespace(__version__={real_version!r})
+                    sys.argv = ["-c", *py_args[c_idx + 2 :]]
+                    exec(compile(py_args[c_idx + 1], "<string>", "exec"), {{"__name__": "__main__"}})
+                sys.exit(0)
+            sys.exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    fake_apptainer.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
+    env["TMPDIR"] = str(safe_gate_root)
+
+    # Stage a compact source checkout so `make_bundle` + `--build` run in milliseconds.
+    mini_src = safe_gate_root / "mini_checkout"
+    mini_src.mkdir()
+    for fname in ("pyproject.toml", "LICENSE", "THIRD_PARTY.md", "THIRD_PARTY-PACKAGES.md", "README.md"):
+        shutil.copy2(REPO_ROOT / fname, mini_src / fname)
+    shutil.copytree(REPO_ROOT / "container", mini_src / "container")
+    shutil.copytree(REPO_ROOT / "install", mini_src / "install")
+    (mini_src / "docs").mkdir()
+    (mini_src / "docs" / "installation.md").write_text("# docs\n", encoding="utf-8")
+    shutil.copytree(REPO_ROOT / "tests" / "wrapper", mini_src / "tests" / "wrapper")
+    (mini_src / "src" / "aimip").mkdir(parents=True)
+    shutil.copy2(REPO_ROOT / "src" / "aimip" / "__init__.py", mini_src / "src" / "aimip" / "__init__.py")
+
+    def _run_installer(script: pathlib.Path, prefix: pathlib.Path, extra: list[str]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "/bin/bash",
+                str(script),
+                "--prefix",
+                str(prefix),
+                "--site",
+                "local",
+                "--run-root",
+                str(runs_dir),
+                "--runtime",
+                "apptainer",
+                *extra,
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Build source prefix -> populates `image.src.sha256`.
+    build_pfx = safe_gate_root / "bnd_build_pfx"
+    r_build = _run_installer(mini_src / "install" / "install-container.sh", build_pfx, ["--build"])
+    assert r_build.returncode == 0, r_build.stderr + r_build.stdout
+    built_src_sha = (build_pfx / "image.src.sha256").read_text(encoding="utf-8").strip()
+    assert len(built_src_sha) == 64
+
+    # Populate required data files for `ace2-era5` so `make_bundle` succeeds.
+    reg = {m["name"]: m for m in build_default_registry_payload()["models"]}
+    rels = {rel for rel, spec in build_artifact_catalog().items() if "ace2-era5" in spec.models_needed}
+    rels |= set(reg["ace2-era5"]["required_files"])
+    for rel in rels:
+        fp = build_pfx / "data" / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_bytes(b"d" * 8)
+
+    # 1. `make_bundle` writes `images/aimip-<version>.src.sha256`; matching sidecar installs and stages `image.src.sha256`.
+    bundle_ok = safe_gate_root / "bnd_recv_ok"
+    make_bundle(
+        ["ace2-era5"],
+        str(bundle_ok),
+        source=str(mini_src),
+        prefix=str(build_pfx),
+        data_dir=str(build_pfx / "data"),
+        runtime="apptainer",
+        progress=lambda _m: None,
+    )
+    sidecar_ok = bundle_ok / "images" / f"aimip-{real_version}.src.sha256"
+    assert sidecar_ok.is_file()
+    assert sidecar_ok.read_text(encoding="utf-8").strip() == built_src_sha
+    assert not (bundle_ok / "image.src.sha256").exists()
+
+    rt_log.write_text("", encoding="utf-8")
+    r_recv_ok = _run_installer(bundle_ok / "aimip-claima" / "install" / "install-container.sh", bundle_ok, [])
+    assert r_recv_ok.returncode == 0, r_recv_ok.stderr + r_recv_ok.stdout
+    assert "APPTAINER build" not in rt_log.read_text(encoding="utf-8")
+    assert (bundle_ok / "image.src.sha256").read_text(encoding="utf-8").strip() == built_src_sha
+
+    # 2. Mismatching sidecar (checkout edited without changing VERSION) refuses BEFORE touching the prefix.
+    bundle_bad = safe_gate_root / "bnd_recv_bad"
+    make_bundle(
+        ["ace2-era5"],
+        str(bundle_bad),
+        source=str(mini_src),
+        prefix=str(build_pfx),
+        data_dir=str(build_pfx / "data"),
+        runtime="apptainer",
+        progress=lambda _m: None,
+    )
+    init_py = bundle_bad / "aimip-claima" / "src" / "aimip" / "__init__.py"
+    init_py.write_text(init_py.read_text(encoding="utf-8") + "# modified checkout\n", encoding="utf-8")
+
+    snap_before = {
+        p.relative_to(bundle_bad).as_posix(): (p.is_dir(), p.stat().st_mtime_ns, None if p.is_dir() else p.read_bytes())
+        for p in sorted(bundle_bad.rglob("*"))
+    }
+    r_recv_bad = _run_installer(bundle_bad / "aimip-claima" / "install" / "install-container.sh", bundle_bad, [])
+    assert r_recv_bad.returncode == 2
+    assert (
+        "the bundled image was built from a different checkout; re-run with --build or use the matching source"
+        in r_recv_bad.stderr
+    )
+    snap_after = {
+        p.relative_to(bundle_bad).as_posix(): (p.is_dir(), p.stat().st_mtime_ns, None if p.is_dir() else p.read_bytes())
+        for p in sorted(bundle_bad.rglob("*"))
+    }
+    assert snap_after == snap_before
+
+    # 3. No sidecar and no prefix digest: reuses after version+train checks and prints one line noting source identity was not checked.
+    (build_pfx / "image.src.sha256").unlink()
+    bundle_none = safe_gate_root / "bnd_recv_none"
+    make_bundle(
+        ["ace2-era5"],
+        str(bundle_none),
+        source=str(mini_src),
+        prefix=str(build_pfx),
+        data_dir=str(build_pfx / "data"),
+        runtime="apptainer",
+        progress=lambda _m: None,
+    )
+    assert not (bundle_none / "images" / f"aimip-{real_version}.src.sha256").exists()
+    r_recv_none = _run_installer(bundle_none / "aimip-claima" / "install" / "install-container.sh", bundle_none, [])
+    assert r_recv_none.returncode == 0, r_recv_none.stderr + r_recv_none.stdout
+    note_lines = [ln for ln in r_recv_none.stdout.splitlines() if "source identity could not be checked" in ln]
+    assert len(note_lines) == 1, r_recv_none.stdout
+
+    # 4. A pip-built checkout carrying `src/aimip_claima.egg-info/PKG-INFO` produces the exact same `SRC_SHA` as a
+    #    clean checkout, and `make_bundle` -> offline receive from that checkout installs without mismatch.
+    egg_info_dir = mini_src / "src" / "aimip_claima.egg-info"
+    egg_info_dir.mkdir(parents=True)
+    (egg_info_dir / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: aimip-claima\n", encoding="utf-8")
+    (egg_info_dir / "SOURCES.txt").write_text("pyproject.toml\nsrc/aimip/__init__.py\n", encoding="utf-8")
+
+    egg_build_pfx = safe_gate_root / "bnd_egg_build_pfx"
+    r_egg_build = _run_installer(mini_src / "install" / "install-container.sh", egg_build_pfx, ["--build"])
+    assert r_egg_build.returncode == 0, r_egg_build.stderr + r_egg_build.stdout
+    egg_src_sha = (egg_build_pfx / "image.src.sha256").read_text(encoding="utf-8").strip()
+    assert egg_src_sha == built_src_sha
+
+    bundle_egg = safe_gate_root / "bnd_recv_egg"
+    make_bundle(
+        ["ace2-era5"],
+        str(bundle_egg),
+        source=str(mini_src),
+        prefix=str(egg_build_pfx),
+        data_dir=str(build_pfx / "data"),
+        runtime="apptainer",
+        progress=lambda _m: None,
+    )
+    assert not (bundle_egg / "aimip-claima" / "src" / "aimip_claima.egg-info").exists()
+    rt_log.write_text("", encoding="utf-8")
+    r_recv_egg = _run_installer(bundle_egg / "aimip-claima" / "install" / "install-container.sh", bundle_egg, [])
+    assert r_recv_egg.returncode == 0, r_recv_egg.stderr + r_recv_egg.stdout
+    assert "APPTAINER build" not in rt_log.read_text(encoding="utf-8")
+    assert (bundle_egg / "image.src.sha256").read_text(encoding="utf-8").strip() == built_src_sha

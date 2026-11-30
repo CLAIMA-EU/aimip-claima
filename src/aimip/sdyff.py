@@ -68,6 +68,7 @@ import zipfile
 
 from .errors import ConfigError, ValidationError
 from .safe_pickle import (
+    check_cuda_arch_supported,
     compute_sha256sum_tree_digest,
     normalize_sha256,
     open_verified_bound_stream,
@@ -564,18 +565,45 @@ def install_sdyff_offline_runtime_hooks(
     return hooks
 
 
+def _container_opt_root() -> str | None:
+    override = (os.environ.get("AIMIP_CONTAINER_OPT_ROOT") or "").strip()
+    if override:
+        return override.rstrip("/")
+    if os.path.realpath(sys.executable).startswith("/opt/aimip/"):
+        return "/opt/aimip"
+    return None
+
+
 def sdyff_python() -> str:
     """Return the validated executable path of the isolated Spherical DYffusion Python environment."""
     raw = os.environ.get("AIMIP_SDYFF_PYTHON")
+    croot = _container_opt_root()
     if not raw:
-        home = os.environ.get("AIMIP_HOME") or os.environ.get("AIMIP_PLAYGROUND")
-        cand = os.path.join(home.rstrip("/"), "venv-sdyff", "bin", "python") if home else ""
-        if cand and (os.path.exists(cand) or not os.path.exists(DEFAULT_SDYFF_PYTHON)):
-            raw = cand
+        if croot:
+            raw = os.path.join(croot, "venv-sdyff", "bin", "python")
         else:
-            raw = DEFAULT_SDYFF_PYTHON
+            home = os.environ.get("AIMIP_HOME") or os.environ.get("AIMIP_PLAYGROUND")
+            cand = os.path.join(home.rstrip("/"), "venv-sdyff", "bin", "python") if home else ""
+            if cand and (os.path.exists(cand) or not os.path.exists(DEFAULT_SDYFF_PYTHON)):
+                raw = cand
+            else:
+                raw = DEFAULT_SDYFF_PYTHON
     path = validate_safe_path(raw, label="Spherical DYffusion python")
     if not os.path.isabs(path) or not os.access(path, os.X_OK):
+        if croot and not os.environ.get("AIMIP_SDYFF_PYTHON"):
+            import platform
+
+            arch = platform.machine().lower()
+            if arch in ("aarch64", "arm64"):
+                raise ConfigError(
+                    f"The Spherical DYffusion environment is not available in container images on {arch} "
+                    f"({path}; Spherical DYffusion is pinned to PyTorch 2.4.1 for CUDA 12.1, which has no build for ARM or Blackwell GPUs). "
+                    "Run spherical-dyffusion on an A100 or H100 node, or use another model (PyTorch for CUDA 13; see 'Known limits' in README.md)."
+                )
+            raise ConfigError(
+                f"The Spherical DYffusion environment is missing in this container image ({path}). "
+                "Rebuild the container image with `install/install-container.sh ... --build`."
+            )
         raise ConfigError(
             f"The Spherical DYffusion environment is missing ({path}). "
             "For native installs re-run `install/install-native.sh --with-sdyff` "
@@ -1619,6 +1647,7 @@ def run_sdyff(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
                 f"{requested_device} requested for spherical-dyffusion, but CUDA is unavailable in this job; "
                 "refusing silent CPU fallback."
             )
+        check_cuda_arch_supported(torch, model_name="spherical-dyffusion", device=requested_device)
     elif requested_device != "cpu":
         raise SystemExit(f"Unsupported device {requested_device!r} for spherical-dyffusion.")
 

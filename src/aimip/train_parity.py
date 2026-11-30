@@ -7012,102 +7012,111 @@ def fetch_train_reference(
     if not expected_arch_sha or not _SHA256_RE.match(str(expected_arch_sha)):
         raise ValidationError(f"{model}: train_reference.source.archive_sha256 is null/invalid (fail closed).")
 
+    import http.client
+    import urllib.error
+    from .errors import AimipError
+
     ref_root = _resolve_train_ref_root(data_dir) / model
-    ref_root.mkdir(parents=True, exist_ok=True)
     url = f"https://github.com/{src['repo']}/archive/{ref_sha}.tar.gz"
     tmp_arch: Path | None = None
     try:
-        if archive_path is not None:
-            arch_file = Path(archive_path).resolve()
-            if not arch_file.is_file():
-                raise ConfigError(f"Local archive not found: {archive_path}", field="author_source")
-        else:
-            fd, tmp_name = tempfile.mkstemp(prefix=f".ref-{model}-", suffix=".tar.gz", dir=str(ref_root))
-            os.close(fd)
-            tmp_arch = Path(tmp_name)
-            urllib.request.urlretrieve(url, str(tmp_arch))
-            arch_file = tmp_arch
-
-        got_sha = sha256_file(str(arch_file))
-        if got_sha != expected_arch_sha:
-            raise ValidationError(
-                f"{model}: train-reference archive SHA-256 mismatch for {url}: "
-                f"got {got_sha}, expected {expected_arch_sha}."
-            )
-
-        staging = Path(tempfile.mkdtemp(prefix=f".unpack-{model}-", dir=str(ref_root)))
+        ref_root.mkdir(parents=True, exist_ok=True)
         try:
-            unpacked_root = _safe_extract_tar_gz(arch_file, staging)
-            target_src = ref_root / "source"
-            if target_src.exists():
-                shutil.rmtree(target_src)
-            shutil.move(str(unpacked_root), str(target_src))
-        finally:
-            if staging.exists():
-                shutil.rmtree(staging)
-    finally:
-        if tmp_arch is not None and tmp_arch.exists():
-            tmp_arch.unlink()
+            if archive_path is not None:
+                arch_file = Path(archive_path).resolve()
+                if not arch_file.is_file():
+                    raise ConfigError(f"Local archive not found: {archive_path}", field="author_source")
+            else:
+                fd, tmp_name = tempfile.mkstemp(prefix=f".ref-{model}-", suffix=".tar.gz", dir=str(ref_root))
+                os.close(fd)
+                tmp_arch = Path(tmp_name)
+                urllib.request.urlretrieve(url, str(tmp_arch))
+                arch_file = tmp_arch
 
-    cfg_path = model_ref["config"].get("path")
-    cfg_sha = model_ref["config"].get("sha256")
-    resolved_cfg: str | None = None
-    if cfg_path:
-        cand = ref_root / "source" / cfg_path
-        if cand.is_file():
-            head_bytes = cand.read_bytes()[:256]
-            if head_bytes.startswith(b"version https://git-lfs.github.com/spec/v1"):
-                ptr_text = cand.read_text(encoding="utf-8", errors="replace")
-                ptr_oid = None
-                for line in ptr_text.splitlines():
-                    if line.startswith("oid sha256:"):
-                        ptr_oid = line.split("oid sha256:", 1)[1].strip()
-                        break
-                if cfg_sha and ptr_oid != cfg_sha:
-                    raise ValidationError(
-                        f"{model}: Git LFS pointer OID mismatch at {cand}: got {ptr_oid}, expected {cfg_sha}."
-                    )
-                # Fetch the LFS object into ref_root/lfs/ without mutating ref_root/source (preserves source_tree_sha256).
-                lfs_dest = ref_root / "lfs" / cfg_path
-                lfs_dest.parent.mkdir(parents=True, exist_ok=True)
-                lfs_url = f"https://media.githubusercontent.com/media/{src['repo']}/{ref_sha}/{cfg_path}"
-                fd_lfs, tmp_lfs_name = tempfile.mkstemp(prefix=f".lfs-{model}-", dir=str(lfs_dest.parent))
-                os.close(fd_lfs)
-                try:
-                    urllib.request.urlretrieve(lfs_url, tmp_lfs_name)
-                    got_cfg_sha = sha256_file(tmp_lfs_name)
+            got_sha = sha256_file(str(arch_file))
+            if got_sha != expected_arch_sha:
+                raise ValidationError(
+                    f"{model}: train-reference archive SHA-256 mismatch for {url}: "
+                    f"got {got_sha}, expected {expected_arch_sha}."
+                )
+
+            staging = Path(tempfile.mkdtemp(prefix=f".unpack-{model}-", dir=str(ref_root)))
+            try:
+                unpacked_root = _safe_extract_tar_gz(arch_file, staging)
+                target_src = ref_root / "source"
+                if target_src.exists():
+                    shutil.rmtree(target_src)
+                shutil.move(str(unpacked_root), str(target_src))
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging)
+        finally:
+            if tmp_arch is not None and tmp_arch.exists():
+                tmp_arch.unlink()
+
+        cfg_path = model_ref["config"].get("path")
+        cfg_sha = model_ref["config"].get("sha256")
+        resolved_cfg: str | None = None
+        if cfg_path:
+            cand = ref_root / "source" / cfg_path
+            if cand.is_file():
+                head_bytes = cand.read_bytes()[:256]
+                if head_bytes.startswith(b"version https://git-lfs.github.com/spec/v1"):
+                    ptr_text = cand.read_text(encoding="utf-8", errors="replace")
+                    ptr_oid = None
+                    for line in ptr_text.splitlines():
+                        if line.startswith("oid sha256:"):
+                            ptr_oid = line.split("oid sha256:", 1)[1].strip()
+                            break
+                    if cfg_sha and ptr_oid != cfg_sha:
+                        raise ValidationError(
+                            f"{model}: Git LFS pointer OID mismatch at {cand}: got {ptr_oid}, expected {cfg_sha}."
+                        )
+                    # Fetch the LFS object into ref_root/lfs/ without mutating ref_root/source (preserves source_tree_sha256).
+                    lfs_dest = ref_root / "lfs" / cfg_path
+                    lfs_dest.parent.mkdir(parents=True, exist_ok=True)
+                    lfs_url = f"https://media.githubusercontent.com/media/{src['repo']}/{ref_sha}/{cfg_path}"
+                    fd_lfs, tmp_lfs_name = tempfile.mkstemp(prefix=f".lfs-{model}-", dir=str(lfs_dest.parent))
+                    os.close(fd_lfs)
+                    try:
+                        urllib.request.urlretrieve(lfs_url, tmp_lfs_name)
+                        got_cfg_sha = sha256_file(tmp_lfs_name)
+                        if cfg_sha and got_cfg_sha != cfg_sha:
+                            raise ValidationError(
+                                f"{model}: fetched Git LFS config SHA-256 mismatch from {lfs_url}: "
+                                f"got {got_cfg_sha}, expected {cfg_sha}."
+                            )
+                        os.chmod(tmp_lfs_name, 0o644)
+                        os.replace(tmp_lfs_name, lfs_dest)
+                    finally:
+                        if os.path.exists(tmp_lfs_name):
+                            os.unlink(tmp_lfs_name)
+                    resolved_cfg = str(lfs_dest)
+                else:
+                    got_cfg_sha = sha256_file(str(cand))
                     if cfg_sha and got_cfg_sha != cfg_sha:
                         raise ValidationError(
-                            f"{model}: fetched Git LFS config SHA-256 mismatch from {lfs_url}: "
-                            f"got {got_cfg_sha}, expected {cfg_sha}."
+                            f"{model}: unpacked config SHA-256 mismatch at {cand}: got {got_cfg_sha}, expected {cfg_sha}."
                         )
-                    os.chmod(tmp_lfs_name, 0o644)
-                    os.replace(tmp_lfs_name, lfs_dest)
-                finally:
-                    if os.path.exists(tmp_lfs_name):
-                        os.unlink(tmp_lfs_name)
-                resolved_cfg = str(lfs_dest)
-            else:
-                got_cfg_sha = sha256_file(str(cand))
-                if cfg_sha and got_cfg_sha != cfg_sha:
-                    raise ValidationError(
-                        f"{model}: unpacked config SHA-256 mismatch at {cand}: got {got_cfg_sha}, expected {cfg_sha}."
-                    )
-                resolved_cfg = str(cand)
+                    resolved_cfg = str(cand)
 
-    source_tree_sha = _hash_source_tree(ref_root / "source")
-    receipt = {
-        "model": model,
-        "repo": src["repo"],
-        "ref": ref_sha,
-        "archive_sha256": expected_arch_sha,
-        "source_dir": str(ref_root / "source"),
-        "source_tree_sha256": source_tree_sha,
-        "config_path": resolved_cfg,
-        "url": url,
-    }
-    _write_json_atomic(ref_root / "reference-receipt.json", receipt)
-    return receipt
+        source_tree_sha = _hash_source_tree(ref_root / "source")
+        receipt = {
+            "model": model,
+            "repo": src["repo"],
+            "ref": ref_sha,
+            "archive_sha256": expected_arch_sha,
+            "source_dir": str(ref_root / "source"),
+            "source_tree_sha256": source_tree_sha,
+            "config_path": resolved_cfg,
+            "url": url,
+        }
+        _write_json_atomic(ref_root / "reference-receipt.json", receipt)
+        return receipt
+    except AimipError:
+        raise
+    except (OSError, urllib.error.URLError, tarfile.TarError, http.client.HTTPException) as exc:
+        raise ExecutionError(f"{model}: cannot stage training reference into {ref_root}: {exc}") from exc
 
 
 def fingerprint_release_package_overlay(

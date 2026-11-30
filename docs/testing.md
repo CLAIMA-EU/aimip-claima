@@ -40,7 +40,7 @@ and `archesclimate-ssp` (24 months).
   without a scheduler; schedulers other than Slurm.
 - `archesweather` and `archesweathergen` (added after 1.3.1, container mode, Apptainer, one A100-80GB): an image
   built from this version, `aimip fetch` from Zenodo (2.0 GiB downloaded, 10 files extracted, all checked against the
-  lock), then `aimip run --submit`: `archesweather` 62 days and `archesweathergen` 2 members × 31 days. Both were
+  lock), then `aimip run` and `aimip submit`: `archesweather` 62 days and `archesweathergen` 2 members × 31 days. Both were
   bit-identical to the same rollouts run directly in the emulator environment. A 457-day `archesweather` run agrees
   with the authors' AIMIP submission in global-mean 2 m temperature ([models](models.md)). Native mode and other
   GPUs were not tested for these two models.

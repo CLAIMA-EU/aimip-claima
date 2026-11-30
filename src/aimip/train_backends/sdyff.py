@@ -1597,6 +1597,9 @@ def _train_segment(run_dir: str, segment: int) -> int:
 
 
 if __name__ == "__main__":
+    from ..train_exec import _ensure_writable_home
+
+    _ensure_writable_home()
     if len(sys.argv) == 4 and sys.argv[1] == "--train":
         try:
             sys.exit(_train_segment(sys.argv[2], int(sys.argv[3])))

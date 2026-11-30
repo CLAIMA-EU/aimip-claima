@@ -140,6 +140,9 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    from ..train_exec import _ensure_writable_home
+
+    _ensure_writable_home()
     try:
         sys.exit(main(sys.argv[1:]))
     except (ConfigError, ExecutionError, ValidationError) as exc:

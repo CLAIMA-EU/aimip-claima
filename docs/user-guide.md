@@ -277,6 +277,9 @@ expected time, at least 20–45 minutes, at most the site limit, usually 12 hour
 |---|---|
 | ACE and SamudrACE models | about 4 minutes per member |
 | DLESyM | about 40 seconds per member |
+| ArchesClimate-SSP / MD-1.5 | under 30 seconds |
+| Samudra-OM4 | about 18 seconds |
+| CAMulator / cBottle-3d / Spherical DYffusion | about 2.5–3 minutes per member |
 | ArchesWeather / ArchesWeatherGen | about 7 / 28 minutes per member |
 
 A run that does not fit in one job must be split into segments, each continued from the previous one (next recipe).
@@ -324,7 +327,7 @@ Make the states by spinning up from different dates to a common date (the usual 
 variability):
 
 ```bash
-aimip ic spin -m ace2-era5 --from 1979-01-01,1979-02-01,1979-03-01 --to 1979-03-02 --out /big/disk/aimip-runs/spin --submit
+aimip ic spin -m ace2-era5 --from 1979-01-01,1979-02-01,1979-03-01 --to 1979-03-02 --out /big/disk/aimip-runs/spin
 aimip submit /big/disk/aimip-runs/spin      # one job runs the three spin-ups
 aimip status /big/disk/aimip-runs/spin      # wait for "Spin members: 3/3 completed"
 aimip collect /big/disk/aimip-runs/spin --out /big/disk/aimip-runs/ic-19790302.nc
@@ -423,7 +426,7 @@ aimip lora scale /big/disk/aimip-runs/lora/my_ckpt.tar --alpha 0.5 --out /big/di
 aimip run ace2-era5 --start 1979-01-01 --length 1y --lora /big/disk/aimip-runs/lora/my_ckpt_a05.tar --name lora-a05
 ```
 
-`--lora` replaces the model's checkpoint with yours (the ACE and SamudrACE models only); `lora scale` writes a copy
+`--lora` replaces the model's checkpoint with yours (the eight uncoupled ACE models only; coupled SamudrACE models are not supported); `lora scale` writes a copy
 with another strength (`--alpha 0` switches the LoRA off). Checkpoints are Python pickles: load only checkpoints
 from a source you trust. Your own files (`--ic`, `--lora`) must be inside your run root or the installation
 ([paths](slurm-and-paths.md#paths)).
@@ -496,4 +499,4 @@ A monthly file of `ace2-era5` takes about 16 MB per member and month.
 | `aimip chat`, `aimip ui`, `aimip mcp`, `aimip approve` | the assistant, the web interface, the MCP server, approvals ([console.md](console.md)) |
 | `aimip completion bash` | tab completion for your shell |
 
-Every command accepts `--json` for scripts: the result is printed as one JSON object.
+Every non-interactive command (all except `chat`, `ui` and `mcp`) accepts `--json` for scripts: the result is printed as one JSON object.

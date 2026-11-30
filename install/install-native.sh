@@ -1,37 +1,48 @@
 #!/bin/bash
 # aimip-claima native installer (no container). Creates virtual environments, writes the site profile and the `aimip` command.
 #   ./install/install-native.sh --prefix DIR [--site levante|generic-slurm|local|mn5|lumi] [--torch cuda|rocm]
-#       [--partition P] [--account A|none] [--gres G|none] [--run-root R]
-#       [--with-emu] [--with-camulator] [--with-sdyff] [--python python3.12] [--dry-run] [--wheelhouse DIR]
-# Afterwards:  DIR/bin/aimip setup --models all     (downloads models + data, verifies aimip.lock)
+#       [--partition P] [--account A|none] [--gres G|none] [--mem M|none] [--qos Q] [--constraint C] [--hint nomultithread|none] [--run-root R] [--ro-bind DIR] [--allow-group-parents]
+#       [--with-emu] [--with-camulator] [--with-sdyff] [--python python3.12] [--reconfigure] [--dry-run] [--wheelhouse DIR]
+# Afterwards:  export PATH="DIR/bin:$PATH" && aimip doctor
 set -u
 umask 022
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 VERSION=$(tr -d '[:space:]' < "$REPO/container/VERSION")
-PREFIX=""; SITE=generic-slurm; PART=""; ACC=""; GRES=""; RUNROOT=""
-WITH_EMU=0; WITH_CAMULATOR=0; WITH_SDYFF=0; PY_REQ=""; DRY_RUN=0; TORCH_BACKEND=""; WHEELHOUSE=""
+PREFIX=""; SITE=generic-slurm; USER_SET_SITE=0; PART=""; ACC=""; GRES=""; MEM=""; QOS=""; CONS=""; HINT=""; RUNROOT=""; ALLOW_GP=0; RO_BINDS=()
+WITH_EMU=0; WITH_CAMULATOR=0; WITH_SDYFF=0; PY_REQ=""; RECONFIGURE=0; DRY_RUN=0; TORCH_BACKEND=""; WHEELHOUSE=""
 die() { echo "install-native: $*" >&2; exit 2; }
 need_val() { [ "$1" -ge 2 ] && [ -n "${2:-}" ] || die "option $3 requires a value"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --prefix) need_val $# "${2:-}" "$1"; PREFIX=$2; shift 2;;
-    --site) need_val $# "${2:-}" "$1"; SITE=$2; shift 2;;
+    --site) need_val $# "${2:-}" "$1"; SITE=$2; USER_SET_SITE=1; shift 2;;
     --torch) need_val $# "${2:-}" "$1"; TORCH_BACKEND=$2; shift 2;;
     --wheelhouse) need_val $# "${2:-}" "$1"; WHEELHOUSE=$2; shift 2;;
     --partition) need_val $# "${2:-}" "$1"; PART=$2; shift 2;;
     --account) need_val $# "${2:-}" "$1"; ACC=$2; shift 2;;
     --gres) need_val $# "${2:-}" "$1"; GRES=$2; shift 2;;
+    --mem) need_val $# "${2:-}" "$1"; MEM=$2; shift 2;;
+    --qos) need_val $# "${2:-}" "$1"; QOS=$2; shift 2;;
+    --constraint) need_val $# "${2:-}" "$1"; CONS=$2; shift 2;;
+    --hint) need_val $# "${2:-}" "$1"; HINT=$2; shift 2;;
     --run-root) need_val $# "${2:-}" "$1"; RUNROOT=$2; shift 2;;
+    --ro-bind) need_val $# "${2:-}" "$1"; RO_BINDS+=("$2"); shift 2;;
+    --ro-bind=*) [ -n "${1#--ro-bind=}" ] || die "option --ro-bind requires a value"; RO_BINDS+=("${1#--ro-bind=}"); shift;;
+    --allow-group-parents) ALLOW_GP=1; shift;;
     --with-emu) WITH_EMU=1; shift;;
     --with-camulator) WITH_CAMULATOR=1; shift;;
     --with-sdyff) WITH_SDYFF=1; shift;;
     --python) need_val $# "${2:-}" "$1"; PY_REQ=$2; shift 2;;
+    --reconfigure) RECONFIGURE=1; shift;;
     --dry-run) DRY_RUN=1; shift;;
     -h|--help) sed -n 2,6p "$0"; exit 0;;
     *) die "unknown option $1";;
   esac
 done
+if [ "$(uname -s 2>/dev/null || true)" = Darwin ]; then
+  die "macOS is not supported: aimip-claima requires Linux with an NVIDIA GPU (install on a Linux GPU server or HPC cluster and work over SSH — see 'Requirements: Linux with an NVIDIA GPU' in README.md)"
+fi
 case "$SITE" in
   lumi|mn5)
     expected=cuda; [ "$SITE" = lumi ] && expected=rocm
@@ -42,12 +53,15 @@ case "$SITE" in
 esac
 [ -n "$PREFIX" ] || die "--prefix is required"
 case "$PREFIX" in /*) ;; *) PREFIX=$(pwd)/$PREFIX;; esac
-case "$PREFIX" in *[!A-Za-z0-9._/+-]*|*..*) die "prefix must be a plain absolute path";; esac
+case "$PREFIX" in *[!A-Za-z0-9._/+-]*|*..*) die "prefix must be a plain absolute path: $PREFIX (allowed characters: A-Za-z0-9._/+- without '..' or spaces)";; esac
 [ -f "$HERE/presets/$SITE.json" ] || die "no preset $SITE (have: $(ls "$HERE/presets" | sed 's/\.json$//' | tr '\n' ' '))"
+if [ "$RECONFIGURE" = 1 ] && [ ! -x "$PREFIX/venv/bin/python" ]; then
+  die "--reconfigure requires an existing native installation in $PREFIX ($PREFIX/venv/bin/python not found); run install-native.sh without --reconfigure first"
+fi
 
 # The partner install uses a fresh venv and a real, shared run root.
 if [ "$SITE" = lumi ] || [ "$SITE" = mn5 ]; then
-  if [ -e "$PREFIX/venv" ] || [ -e "$PREFIX/site.json" ]; then
+  if [ "$RECONFIGURE" = 0 ] && { [ -e "$PREFIX/venv" ] || [ -e "$PREFIX/site.json" ]; }; then
     die "use a fresh training prefix; an installation already exists under $PREFIX"
   fi
   if [ -n "$RUNROOT" ]; then
@@ -60,15 +74,45 @@ fi
 if [ -n "$PY_REQ" ]; then
   if [ -x "$PY_REQ" ]; then PY_BIN=$PY_REQ; else PY_BIN=$(command -v "$PY_REQ" 2>/dev/null || true); fi
   [ -n "$PY_BIN" ] && [ -x "$PY_BIN" ] || die "Python interpreter not found or not executable: $PY_REQ"
+elif [ "$RECONFIGURE" = 1 ] && [ -x "$PREFIX/venv/bin/python" ]; then
+  PY_BIN="$PREFIX/venv/bin/python"
 else
   PY_BIN=$(command -v python3.12 2>/dev/null || command -v python3 2>/dev/null || true)
   [ -n "$PY_BIN" ] && [ -x "$PY_BIN" ] || die "python3.12 not found on PATH; pass --python <path-to-python3.12>"
 fi
 "$PY_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null \
   || die "Python >= 3.12 is required (got $("$PY_BIN" -V 2>&1 || echo unknown)); pass --python <python3.12>"
+if [ "$RECONFIGURE" = 0 ]; then
+  "$PY_BIN" -c 'import importlib.util, sys; raise SystemExit(0 if importlib.util.find_spec("venv") and importlib.util.find_spec("ensurepip") else 1)' 2>/dev/null \
+    || die "Python venv/ensurepip modules are missing in $PY_BIN (on Debian/Ubuntu install python3.12-venv, or pass --python <python3.12>)"
+fi
+EXISTING_SITE_NAME=""
+if [ "$RECONFIGURE" = 1 ] && [ -f "$PREFIX/site.json" ]; then
+  EXISTING_SITE_NAME=$("$PY_BIN" -c 'import json, sys; print(json.load(open(sys.argv[1])).get("name", ""))' "$PREFIX/site.json" 2>/dev/null || true)
+fi
+if [ "$RECONFIGURE" = 1 ] && { [ "$SITE" = lumi ] || [ "$SITE" = mn5 ]; }; then
+  if [ "$EXISTING_SITE_NAME" != "$SITE" ]; then
+    die "use a fresh training prefix; $PREFIX was not installed with --site $SITE"
+  fi
+fi
+
+if [ "$RECONFIGURE" = 0 ] && [ "$DRY_RUN" = 0 ]; then
+  if [ "$WITH_EMU" = 0 ] && [ -x "$PREFIX/venv-emu/bin/python" ]; then
+    WITH_EMU=1
+    echo "install-native: note: existing $PREFIX/venv-emu detected — enabling --with-emu so all environments stay at version $VERSION (pass --reconfigure to update site.json/launcher only, or rm -rf $PREFIX/venv-emu to drop it)" >&2
+  fi
+  if [ "$WITH_CAMULATOR" = 0 ] && [ -x "$PREFIX/venv-camulator/bin/python" ]; then
+    WITH_CAMULATOR=1
+    echo "install-native: note: existing $PREFIX/venv-camulator detected — enabling --with-camulator so all environments stay at version $VERSION (pass --reconfigure to update site.json/launcher only, or rm -rf $PREFIX/venv-camulator to drop it)" >&2
+  fi
+  if [ "$WITH_SDYFF" = 0 ] && [ -x "$PREFIX/venv-sdyff/bin/python" ]; then
+    WITH_SDYFF=1
+    echo "install-native: note: existing $PREFIX/venv-sdyff detected — enabling --with-sdyff so all environments stay at version $VERSION (pass --reconfigure to update site.json/launcher only, or rm -rf $PREFIX/venv-sdyff to drop it)" >&2
+  fi
+fi
 
 # ---- optional emulator / torch_harmonics build tools check
-if [ "$WITH_EMU" = 1 ] || [ "$WITH_CAMULATOR" = 1 ] || [ "$WITH_SDYFF" = 1 ]; then
+if [ "$RECONFIGURE" = 0 ] && { [ "$WITH_EMU" = 1 ] || [ "$WITH_CAMULATOR" = 1 ] || [ "$WITH_SDYFF" = 1 ]; }; then
   if ! command -v c++ >/dev/null 2>&1 && ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then
     NEED_CXX_FLAGS=""
     [ "$WITH_EMU" = 1 ] && NEED_CXX_FLAGS="$NEED_CXX_FLAGS --with-emu"
@@ -103,21 +147,64 @@ done
 TORCH_INDEX=${AIMIP_TORCH_INDEX:-https://download.pytorch.org/whl/cu130}
 CAMULATOR_TORCH_INDEX=${AIMIP_CAMULATOR_TORCH_INDEX:-https://download.pytorch.org/whl/cu121}
 SDYFF_TORCH_INDEX=${AIMIP_SDYFF_TORCH_INDEX:-https://download.pytorch.org/whl/cu121}
+ARCH=$(uname -m)
+if [ "$RECONFIGURE" = 0 ] && { [ "$ARCH" = aarch64 ] || [ "$ARCH" = arm64 ]; }; then
+  if [ "$WITH_CAMULATOR" = 1 ] && [ -z "${AIMIP_CAMULATOR_TORCH_INDEX:-}" ]; then
+    die "--with-camulator is not supported on $ARCH with the default PyTorch 2.4.1 for CUDA 12.1 index (no official build for ARM or Blackwell GPUs; see 'Known limits' in README.md). Run camulator on an x86-64 A100 or H100 node, rerun without --with-camulator to install the other models (PyTorch for CUDA 13), or set AIMIP_CAMULATOR_TORCH_INDEX=<wheel-index> if you maintain custom $ARCH torch==2.4.1 wheels."
+  fi
+  if [ "$WITH_SDYFF" = 1 ] && [ -z "${AIMIP_SDYFF_TORCH_INDEX:-}" ]; then
+    die "--with-sdyff is not supported on $ARCH with the default PyTorch 2.4.1 for CUDA 12.1 index (no official build for ARM or Blackwell GPUs; see 'Known limits' in README.md). Run spherical-dyffusion on an x86-64 A100 or H100 node, rerun without --with-sdyff to install the other models (PyTorch for CUDA 13), or set AIMIP_SDYFF_TORCH_INDEX=<wheel-index> if you maintain custom $ARCH torch==2.4.1 wheels."
+  fi
+fi
 echo "install-native: version $VERSION, python $PY_BIN, site $SITE, with-emu $WITH_EMU, with-camulator $WITH_CAMULATOR, with-sdyff $WITH_SDYFF, prefix $PREFIX"
 
 mkdir -p "$PREFIX"/{bin,data,build} || die "cannot create $PREFIX"
 
 # ---- site profile (written and checked BEFORE environment creation so missing options fail immediately)
-"$PY_BIN" - "$HERE/presets/$SITE.json" "$PREFIX/site.json" "$PART" "$ACC" "$GRES" "$RUNROOT" <<'PY' || die "site.json failed"
-import json, sys
-p = json.load(open(sys.argv[1])); part, acc, gres, rr = sys.argv[3:7]
-if part: p["sbatch"]["partition"] = part
-if acc == "none": p["sbatch"]["account"] = ""
-elif acc: p["sbatch"]["account"] = acc
-if gres == "none": p["sbatch"]["gres"] = ""
-elif gres: p["sbatch"]["gres"] = gres
+SITE_BASE="$HERE/presets/$SITE.json"
+PRESERVE_AGP=0
+if [ "$RECONFIGURE" = 1 ] && [ -f "$PREFIX/site.json" ] && { [ "$USER_SET_SITE" = 0 ] || [ "$EXISTING_SITE_NAME" = "$SITE" ]; }; then
+  SITE_BASE="$PREFIX/site.json"
+  PRESERVE_AGP=1
+fi
+"$PY_BIN" - "$SITE_BASE" "$PREFIX/site.json" "$PART" "$ACC" "$GRES" "$MEM" "$QOS" "$CONS" "$HINT" "$RUNROOT" "$ALLOW_GP" "$PRESERVE_AGP" ${RO_BINDS[@]+"${RO_BINDS[@]}"} <<'PY' || die "site.json failed"
+import json, re, sys
+p = json.load(open(sys.argv[1])); part, acc, gres, mem, qos, cons, hint, rr, agp, preserve_agp = sys.argv[3:13]; ro_binds = sys.argv[13:]
+tok_re = re.compile(r"^[A-Za-z0-9_.+:-]+$"); mem_re = re.compile(r"^[1-9]\d{0,7}[KMGTP]?$"); safe_re = re.compile(r"^/[A-Za-z0-9._/+-]+$")
+sb = p.setdefault("sbatch", {})
+if part: sb["partition"] = part
+if acc.lower() == "none": sb["account"] = ""
+elif acc: sb["account"] = acc
+if gres.lower() == "none": sb["gres"] = ""
+elif gres: sb["gres"] = gres
+if mem.lower() == "none": sb["mem"] = ""
+elif mem:
+    if not mem_re.match(mem): sys.exit(f"invalid --mem {mem!r}: expected e.g. 64G, 65536M, or none")
+    sb["mem"] = mem
+if qos.lower() == "none": sb.pop("qos", None)
+elif qos:
+    if not tok_re.match(qos): sys.exit(f"invalid --qos {qos!r}")
+    sb["qos"] = qos
+if cons.lower() == "none": sb.pop("constraint", None)
+elif cons:
+    if not tok_re.match(cons): sys.exit(f"invalid --constraint {cons!r}")
+    sb["constraint"] = cons
+if hint.lower() == "none": sb["hint"] = ""
+elif hint == "nomultithread": sb.pop("hint", None)
+elif hint: sys.exit(f"invalid --hint {hint!r}: expected nomultithread or none")
 if rr: p["run_root"] = rr
 p["runtime"] = "native"
+if agp == "1": p["allow_group_parents"] = True
+elif preserve_agp != "1": p.pop("allow_group_parents", None)
+if ro_binds:
+    cur_ro = list(p.get("extra_ro_binds") or [])
+    for raw_rb in ro_binds:
+        rb = raw_rb.rstrip("/")
+        if not rb or rb == "/" or ".." in rb or not safe_re.match(rb):
+            sys.exit(f"invalid --ro-bind {raw_rb!r}: expected plain absolute path (A-Za-z0-9._/+-)")
+        if rb not in cur_ro:
+            cur_ro.append(rb)
+    p["extra_ro_binds"] = cur_ro
 bad = [k for k, v in p.get("sbatch", {}).items() if v == "CHANGE_ME"]
 if bad: sys.exit(f"site preset needs --{' --'.join(bad)}")
 json.dump(p, open(sys.argv[2], "w"), indent=2)
@@ -125,6 +212,9 @@ PY
 SCHED=$("$PY_BIN" -c "import json;print(json.load(open('$PREFIX/site.json'))['scheduler'])") || die "cannot read scheduler from $PREFIX/site.json"
 RROOT=$("$PY_BIN" -c "import json;print(json.load(open('$PREFIX/site.json'))['run_root'])") || die "cannot read run_root from $PREFIX/site.json"
 EXTRA=$("$PY_BIN" -c "import json;print(' '.join(json.load(open('$PREFIX/site.json')).get('extra_ro_binds',[])))") || die "cannot read extra_ro_binds from $PREFIX/site.json"
+if [ "$SCHED" = slurm ] && [ -z "$RUNROOT" ] && case "$RROOT" in '${HOME}'*|"$HOME"*) true;; *) false;; esac; then
+  echo "install-native: WARNING: --run-root not given; runs will write to $RROOT (pass --run-root <scratch-dir> on HPC clusters with small \$HOME quotas)" >&2
+fi
 
 ensure_world_readable() {
   find "$@" \
@@ -135,7 +225,9 @@ ensure_world_readable() {
 }
 
 write_launcher_and_version() {
-  cp "$REPO/container/VERSION" "$PREFIX/VERSION" || die "cannot write $PREFIX/VERSION"
+  if [ "$RECONFIGURE" != 1 ] || [ ! -f "$PREFIX/VERSION" ] || ! cmp -s "$REPO/container/VERSION" "$PREFIX/VERSION"; then
+    cp "$REPO/container/VERSION" "$PREFIX/VERSION" || die "cannot write $PREFIX/VERSION"
+  fi
   cat > "$PREFIX/bin/aimip.new" <<'LAUNCHER' || die "cannot stage $PREFIX/bin/aimip.new"
 #!/bin/bash
 # AIMIP native launcher — generated by install/install-native.sh (do not edit by hand; re-run install-native.sh).
@@ -153,7 +245,10 @@ RUN_ROOT=${RUN_ROOT_TEMPLATE//'${USER}'/$U}; RUN_ROOT=${RUN_ROOT//'${U1}'/$U1}; 
 die() { echo "aimip: $*" >&2; exit 2; }
 safe_path() {
   case "$1" in /*) ;; *) die "path must be absolute: $1";; esac
-  case "$1" in *..*|*[!A-Za-z0-9._/+-]*) die "refusing path: $1";; esac
+  case "$1" in
+    *@*) die "refusing path: $1 (allowed characters: A-Za-z0-9._/+- without '..' or spaces; pass --run-root <scratch-path> if \$HOME contains '@')";;
+    *..*|*[!A-Za-z0-9._/+-]*) die "refusing path: $1 (allowed characters: A-Za-z0-9._/+- without '..' or spaces)";;
+  esac
 }
 
 mkdir -p "$RUN_ROOT" 2>/dev/null || true
@@ -207,10 +302,21 @@ LAUNCHER
       "$PREFIX/bin/aimip.new" > "$PREFIX/bin/aimip.tmp" \
     && rm -f "$PREFIX/bin/aimip.new" \
     && chmod 755 "$PREFIX/bin/aimip.tmp" \
-    && mv "$PREFIX/bin/aimip.tmp" "$PREFIX/bin/aimip" \
     || die "cannot write $PREFIX/bin/aimip"
+  if [ "$RECONFIGURE" = 1 ] && [ -x "$PREFIX/bin/aimip" ] && cmp -s "$PREFIX/bin/aimip.tmp" "$PREFIX/bin/aimip"; then
+    rm -f "$PREFIX/bin/aimip.tmp"
+  else
+    mv "$PREFIX/bin/aimip.tmp" "$PREFIX/bin/aimip" || die "cannot write $PREFIX/bin/aimip"
+  fi
   ensure_world_readable "$PREFIX/bin" "$PREFIX/site.json" "$PREFIX/VERSION"
 }
+
+if [ "$RECONFIGURE" = 1 ]; then
+  write_launcher_and_version
+  "$PREFIX/bin/aimip" --version || die "launcher check failed"
+  echo "install-native (reconfigure): updated $PREFIX/site.json, $PREFIX/VERSION, and $PREFIX/bin/aimip"
+  exit 0
+fi
 
 if [ "$SITE" = lumi ] || [ "$SITE" = mn5 ]; then
   . "$HERE/train-native.sh" || die "cannot load the native training recipe"
@@ -280,7 +386,8 @@ export PYTHONNOUSERSITE=1 PIP_NO_CACHE_DIR=1
 LOG=$PREFIX/build/install-native-$VERSION.log
 echo "install-native: creating $PREFIX/venv and $PREFIX/overlay-fme-2026.10.0 (log $LOG)"
 {
-  "$PY_BIN" -m venv "$PREFIX/venv" \
+  rm -rf "$PREFIX/venv" \
+  && "$PY_BIN" -m venv "$PREFIX/venv" \
   && "$PREFIX/venv/bin/pip" install pip==25.2 \
   && "$PREFIX/venv/bin/pip" install --index-url "$TORCH_INDEX" "torch==2.14.0" \
   && "$PREFIX/venv/bin/pip" install -c "$REPO/container/constraints.txt" "fme==2026.5.1" netCDF4 h5netcdf pyyaml pytest huggingface_hub scipy pandas \
@@ -297,7 +404,8 @@ if [ "$WITH_EMU" = 1 ]; then
   EMU_LOG=$PREFIX/build/install-native-emu-$VERSION.log
   echo "install-native: creating $PREFIX/venv-emu with CUDA earth2grid kernel (log $EMU_LOG)"
   {
-    "$PY_BIN" -m venv "$PREFIX/venv-emu" \
+    rm -rf "$PREFIX/venv-emu" \
+    && "$PY_BIN" -m venv "$PREFIX/venv-emu" \
     && "$PREFIX/venv-emu/bin/pip" install pip==25.2 \
     && "$PREFIX/venv-emu/bin/pip" install --index-url "$TORCH_INDEX" "torch==2.14.0" "torchvision==0.29.0" \
     && "$PREFIX/venv-emu/bin/pip" install -c "$REPO/container/constraints-emu.txt" \
@@ -339,7 +447,8 @@ if [ "$WITH_CAMULATOR" = 1 ]; then
   CAM_LOG=$PREFIX/build/install-native-camulator-$VERSION.log
   echo "install-native: creating $PREFIX/venv-camulator (torch 2.4.1, torch_harmonics 0.7.2, numpy 1.26.4; log $CAM_LOG)"
   {
-    "$PY_BIN" -m venv "$PREFIX/venv-camulator" \
+    rm -rf "$PREFIX/venv-camulator" \
+    && "$PY_BIN" -m venv "$PREFIX/venv-camulator" \
     && "$PREFIX/venv-camulator/bin/pip" install pip==25.2 \
     && "$PREFIX/venv-camulator/bin/pip" install -c "$REPO/container/constraints-camulator.txt" \
       setuptools setuptools-scm wheel ninja packaging "numpy==1.26.4" \
@@ -367,7 +476,8 @@ if [ "$WITH_SDYFF" = 1 ]; then
   SDYFF_LOG=$PREFIX/build/install-native-sdyff-$VERSION.log
   echo "install-native: creating $PREFIX/venv-sdyff (torch 2.4.1, torch_harmonics 0.7.2, ai2cm/modulus@94f62e1c; log $SDYFF_LOG)"
   {
-    "$PY_BIN" -m venv "$PREFIX/venv-sdyff" \
+    rm -rf "$PREFIX/venv-sdyff" \
+    && "$PY_BIN" -m venv "$PREFIX/venv-sdyff" \
     && "$PREFIX/venv-sdyff/bin/pip" install pip==25.2 \
     && "$PREFIX/venv-sdyff/bin/pip" install -c "$REPO/container/constraints-sdyff.txt" \
       setuptools setuptools-scm wheel ninja packaging "numpy==1.26.4" \
@@ -503,14 +613,26 @@ print("AIMIP_SDYFF_OK", torch.__version__, torch_harmonics.__version__, pytorch_
 ' "$VERSION" "$PREFIX/venv-sdyff" || die "venv-sdyff import/version check failed (rerun without --with-sdyff to install the other models)"
 fi
 
-selftest_dir_ok() {  # selftest_dir_ok <existing dir>
-  local d a m probe
+selftest_dir_ok() {  # selftest_dir_ok <existing dir> [strict|setgid]
+  local d a m probe mode=${2:-strict}
   d=$(cd "$1" 2>/dev/null && pwd -P) || return 1
   case "$d" in *..*|*[!A-Za-z0-9._/+-]*) return 1;; esac
   a=$d
   while [ "$a" != / ]; do
     m=$(ls -ld "$a" | cut -c1-10)
-    case "${m:5:1}${m:8:1}" in *w*) case "${m:9:1}" in t|T) ;; *) return 1;; esac;; esac
+    case "${m:8:1}" in w) case "${m:9:1}" in t|T) ;; *) return 1;; esac;; esac
+    case "${m:5:1}" in
+      w)
+        case "${m:9:1}" in
+          t|T) ;;
+          *)
+            if [ "$mode" = setgid ] && [ "$a" != "$d" ]; then
+              case "${m:6:1}" in s|S) ;; *) return 1;; esac
+            else
+              return 1
+            fi;;
+        esac;;
+    esac
     a=$(dirname "$a")
   done
   probe=$(mktemp "$d/.aimip-exec-probe.XXXXXX") || return 1
@@ -526,9 +648,14 @@ expand_run_root() {  # expand_run_root <template>; same substitutions as contain
 SELFTEST_RUN_ROOT=$(expand_run_root "$RROOT")
 PTDIR=""
 for c in "$PREFIX/build" "$SELFTEST_RUN_ROOT" "${TMPDIR:-}" /tmp; do
-  [ -n "$c" ] && [ -d "$c" ] && selftest_dir_ok "$c" && { PTDIR=$(cd "$c" && pwd -P); break; }
+  [ -n "$c" ] && [ -d "$c" ] && selftest_dir_ok "$c" strict && { PTDIR=$(cd "$c" && pwd -P); break; }
 done
-[ -n "$PTDIR" ] || die "no safe directory for self-test pytest: $PREFIX/build, $SELFTEST_RUN_ROOT, \$TMPDIR and /tmp each have a group- or world-writable parent, characters the gate refuses, or forbid execution; rerun with TMPDIR=<a directory of your own>"
+if [ -z "$PTDIR" ] && [ "$ALLOW_GP" = 1 ]; then
+  for c in "$PREFIX/build" "$SELFTEST_RUN_ROOT" "${TMPDIR:-}"; do
+    [ -n "$c" ] && [ -d "$c" ] && selftest_dir_ok "$c" setgid && { PTDIR=$(cd "$c" && pwd -P); break; }
+  done
+fi
+[ -n "$PTDIR" ] || die "no safe directory for self-test pytest: $PREFIX/build, $SELFTEST_RUN_ROOT, \$TMPDIR and /tmp each have a group- or world-writable parent, characters the gate refuses, or forbid execution; rerun with TMPDIR=<a directory of your own> (or pass --allow-group-parents if using a trusted setgid project directory)"
 PYTEST_TMP=$(mktemp -d "$PTDIR/aimip-pytest.XXXXXX") || die "cannot create temporary pytest directory"
 trap 'rm -rf "$PYTEST_TMP"' EXIT
 ( cd "$REPO" && umask 022 && TMPDIR="$PTDIR" HF_HUB_OFFLINE=1 "$PREFIX/venv/bin/python" -B -m pytest -q -p no:cacheprovider --basetemp="$PYTEST_TMP/run" tests ) || die "pytest failed"
@@ -541,9 +668,8 @@ cat <<EOF
 
 Installed aimip-claima (native mode) $VERSION in $PREFIX
 Next:
-  $PREFIX/bin/aimip setup --models all        # download checkpoints + data, verify aimip.lock (~215 GB)
-                                               # or skip it: the first 'aimip run -m X' downloads only model X
-  $PREFIX/bin/aimip models
-  $PREFIX/bin/aimip run -m ace2-era5 --start 1979-01-01T00:00:00 --steps 1460 --submit   # then: aimip submit <dir>
-  $PREFIX/bin/aimip chat                      # Gemini key or Vertex credentials: see docs/agent.md
+  export PATH="$PREFIX/bin:\$PATH"
+  aimip doctor
+  aimip run ace2-era5 --start 1979-01-01 --steps 8 --name first    # downloads ace2-era5; or 'aimip setup --models all' (~175 GB download, ~250 GB on disk)
+  aimip submit first && aimip watch first && aimip summary first
 EOF

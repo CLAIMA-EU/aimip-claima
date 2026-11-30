@@ -129,9 +129,18 @@ def validate_run_name(name: str) -> str:
     return name
 
 
-def _check_existing_ancestry(path: str, *, label: str, field: str) -> None:
-    """Verify existing parent directories of *path* are safe (no foreign symlinks or non-sticky group/world write)."""
+def _check_existing_ancestry(
+    path: str,
+    *,
+    label: str,
+    field: str,
+    site_config_path: str | None = None,
+) -> None:
+    """Verify existing parent directories of *path* are safe (refusing group-writable parents unless `--allow-group-parents` is enabled for a `setgid` parent strictly above `run_root`)."""
+    from ..submit import _is_setgid_project_ancestor_shape, _site_allows_group_parents
+
     euid = os.geteuid()
+    agp_enabled = _site_allows_group_parents(site_config_path)
     cur = path
     while True:
         parent = os.path.dirname(cur)
@@ -154,12 +163,32 @@ def _check_existing_ancestry(path: str, *, label: str, field: str) -> None:
                     field=field,
                 )
             continue
-        if (ast.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not (ast.st_mode & stat.S_ISVTX):
+        if (ast.st_mode & stat.S_IWOTH) and not (ast.st_mode & stat.S_ISVTX):
             mode_str = stat.filemode(ast.st_mode)
             raise ValidationError(
                 f"A parent directory is writable by others without sticky bit ({mode_str}): {cur}",
                 field=field,
             )
+        if (ast.st_mode & stat.S_IWGRP) and not (ast.st_mode & stat.S_ISVTX):
+            shape_ok = _is_setgid_project_ancestor_shape(
+                cur,
+                path,
+                ast_mode=ast.st_mode,
+                caller_uid=euid,
+                require_existing_run_root=False,
+            )
+            if not (agp_enabled and shape_ok):
+                mode_str = stat.filemode(ast.st_mode)
+                hint = (
+                    " (if this is a trusted shared HPC project directory, re-run the installer with "
+                    "--allow-group-parents; see docs/installation.md)"
+                    if shape_ok
+                    else ""
+                )
+                raise ValidationError(
+                    f"A parent directory is writable by others without sticky bit ({mode_str}): {cur}{hint}",
+                    field=field,
+                )
 
 
 def _canonicalize_run_path(
@@ -167,6 +196,7 @@ def _canonicalize_run_path(
     *,
     label: str,
     playground_dir: str | None = None,
+    site_config_path: str | None = None,
     for_output: bool = True,
     allow_leaf_symlink: bool = False,
 ) -> str:
@@ -200,7 +230,7 @@ def _canonicalize_run_path(
 
     _reject_inside_playground(safe)
     if for_output:
-        _check_existing_ancestry(safe, label=label, field=field)
+        _check_existing_ancestry(safe, label=label, field=field, site_config_path=site_config_path)
         validate_run_path(safe, label=label)
 
     phys = _resolve_candidate_realpath(safe, label=label)
@@ -209,7 +239,7 @@ def _canonicalize_run_path(
         raise ValidationError(f"refusing a symlinked run directory: {phys}", field=field)
 
     if for_output:
-        _check_existing_ancestry(phys, label=label, field=field)
+        _check_existing_ancestry(phys, label=label, field=field, site_config_path=site_config_path)
         validate_run_path(phys, label=label)
         _reject_inside_playground(phys)
         return phys
@@ -217,8 +247,8 @@ def _canonicalize_run_path(
     if os.path.lexists(os.path.join(phys, "plan.json")) or os.path.lexists(
         os.path.join(phys, "aimip-manifest.json")
     ):
-        _check_existing_ancestry(safe, label=label, field=field)
-        _check_existing_ancestry(phys, label=label, field=field)
+        _check_existing_ancestry(safe, label=label, field=field, site_config_path=site_config_path)
+        _check_existing_ancestry(phys, label=label, field=field, site_config_path=site_config_path)
         return phys
     return safe
 
@@ -231,6 +261,7 @@ def resolve_configured_run_root(*, site_config_path: str | None = None) -> str:
         return _canonicalize_run_path(
             validated,
             label="AIMIP_DEFAULT_OUT_ROOT",
+            site_config_path=site_config_path,
             for_output=True,
             allow_leaf_symlink=True,
         )
@@ -653,6 +684,9 @@ def _build_slurm_options(spec: RunSpec, site: SiteConfig, *, require_valid_slurm
         gres=str(res["gres"]) if res.get("gres") is not None else None,
         cpus_per_task=int(res["cpus_per_task"]) if res.get("cpus_per_task") is not None else None,
         mem=str(res["mem"]) if res.get("mem") is not None else None,
+        qos=str(res["qos"]) if res.get("qos") is not None else None,
+        constraint=str(res["constraint"]) if res.get("constraint") is not None else None,
+        hint=str(res["hint"]) if res.get("hint") is not None else None,
         time=str(res["time"]) if res.get("time") is not None else None,
         job_name=str(res["job_name"]) if res.get("job_name") is not None else None,
     )
@@ -773,6 +807,9 @@ def plan(
         "gres": slurm_opts.gres,
         "cpus_per_task": slurm_opts.cpus_per_task,
         "mem": slurm_opts.mem,
+        "qos": slurm_opts.qos,
+        "constraint": slurm_opts.constraint,
+        "hint": slurm_opts.hint,
         "time": est["time"],
         "walltime_uncapped": est["walltime_uncapped"],
         "walltime_capped": est["walltime_capped"],
@@ -921,6 +958,9 @@ def plan(
             "gres": resources_dict["gres"],
             "cpus_per_task": resources_dict["cpus_per_task"],
             "mem": resources_dict["mem"],
+            **({"qos": slurm_opts.qos} if slurm_opts.qos else {}),
+            **({"constraint": slurm_opts.constraint} if slurm_opts.constraint else {}),
+            **({"hint": slurm_opts.hint} if slurm_opts.hint != "nomultithread" else {}),
             "time": resources_dict["time"],
         },
         "runtime_identity": {
@@ -1247,12 +1287,20 @@ def prepare(
 
         resolved_pg = resolve_playground_dir(playground_dir)
         resolved_data = resolve_data_dir(data_dir, playground_dir=resolved_pg)
+
+        def _precheck_runtime_before_fetch(ms: ModelSpec) -> None:
+            if effective_allow_fetch and ms.family != "fme":
+                from ..emu import _runtime_python_for_family
+
+                _runtime_python_for_family(ms.family)
+
         model_spec = resolve_model_for_prepare(
             spec.model,
             registry_path=registry_path,
             playground_dir=resolved_pg,
             data_dir=resolved_data,
             auto_fetch=effective_allow_fetch,
+            precheck_fn=_precheck_runtime_before_fetch,
         )
         adapter = get_family_adapter(model_spec.family)
         site = load_site_config(site_config_path)
@@ -1912,6 +1960,7 @@ def _enrich_status_provenance(info: dict[str, Any], run_dir: str) -> dict[str, A
         not is_terminal
         and job_id is None
         and local_pid is None
+        and info.get("started_utc") is None
         and info.get("finished") is None
         and (artifacts.get("job.sbatch") or info.get("digest"))
     )
@@ -1964,7 +2013,7 @@ def watch(
     *,
     poll_interval: float = 2.0,
     max_polls: int | None = None,
-    timeout_seconds: float = 3600.0,
+    timeout_seconds: float | None = None,
     site_config_path: str | None = None,
     on_tick: Callable[[dict[str, Any]], None] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1977,7 +2026,8 @@ def watch(
     while True:
         polls += 1
         snap = status(run, site_config_path=site_config_path)
-        state_val = str(snap.get("state") or "unknown")
+        raw_state = str(snap.get("state") or "unknown")
+        state_val = str(snap.get("display_state") or raw_state)
         job_id = snap.get("slurm_job_id") or snap.get("job_id")
         sacct_block = snap.get("sacct") if isinstance(snap.get("sacct"), dict) else {}
         elapsed = sacct_block.get("elapsed") or snap.get("elapsed")
@@ -1994,8 +2044,8 @@ def watch(
         if on_tick is not None:
             on_tick(tick)
 
-        base_state = (state_val.split() or [""])[0].rstrip("+")
-        if base_state.upper() in TERMINAL_RUN_STATES or state_val.upper() in TERMINAL_RUN_STATES:
+        base_state = (raw_state.split() or [""])[0].rstrip("+")
+        if base_state.upper() in TERMINAL_RUN_STATES or raw_state.upper() in TERMINAL_RUN_STATES:
             snap["polls"] = polls
             snap["terminal"] = True
             return snap
@@ -2013,7 +2063,7 @@ def watch(
             snap["polls"] = polls
             snap["terminal"] = False
             return snap
-        if (time.monotonic() - started) >= timeout_seconds:
+        if timeout_seconds is not None and (time.monotonic() - started) >= timeout_seconds:
             snap["polls"] = polls
             snap["terminal"] = False
             return snap
@@ -2742,8 +2792,25 @@ def doctor(
 
     # 6. Run-root permissions & ancestry (read-only check; never creates directories!)
     try:
+        from ..submit import find_group_writable_setgid_ancestors
+
+        def _doctor_group_parents(target_rroot: str) -> list[tuple[str, str]]:
+            if not site.allow_group_parents:
+                return []
+            gw = find_group_writable_setgid_ancestors(target_rroot)
+            if gw:
+                return gw
+            host_dir = sanitize_terminal_text(os.environ.get("AIMIP_HOST_GROUP_PARENT_DIR", "").strip())
+            if host_dir:
+                host_grp = sanitize_terminal_text(os.environ.get("AIMIP_HOST_GROUP_PARENT_GROUP", "").strip()) or "unknown"
+                return [(host_dir, host_grp)]
+            return []
+
         rroot = resolve_configured_run_root(site_config_path=site_config_path)
         check_safe_path(rroot)
+        host_anc_err = sanitize_terminal_text(os.environ.get("AIMIP_HOST_ANCESTRY_ERR", "").strip())
+        if host_anc_err:
+            raise ValidationError(host_anc_err)
         if os.path.islink(rroot):
             _add(
                 "permissions",
@@ -2752,7 +2819,12 @@ def doctor(
                 "Configure a non-symlink `run_root` in `site.json`.",
             )
         elif os.path.exists(rroot):
-            check_ancestry(rroot)
+            check_ancestry(
+                rroot,
+                run_root=rroot,
+                allow_group_parents=site.allow_group_parents,
+                site_config_path=site_config_path,
+            )
             rst = os.lstat(rroot)
             if rst.st_mode & 0o022:
                 _add(
@@ -2769,12 +2841,32 @@ def doctor(
                     "Choose a writable `--run-root` via `aimip site init`.",
                 )
             else:
-                _add("permissions", True, f"run_root={rroot} (owner-only writable, safe ancestry)")
+                gw_parents = _doctor_group_parents(rroot)
+                if gw_parents:
+                    p_dir, grp_name = gw_parents[0]
+                    _add(
+                        "permissions",
+                        True,
+                        (
+                            f"run_root={rroot} lies under group-writable parent {p_dir} (group {grp_name}, "
+                            f"--allow-group-parents): a member of group {grp_name} can rename the run root "
+                            "after checks; native installs read the job's config by path"
+                        ),
+                        status_level="warn",
+                    )
+                else:
+                    _add("permissions", True, f"run_root={rroot} (owner-only writable, safe ancestry)")
         else:
             parent_probe = rroot
             while parent_probe != "/" and not os.path.exists(parent_probe):
                 parent_probe = os.path.dirname(parent_probe) or "/"
-            check_ancestry(parent_probe if parent_probe != "/" else rroot)
+            check_ancestry(
+                rroot,
+                run_root=rroot,
+                allow_missing_parents=True,
+                allow_group_parents=site.allow_group_parents,
+                site_config_path=site_config_path,
+            )
             if not os.access(parent_probe, os.W_OK):
                 _add(
                     "permissions",
@@ -2783,17 +2875,31 @@ def doctor(
                     "Choose a writable `--run-root` via `aimip site init`.",
                 )
             else:
-                _add(
-                    "permissions",
-                    True,
-                    f"run_root={rroot} (parent {parent_probe} writable, safe ancestry)",
-                )
+                gw_parents = _doctor_group_parents(rroot)
+                if gw_parents:
+                    p_dir, grp_name = gw_parents[0]
+                    _add(
+                        "permissions",
+                        True,
+                        (
+                            f"run_root={rroot} lies under group-writable parent {p_dir} (group {grp_name}, "
+                            f"--allow-group-parents): a member of group {grp_name} can rename the run root "
+                            "after checks; native installs read the job's config by path"
+                        ),
+                        status_level="warn",
+                    )
+                else:
+                    _add(
+                        "permissions",
+                        True,
+                        f"run_root={rroot} (parent {parent_probe} writable, safe ancestry)",
+                    )
     except AimipError as exc:
         _add(
             "permissions",
             False,
             exc.message,
-            "Set a private writable `run_root` without world-writable non-sticky parents.",
+            "Choose a private writable `run_root` whose parents are not group/world-writable (or re-run the installer with `--allow-group-parents` if every member of the project group is trusted).",
         )
     except OSError as exc:
         _add(

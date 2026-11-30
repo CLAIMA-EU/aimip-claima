@@ -30,7 +30,7 @@ import threading
 import time
 from typing import Any
 
-from .errors import ConfigError, ValidationError
+from .errors import AimipError, ConfigError, ValidationError
 from .validators import validate_run_path, validate_safe_path, validate_slurm_job_id
 
 MONTHLY_PREDICTIONS_FILENAME = "monthly_mean_predictions.nc"
@@ -658,6 +658,8 @@ def get_run_status(
                 state = "cancelled" if has_cancel_marker else "failed"
         else:
             state = "cancel_requested" if has_cancel_marker else "running"
+    elif manifest.get("started_utc"):
+        state = "running"
     else:
         state = "unknown"
 
@@ -1093,6 +1095,43 @@ def summarize_run(out_dir: str) -> dict[str, Any]:
             while len(_SUMMARY_CACHE) > MAX_SUMMARY_CACHE_ENTRIES:
                 _SUMMARY_CACHE.popitem(last=False)
         return res_ocean
+
+    try:
+        snap = get_run_status(validated_out, min_sacct_interval_seconds=15.0)
+    except AimipError:
+        snap = {}
+
+    if snap and snap.get("finished") is None:
+        run_name = os.path.basename(validated_out.rstrip("/")) or validated_out
+        job_id = snap.get("slurm_job_id")
+        local_pid = snap.get("local_pid")
+        artifacts = snap.get("artifacts") if isinstance(snap.get("artifacts"), dict) else {}
+        raw_state = str(snap.get("state") or "unknown").strip()
+        base_state = (raw_state.split() or [""])[0].rstrip("+").upper()
+        if (
+            job_id is None
+            and local_pid is None
+            and (artifacts.get("job.sbatch") or os.path.isfile(os.path.join(validated_out, "plan.json")))
+        ):
+            raise ConfigError(
+                f"Run {run_name!r} is prepared and has not been started yet "
+                f"(monthly output file not found: {top_monthly}); start it with: aimip submit {run_name}",
+                next_command=f"aimip submit {run_name}",
+            )
+        if base_state in {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "STAGE_OUT", "RESIZING", "REQUEUED"} or (
+            job_id is not None and base_state == "UNKNOWN"
+        ):
+            disp = "submitted" if base_state == "UNKNOWN" else raw_state
+            job_desc = (
+                f" (Slurm job {job_id})"
+                if job_id is not None
+                else (f" (local PID {local_pid})" if local_pid is not None else "")
+            )
+            raise ConfigError(
+                f"Run {run_name!r} is still {disp}{job_desc} "
+                f"(monthly output file not found yet: {top_monthly}); wait for completion with: aimip watch {run_name}",
+                next_command=f"aimip watch {run_name}",
+            )
 
     raise ConfigError(
         f"Monthly output file not found: {top_monthly} (or coupled/ocean {atmos_monthly}, {ocean_monthly}; "

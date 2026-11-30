@@ -43,13 +43,16 @@ ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "gres",
         "cpus_per_task",
         "mem",
+        "qos",
+        "constraint",
+        "hint",
         "time",
         "job_name",
     }
 )
 
 ALLOWED_RESOURCE_KEYS: frozenset[str] = frozenset(
-    {"partition", "account", "gres", "cpus_per_task", "mem", "time", "job_name"}
+    {"partition", "account", "gres", "cpus_per_task", "mem", "qos", "constraint", "hint", "time", "job_name"}
 )
 
 
@@ -65,6 +68,26 @@ def sanitize_terminal_text(raw: str) -> str:
         if ch in ("\n", "\t") or (32 <= code < 127) or code >= 160:
             cleaned.append(ch)
     return "".join(cleaned)
+
+
+def _normalize_yaml_temporal(key: str, val: Any) -> Any:
+    if isinstance(val, datetime.datetime):
+        if val.tzinfo is not None and val.utcoffset() != datetime.timedelta(0):
+            raise ValidationError(
+                f"Non-UTC timezone offset in {key!r} is not supported ({val.isoformat()!r}); "
+                "use 'YYYY-MM-DDTHH:MM:SS'.",
+                field=key,
+            )
+        if val.microsecond != 0:
+            raise ValidationError(
+                f"Sub-second precision in {key!r} is not supported ({val.isoformat()!r}); "
+                "use 'YYYY-MM-DDTHH:MM:SS'.",
+                field=key,
+            )
+        return f"{val.year:04d}-{val.month:02d}-{val.day:02d}T{val.hour:02d}:{val.minute:02d}:{val.second:02d}"
+    if isinstance(val, datetime.date):
+        return f"{val.year:04d}-{val.month:02d}-{val.day:02d}"
+    return val
 
 
 def load_experiment_yaml(path: str) -> dict[str, Any]:
@@ -115,7 +138,7 @@ def load_experiment_yaml(path: str) -> dict[str, Any]:
                 field=f"resources.{bad_res[0]}",
                 allowed=sorted(ALLOWED_RESOURCE_KEYS),
             )
-    return dict(raw)
+    return {k: _normalize_yaml_temporal(k, v) for k, v in raw.items()}
 
 
 def merge_config_and_cli(
@@ -461,7 +484,9 @@ def render_doctor_report(report: dict[str, Any]) -> str:
     lines = []
     for chk in report.get("checks", []):
         st = str(chk.get("status") or ("pass" if chk.get("ok") else "fail")).lower()
-        if st in ("info", "warn"):
+        if st == "warn":
+            badge = "WARN"
+        elif st == "info":
             badge = "INFO"
         elif chk.get("ok"):
             badge = "PASS"

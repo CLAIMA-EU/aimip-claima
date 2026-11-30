@@ -28,7 +28,7 @@ import uuid
 import zipfile
 from typing import Any
 
-from .errors import ValidationError
+from .errors import ConfigError, ValidationError
 from .validators import makedirs_no_group_other_write, strip_group_other_write, validate_safe_path
 
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -856,3 +856,51 @@ def stage_verified_code_snapshot(
         raise
 
     return safe_dst
+
+
+def check_cuda_arch_supported(
+    torch_mod: Any,
+    *,
+    model_name: str,
+    device: str = "cuda",
+) -> None:
+    """Fail fast with a clear message when the active GPU's compute capability lacks cubin/PTX support in *torch_mod*."""
+    get_cap = getattr(torch_mod.cuda, "get_device_capability", None)
+    get_archs = getattr(torch_mod.cuda, "get_arch_list", None)
+    if not callable(get_cap) or not callable(get_archs):
+        return
+    dev_idx = 0
+    if ":" in device:
+        _, _, tail = device.partition(":")
+        if tail.isdigit():
+            dev_idx = int(tail)
+    major, minor = get_cap(dev_idx)
+    arch_list = [str(a) for a in (get_archs() or ())]
+    if not arch_list:
+        return
+
+    for entry in arch_list:
+        if entry.startswith("sm_"):
+            digits = entry[3:].rstrip("af")
+            if digits.isdigit():
+                val = int(digits)
+                if (val // 10) == major and (val % 10) <= minor:
+                    return
+        elif entry.startswith("compute_"):
+            digits = entry[len("compute_") :].rstrip("af")
+            if digits.isdigit():
+                val = int(digits)
+                if (val // 10, val % 10) <= (major, minor):
+                    return
+
+    want_sm = f"sm_{major}{minor}"
+    get_name = getattr(torch_mod.cuda, "get_device_name", None)
+    dev_name = str(get_name(dev_idx)) if callable(get_name) else "GPU"
+    tver = getattr(torch_mod, "__version__", "unknown")
+    raise ConfigError(
+        f"{model_name} cannot run on {dev_name} (compute capability {major}.{minor} / {want_sm}) "
+        f"with installed PyTorch {tver} (compiled for {', '.join(arch_list)}, without {want_sm} or compatible PTX). "
+        f"{model_name} is pinned to PyTorch 2.4.1 for CUDA 12.1, which has no build for Blackwell GPUs or ARM; "
+        f"run {model_name} on an A100 or H100 node, or use another model (PyTorch for CUDA 13; see 'Known limits' in README.md)."
+    )
+

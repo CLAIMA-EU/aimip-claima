@@ -1284,6 +1284,9 @@ def smoke_forecast(plan, ckpt_path, steps):
 
 
 if __name__ == "__main__":
+    from ..train_exec import _ensure_writable_home
+
+    _ensure_writable_home()
     if len(sys.argv) in (4, 5) and sys.argv[1] == "--stage-osn-slice":
         n_t = int(sys.argv[3])
         start_i = int(sys.argv[4]) if len(sys.argv) == 5 else 0

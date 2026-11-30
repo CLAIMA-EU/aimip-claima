@@ -669,8 +669,27 @@ def _package_files(spec: Any, model: str) -> dict[str, str]:
 
 def plan_extra(spec: Any, init_mode: str, opts: dict[str, Any]) -> dict[str, Any]:
     import yaml
+    from ..registry import resolve_data_dir, resolve_playground_dir
 
     model = spec.name
+    layout = _LAYOUTS[model]
+    is_v0 = layout["wrapper"] == "v0"
+    reg_in = opts.get("registry_inputs") or {}
+    raw_data_dir = str(reg_in.get("data_dir") or "").strip() or None
+    raw_pg_dir = str(reg_in.get("playground_dir") or "").strip() or None
+    data_root = raw_data_dir or resolve_data_dir(None, playground_dir=resolve_playground_dir(raw_pg_dir))
+    code_dir: str | None = None
+    cfg_path: str | None = None
+    if is_v0:
+        probe_extra = {"data_root": data_root} if data_root else None
+        code_dir = resolve_dlesym_code_dir(probe_extra, required=False)
+        cfg_path = resolve_dlesym_atmos_config(probe_extra, code_dir=code_dir, required=False)
+        if code_dir is None or cfg_path is None:
+            raise ConfigError(
+                f"{model} needs the authors' training code: run `aimip train parity {model} --fetch-reference` first",
+                field="model",
+                next_command=f"aimip train parity {model} --fetch-reference",
+            )
     if not opts["smoke"]:
         raise ConfigError(
             f"{model}: training on real data is not available. The authors' trainer reads a prepared HEALPix store "
@@ -685,8 +704,7 @@ def plan_extra(spec: Any, init_mode: str, opts: dict[str, Any]) -> dict[str, Any
     files = _package_files(spec, model)
     with open(files["version_config"], encoding="utf-8") as fh:
         cfg = yaml.safe_load(fh)
-    io, layout = cfg["io"], _LAYOUTS[model]
-    is_v0 = layout["wrapper"] == "v0"
+    io = cfg["io"]
     if not is_v0 and schedule.get("amp"):
         raise ConfigError(f"{model}: mixed precision is not offered by this backend; drop --amp.", field="amp")
     listed = [str(v) for v in cfg["models"]["atmos_model_checkpoints"]]
@@ -706,35 +724,22 @@ def plan_extra(spec: Any, init_mode: str, opts: dict[str, Any]) -> dict[str, Any
                               next_command=f"aimip fetch -m {model}")
 
     if is_v0:
-        data_root = str((opts.get("registry_inputs") or {}).get("data_dir") or "").strip() or None
-        probe_extra = {"data_root": data_root} if data_root else None
-        code_dir = resolve_dlesym_code_dir(probe_extra, required=False)
-        cfg_path = resolve_dlesym_atmos_config(probe_extra, code_dir=code_dir, required=False)
-        if cfg_path is not None:
-            rel_cfg = load_verified_dlesym_config(cfg_path)
-            loss_weights = [float(w) for w in rel_cfg["trainer"]["criterion"]["weights"]]
-            max_norm = float(rel_cfg["trainer"]["max_norm"])
-            amp_mode = str(rel_cfg["trainer"]["amp_mode"])
-            sched_cfg = rel_cfg["trainer"]["lr_scheduler"]
-            authors_settings = {
-                "lr": float(rel_cfg["learning_rate"]),
-                "batch_size": int(rel_cfg["batch_size"]),
-                "max_epochs": int(rel_cfg["trainer"]["max_epochs"]),
-                "amp_mode": amp_mode,
-                "max_norm": max_norm,
-                "lr_schedule": (
-                    f"CosineAnnealingLR(T_max=max_epochs, eta_min={float(sched_cfg['eta_min']):g})"
-                ),
-            }
-        else:
-            loss_weights = [_LOSS_WEIGHTS[v] for v in variables]
-            max_norm = MAX_GRAD_NORM
-            amp_mode = "fp16"
-            authors_settings = {
-                "config_relpath": DLESYM_ATMOS_CONFIG_RELPATH,
-                "config_sha256": DLESYM_ATMOS_CONFIG_SHA256,
-                "amp_mode": amp_mode,
-            }
+        assert cfg_path is not None
+        rel_cfg = load_verified_dlesym_config(cfg_path)
+        loss_weights = [float(w) for w in rel_cfg["trainer"]["criterion"]["weights"]]
+        max_norm = float(rel_cfg["trainer"]["max_norm"])
+        amp_mode = str(rel_cfg["trainer"]["amp_mode"])
+        sched_cfg = rel_cfg["trainer"]["lr_scheduler"]
+        authors_settings = {
+            "lr": float(rel_cfg["learning_rate"]),
+            "batch_size": int(rel_cfg["batch_size"]),
+            "max_epochs": int(rel_cfg["trainer"]["max_epochs"]),
+            "amp_mode": amp_mode,
+            "max_norm": max_norm,
+            "lr_schedule": (
+                f"CosineAnnealingLR(T_max=max_epochs, eta_min={float(sched_cfg['eta_min']):g})"
+            ),
+        }
         return {
             "backend": "e2s-dlesym",
             "trainer_pin": DLESYM_V0_TRAINER_PIN,
@@ -1764,6 +1769,9 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    from ..train_exec import _ensure_writable_home
+
+    _ensure_writable_home()
     try:
         sys.exit(main(sys.argv[1:]))
     except (ConfigError, ExecutionError, ValidationError) as exc:
