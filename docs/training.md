@@ -259,19 +259,19 @@ listed separately, in [Rows actually run](#rows-actually-run).
   of LUMI supports. Slurm counts each MI250X card as two GPU devices, and `--gpus` counts devices.
 - **JUPITER.** The preset asks for whole nodes, so `--gpus` must be 4.
 
-For `mn5` and `lumi` there is a test kit: one archive with the software, the profile and a script that installs,
-runs the smoke test and writes the report. [The partner test](training-partner-test.md) describes it.
+Step-by-step installation and smoke-test instructions for `mn5` and `lumi` are in
+[Training on MareNostrum 5 and LUMI-G](training-partner-test.md).
 
 ## Rows actually run
 
 Levante A100 80 GB parity measurements (with job IDs) are recorded in
 [Same training as the authors](training-parity.md); smoke checks (S2–S4) have passed on Levante A100 80 GB for the
-measured models. Partner-site smoke reports (`mn5`, `lumi`, `jupiter`) will be added here as `smoke-report.json`
-artifacts arrive.
+measured models. Smoke reports from `mn5`, `lumi` and `jupiter` will be added here as `smoke-report.json`
+files are reported.
 
 | Model | LoRA | Machine | GPU | GPUs | Data | Stages passed | aimip version | Date |
 |---|---|---|---|---|---|---|---|---|
-| (see [training-parity.md](training-parity.md) for Levante parity jobs; partner `smoke-report.json` rows pending) | | | | | | | | |
+| (see [training-parity.md](training-parity.md) for Levante parity jobs; `mn5`, `lumi` and `jupiter` `smoke-report.json` rows pending) | | | | | | | | |
 
 ## If something goes wrong
 

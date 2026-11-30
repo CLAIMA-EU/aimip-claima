@@ -1,108 +1,226 @@
-# The partner test: `aimip train` on MareNostrum 5 and LUMI-G
+# Training on MareNostrum 5 and LUMI-G
 
-This page is for staff at BSC and CSC who agreed to run one test for us. We have no account on your machine, so
-we cannot run it ourselves. The test takes one command and gives one small JSON file to send back.
+This page is for anyone installing `aimip-claima` and running `aimip train` on **MareNostrum 5** (BSC) or **LUMI-G**
+(CSC). `aimip train` fine-tunes AI climate emulators on Slurm GPU clusters ([Training and fine-tuning](training.md)).
+Training and parity have been verified on NVIDIA A100 GPUs; MareNostrum 5 (`mn5`) and LUMI-G (`lumi`) ship built-in
+training presets whose first runs happen on these machines.
 
-`aimip train` fine-tunes AI climate emulators on Slurm GPU machines ([Training and fine-tuning](training.md)). The
-table "Rows actually run" on that page lists the machines it has run on. MareNostrum 5 and LUMI-G are **not** in
-it. Your run is the first one there.
-
-## What the test does
-
-You get one archive, `aimip-train-<site>-ace2-era5.tar.gz`. Its script `RUN-ME.sh` does this:
-
-1. checks every file of the archive against `SHA256SUMS`;
-2. makes a working directory `aimip-partner-XXXXXXXX` in the scratch directory you name, and installs everything
-   there: a Python virtual environment from the wheels in the archive, and the published ACE2-ERA5 files;
-3. writes the Slurm settings for your machine and checks them (`aimip train site init`, `aimip train site check`);
-4. prepares a smoke test and submits it as **one job array of two tasks that run one after the other**;
-5. waits for the jobs, checks the result and writes `smoke-report.json`.
-
-The two jobs do about ten training updates on a small synthetic data set that the first job writes itself. The
-second job must continue from the checkpoint of the first. Then the result is exported and used for an 8-step
-forecast. The weights it produces mean nothing; the test is about the machinery.
-
-Nothing is downloaded. The installation, the runs and the report are all in the working directory. No job is
-submitted except this array.
+Start by installing `aimip-claima` for your cluster, setting up the training site profile, and running the two-segment
+smoke test on `ace2-era5` before training on your own data.
 
 ## What you need
 
-- A Slurm account (project) with GPU budget, and a scratch directory of that project.
-- **CPython 3.12** on the login node and on the GPU nodes, as `python3.12` on the `PATH`. If it has another name or
-  comes from a module, load the module and set `AIMIP_PYTHON=/path/to/python3.12`. The wheels in the archive are
-  built for 3.12 only. Keep the same modules loaded when you submit, because the jobs use the same interpreter.
-- Disk: the archive (about 22 GB of it are the published ACE2-ERA5 files), its unpacked copy, the Python
-  environment and a few checkpoints of 1.8 GB each. Plan for 60 GB and for tens of thousands of files. Unpack the
-  archive on the same file system as the scratch directory: the model files are then linked, not copied again.
+- A Slurm project account with GPU budget, and a shared project or scratch directory with at least **60 GB** of free
+  space (`ace2-era5` uses 20.5 GiB of model files, plus the container image or Python virtual environment and a few
+  1.8 GB checkpoints). Paths may contain only letters, digits and `. _ / + -` (no spaces).
+- **On MareNostrum 5:** Apptainer or Singularity on the cluster, plus a second Linux `x86_64` machine **with internet**
+  and Apptainer or Singularity (no GPU needed) to build the offline bundle and copy it in with `rsync`.
+- **On LUMI-G:** **CPython 3.12** and a C/C++ compiler (`gcc`/`g++`) on a LUMI login node, and an installation directory
+  on `/scratch/<project>` or `/flash/<project>` (not `$HOME`). Keep the same Python 3.12 module available in your shell
+  when submitting jobs, or pass `--python /absolute/path/to/python3.12` to the installer.
 
-## How to run it
+## 1. Install `aimip-claima`
+
+### MareNostrum 5 (H100, no internet on the cluster)
+
+Neither the login nodes nor the compute nodes of MareNostrum 5 reach the internet. Build a container bundle on a
+connected Linux `x86_64` machine ([Clusters without internet](installation.md#clusters-without-internet-for-example-marenostrum-5));
+the container image inside the bundle already includes PyTorch 2.14.0 (CUDA 13.0) and the `fme` training packages
+(`fme 2026.5.1` and the `fme 2026.10.0` overlay).
+
+**On a Linux `x86_64` machine with internet and Apptainer or Singularity:**
 
 ```bash
-tar -xzf aimip-train-<site>-ace2-era5.tar.gz -C <some directory>
-cd <some directory>
-bash RUN-ME.sh <account> /absolute/path/to/scratch
+git clone https://github.com/CLAIMA-EU/aimip-claima.git
+cd aimip-claima
+install/install-container.sh \
+    --prefix /big/disk/aimip \
+    --run-root /big/disk/aimip-runs \
+    --site local \
+    --build
+/big/disk/aimip/bin/aimip fetch -m ace2-era5
+/big/disk/aimip/bin/aimip bundle -m ace2-era5 --out /big/disk/aimip-bundle
+rsync -a /big/disk/aimip-bundle/ <user>@<mn5-login>:/gpfs/projects/<project>/aimip/
 ```
 
-- **MareNostrum 5:** the kit asks for the QoS `acc_ehpc`. If your project uses another one (`bsc_queues` lists
-  them), set it first: `export AIMIP_PARTNER_QOS=acc_debug`.
-- **If you log out** while the jobs wait, the script stops but the jobs do not. It has printed the command to
-  finish the check later: `<working directory>/native/bin/aimip train smoke verify <working directory>/runs/smoke`.
-- **LoRA variant** (optional, needs a kit built for `ace2s`, `hiro-ace` or `ace2s-shield-plus`):
-  `bash RUN-ME.sh <account> /absolute/path/to/scratch --lora 8`.
+If you already know other `fme` models you want to train (for example `ace2s` or `hiro-ace`), run `aimip fetch -m <model>`
+for each one and pass them all as a comma-separated list to `aimip bundle -m ace2-era5,ace2s,...`.
 
-## What it costs
+**On a MareNostrum 5 login node:**
+
+Load Apptainer or Singularity if your environment provides it through `module`, point `APPTAINER_TMPDIR` at a local disk,
+and run the container installer **without** `--build` so it reuses the bundled image without network access:
+
+```bash
+export APPTAINER_TMPDIR=/tmp
+cd /gpfs/projects/<project>/aimip/aimip-claima
+install/install-container.sh \
+    --prefix /gpfs/projects/<project>/aimip \
+    --run-root /gpfs/scratch/<project>/<user>/aimip-runs \
+    --site generic-slurm \
+    --partition acc \
+    --account <project>
+export PATH=/gpfs/projects/<project>/aimip/bin:$PATH
+aimip fetch -m ace2-era5
+aimip doctor
+```
+
+`aimip fetch -m ace2-era5` verifies the bundled model files against `aimip.lock` and downloads nothing when all files
+are in place.
+
+### LUMI-G (AMD MI250X, ROCm, internet on login nodes)
+
+The container image is built for NVIDIA GPUs and cannot run on LUMI-G. Instead, run the native installer on a LUMI
+login node with `--site lumi --torch rocm`: it builds a wheelhouse with `torch==2.9.1+rocm6.4`, compiles
+`torch-harmonics==0.8.0` against that ROCm build, installs `fme==2026.5.1` and `aimip` into `<prefix>/venv`, and
+records the `rocm-x86_64` training runtime.
+
+```bash
+git clone https://github.com/CLAIMA-EU/aimip-claima.git
+cd aimip-claima
+install/install-native.sh \
+    --site lumi \
+    --torch rocm \
+    --prefix /scratch/<project>/<user>/aimip \
+    --run-root /scratch/<project>/<user>/aimip-runs \
+    --account <project>
+export PATH=/scratch/<project>/<user>/aimip/bin:$PATH
+aimip doctor
+aimip fetch -m ace2-era5
+```
+
+If `python3.12` is not the first Python 3.12 on your `PATH`, pass `--python /path/to/python3.12` to
+`install/install-native.sh`. `aimip fetch -m ace2-era5` downloads and checksum-verifies the `ace2-era5` files on the
+login node so compute jobs need no internet access.
+
+## 2. Write and check the training site profile
+
+Create `train-site.json` from your cluster's preset and check it on the login node (this submits no job):
+
+**On MareNostrum 5:**
+
+```bash
+aimip train site init --preset mn5 --account <project>
+aimip train site show
+aimip train site check
+```
+
+The `mn5` preset sets `--partition=acc` and `--qos=acc_ehpc`. If your project uses another QoS (`bsc_queues` lists the
+queues open to your account, such as `acc_debug` or `acc_bsces`), pass `--qos <your-qos>` (and `--overwrite` if
+`train-site.json` already exists):
+
+```bash
+aimip train site init --preset mn5 --account <project> --qos <your-qos> --overwrite
+```
+
+**On LUMI-G:**
+
+```bash
+aimip train site init --preset lumi --account <project>
+aimip train site show
+aimip train site check
+```
+
+The `lumi` preset uses `--partition=small-g` and requests GPUs with `--gpus-per-node`. Use `--partition` or `--qos` on
+`aimip train site init` if your allocation requires another queue.
+
+## 3. Run the smoke test
+
+Run the standard two-segment smoke test from [Training and fine-tuning, section 2](training.md#2-a-smoke-test-first):
+
+```bash
+aimip train smoke new ace2-era5 --out smoke-ace2
+aimip train submit smoke-ace2
+aimip train status smoke-ace2          # repeat until both segments have finished
+aimip train smoke verify smoke-ace2    # checks the stages and writes smoke-report.json
+```
+
+What this runs:
+
+1. `aimip train submit` submits **one Slurm job array of two tasks that run one after the other** (`1-2%1`).
+2. Segment 1 generates a small synthetic data set inside the run directory and runs 5 training updates from the
+   published `ace2-era5` checkpoint.
+3. Segment 2 resumes from Segment 1's checkpoint for 5 more updates, exports the resulting checkpoint, checks that
+   trainable weights changed, and runs an 8-step forecast with the export.
+4. `aimip train smoke verify` checks all stages and writes `<run root>/smoke-ace2/smoke-report.json`.
+
+To test LoRA adapter training as well (after `aimip fetch -m ace2s`, bundled first on MareNostrum 5):
+
+```bash
+aimip train smoke new ace2s --lora 8 --out smoke-lora
+aimip train submit smoke-lora
+aimip train status smoke-lora
+aimip train smoke verify smoke-lora
+```
+
+### What the smoke test costs
 
 | | MareNostrum 5 ACC | LUMI-G |
 |---|---|---|
-| Jobs | 2, one after the other | 2, one after the other |
-| Resources per job | 1 H100, 20 cores, 96 GB | 1 GPU device (half an MI250X), 7 cores, 56 GB, partition `small-g` |
-| Time limit per job | 30 minutes | 30 minutes |
+| Jobs | 2 array tasks, one after the other | 2 array tasks, one after the other |
+| Resources per task | 1 H100, 20 cores, 96 GB, partition `acc` | 1 GPU device (half an MI250X), 7 cores, 56 GB, partition `small-g` |
+| Time limit per task | 30 minutes | 30 minutes |
 | Upper bound | 1 GPU-hour | 1 device-hour, billed as 0.5 GPU-hours |
 
-The upper bound is what the job script allows. We have no measured run time for these machines; the report
-gives the seconds per update of the first job.
+The upper bound is the wall-time limit allowed by the job script; `smoke-report.json` records the measured seconds per
+update of the first segment.
 
-## What to send back
+## 4. Train your own model
 
-- `<working directory>/runs/smoke/smoke-report.json`. It holds the versions, the GPU model reported in the job,
-  and for each stage "passed", "failed" or "not run". It contains no user name, host name, path or job number.
-- If a stage failed, also the output of
-  `<working directory>/native/bin/aimip train status <working directory>/runs/smoke` and the two files
-  `slurm-<job>_<task>.out` and `.err` of the failed task from that directory. These do contain paths and node
-  names; remove what you do not want to share.
-- If the script stopped before it submitted anything: the last lines it printed.
+Once the smoke test passes, prepare and submit real fine-tuning or LoRA runs as described in
+[Training and fine-tuning, section 3](training.md#3-a-training-run), with input requirements in
+[Data](training.md#data) and supported models in [Models](training.md#models):
+
+- **MareNostrum 5 (container bundle):** supports the `fme` training models (`ace2-era5`, `ace2-shield`, `ace2-eamv3`,
+  `ace2-som`, `ace2s-shield-plus`, `hiro-ace`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`). Fetch each
+  model on the connected machine and include it in `aimip bundle -m ...`, and copy your training NetCDF/Zarr data onto
+  MareNostrum 5 under your run root, `<prefix>/data`, or a directory listed in `extra_ro_binds` in `<prefix>/site.json`.
+- **LUMI-G (`--site lumi --torch rocm`):** installs the `fme 2026.5.1` training profile (`ace2-era5`, `ace2-shield`,
+  `ace2-eamv3`, `ace2-som`, `ace2s-shield-plus`, `hiro-ace`, `ace2s`, `samudrace-cm4`). Fetch any of these models on a
+  LUMI login node with `aimip fetch -m <model>` before preparing the run.
 
 ## Known risks
 
 Both machines:
 
-- **Python 3.12.** Without it nothing is installed and the script stops at once.
-- **A partition or QoS name that is not right for your project.** Then `sbatch` refuses the job and nothing runs.
-  The settings are in `train-site.json` in the kit; tell us what is wrong in it.
+- **Partition or QoS names.** If `partition` or `qos` in `train-site.json` does not match what your project is allowed
+  to use, `sbatch` refuses the job before anything runs. Check `aimip train site show` and re-run
+  `aimip train site init --preset <mn5|lumi> --account <project> --partition <p> --qos <q> --overwrite`.
+- **Python 3.12.** On LUMI-G, `install/install-native.sh --site lumi` requires CPython 3.12 on `x86_64` and stops
+  immediately without it. On MareNostrum 5, Python 3.12 comes inside the container image, while `install-container.sh`
+  uses the host `python3` only to write `site.json`.
 
 MareNostrum 5:
 
-- **GPU driver.** The archive holds PyTorch 2.14.0 built for CUDA 13.0, which needs an NVIDIA driver of version 580
-  or newer. With an older driver the first job fails with a message from PyTorch. `nvidia-smi` shows the version.
-- **Memory request.** The job script contains `#SBATCH --mem=96G`. If your Slurm does not accept a memory request
-  on this partition, the job is refused.
+- **GPU driver.** The container image ships PyTorch 2.14.0 built for CUDA 13.0, which requires an NVIDIA driver of
+  version **580 or newer** on the GPU nodes (`nvidia-smi` shows the version). With an older driver, the first segment
+  stops with a clear driver-version message.
+- **Memory request.** `train.sbatch` requests `#SBATCH --mem=96G` per GPU. If Slurm on your MareNostrum 5 partition
+  rejects explicit `--mem` requests, `sbatch` will refuse the job.
 
 LUMI-G:
 
-- **AMD GPUs are untested.** The archive holds PyTorch 2.9.1 built for ROCm 6.4. The newest PyTorch is built for
-  ROCm 7.2 only, and the LUMI software pages guarantee the GPU driver for ROCm 6.1 to 7.0. The training code and
-  the model have not been run with this PyTorch build. A failure in the first job is possible, and it is what we
-  need to learn.
-- **A virtual environment on Lustre.** The LUMI documentation asks users not to install pip environments directly
-  on the parallel file system. This test does, for one short run: tens of thousands of small files in the working
-  directory. Please put it on `/scratch/<project>` or `/flash/<project>` and delete it afterwards. Tell us if you
-  want it packaged in another way (container wrapper or a container image).
-- **One GPU device only.** The test does not exercise training on several devices. That needs the communication
-  library RCCL and is a second test.
+- **AMD GPUs are untested.** The native LUMI profile installs PyTorch 2.9.1 built for ROCm 6.4 (newer PyTorch releases
+  publish wheels for ROCm 7.2, while LUMI's GPU driver guarantees ROCm 6.1 to 7.0). Neither `fme` nor the models have
+  been run on AMD GPUs yet, so runtime or numerical issues in the first segment are possible.
+- **A virtual environment on Lustre.** LUMI documentation advises against placing `pip` virtual environments directly on
+  Lustre because of tens of thousands of small files. Install under `/scratch/<project>` or `/flash/<project>` (never
+  `$HOME`), and remove the prefix directory when you no longer need it.
+- **One GPU device only.** Start with single-device runs (`--gpus 1`, the smoke-test default). Multi-device training
+  (`--gpus` > 1) relies on RCCL and has not been tested yet.
 
-## Afterwards
+## If something fails
 
-Delete the working directory (`aimip-partner-XXXXXXXX` in your scratch directory) and the unpacked archive.
+Open an issue at <https://github.com/CLAIMA-EU/aimip-claima/issues> and attach:
+
+1. `<run root>/<run dir>/smoke-report.json` (if `smoke verify` produced one — it records software versions, reported GPU
+   model and stage verdicts, with no user name, host name, path or job number);
+2. the output of `aimip train status <run dir>`; and
+3. the failing `slurm-<job>_<task>.out` and `slurm-<job>_<task>.err` files from the run directory (or the terminal
+   output if installation or submission failed before a job ran) — **remove any private paths, user names, account IDs
+   or node names you do not want public**.
+
+We will reproduce, fix the issue and answer in the issue thread.
 
 ## Where the settings come from
 
@@ -111,8 +229,8 @@ Delete the working directory (`aimip-partner-XXXXXXXX` in your scratch directory
   billing: <https://docs.lumi-supercomputer.eu/runjobs/lumi_env/billing/>;
   Python installations: <https://docs.lumi-supercomputer.eu/software/installing/python/>;
   ROCm versions: <https://lumi-supercomputer.github.io/LUMI-EasyBuild-docs/r/rocm/>.
-- MareNostrum 5 hardware (4 H100 of 64 GB and 80 cores per node) and the missing internet connection: the BSC
-  presentation "MareNostrum 5, System and Support" of October 2025. Queue and QoS names follow the BSC user guide,
-  <https://www.bsc.es/supportkc/docs/MareNostrum5/slurm/>. Please correct us where the machine differs.
+- MareNostrum 5 hardware (4 H100 of 64 GB and 80 cores per node) and offline nodes: the BSC presentation
+  "MareNostrum 5, System and Support" of October 2025. Queue and QoS names follow the BSC user guide,
+  <https://www.bsc.es/supportkc/docs/MareNostrum5/slurm/>.
 - PyTorch builds for ROCm: <https://download.pytorch.org/whl/rocm6.4/torch/>. NVIDIA driver needed for CUDA 13:
   <https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/index.html>, table 3.

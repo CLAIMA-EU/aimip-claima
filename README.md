@@ -49,6 +49,9 @@ aimip summary my-first-year                                                  # g
 - **Runs it** on Slurm or on the current machine, and summarises the results.
 - **Writes what you ask for:** monthly means by default; for the ACE, DLESyM and ArchesWeather models also daily or
   6-hourly files of chosen variables and periods (`--output`).
+- **Trains and fine-tunes models (`aimip train`)** on Slurm GPU clusters with the authors' own training code (or LoRA
+  adapters where supported), exports checkpoints for `aimip run --lora`, and records parity against each author trainer
+  in [docs/training-parity.md](docs/training-parity.md).
 - Ensembles, continued runs, scenarios, LoRA checkpoints, an optional assistant (`aimip chat`) and a web interface
   (`aimip ui`).
 
@@ -64,6 +67,9 @@ aimip summary my-first-year                                                  # g
 | [installation.md](docs/installation.md) | installing, checking the installation, model data, special situations |
 | [user-guide.md](docs/user-guide.md) | the first run step by step, recipes, reading the results |
 | [models.md](docs/models.md) | every model: forcing, initial states, time steps, known limits, comparison with the authors' results |
+| [training.md](docs/training.md) | fine-tuning and training (`aimip train`), LoRA, site profiles, smoke tests |
+| [training-parity.md](docs/training-parity.md) | comparison of `aimip train` against each model's author trainer |
+| [training-partner-test.md](docs/training-partner-test.md) | installing and running `aimip train` on MareNostrum 5 and LUMI-G |
 | [troubleshooting.md](docs/troubleshooting.md) | error messages and what to do |
 | [slurm-and-paths.md](docs/slurm-and-paths.md) | job scripts, wall time, run directories, path rules |
 | [console.md](docs/console.md), [agent.md](docs/agent.md) | approvals, the assistant, the MCP server, the web interface |
