@@ -87,12 +87,6 @@ if [ "$ARCH" = aarch64 ] || [ "$ARCH" = arm64 ]; then
     echo "install-container: $ARCH host, base image by tag ($BASE_ARG; the pinned digest is amd64)"
   fi
 fi
-case "$VERSION" in
-  *.dev*)
-    if [ "$BUILD" = 0 ] && [ "$USER_SET_IMAGE" = 0 ] && [ "$HAVE_EXISTING_SIF" = 0 ]; then
-      die "this is a development version; no published image exists — re-run with --build"
-    fi;;
-esac
 
 # On aarch64 hosts the wrapper runs the image with `apptainer exec --unsquash`: each call unpacks the SIF into
 # $APPTAINER_TMPDIR (default /tmp) and Apptainer removes the copy afterwards. On GH200 nodes with a non-setuid Apptainer,
@@ -104,6 +98,12 @@ case "$UNSQ_OPT" in
   auto) case "$RT" in apptainer|singularity) case "$ARCH" in aarch64|arm64) UNSQ=1;; esac;; esac;;
 esac
 [ "$UNSQ" = 1 ] && echo "install-container: the aimip command will unpack the image for each call (--unsquash; about 9 s and 15 GB in \$APPTAINER_TMPDIR, default /tmp, on GH200): on GH200 nodes cuFFT fails when its library is read from the mounted SIF. --unsquash no turns this off"
+case "$VERSION" in
+  *.dev*)
+    if [ "$BUILD" = 0 ] && [ "$USER_SET_IMAGE" = 0 ] && [ "$HAVE_EXISTING_SIF" = 0 ]; then
+      die "this is a development version; no published image exists — re-run with --build"
+    fi;;
+esac
 mkdir -p "$PREFIX"/{bin,images,data,build} || die "cannot create $PREFIX"
 rm -f "$PREFIX/bin/aimip.new" "$PREFIX/VERSION.new" "$PREFIX/site.json.new" "$PREFIX/image.ref.new" "$PREFIX/image.sha256.new"
 CLEAN_APPTAINER_TMP=""
