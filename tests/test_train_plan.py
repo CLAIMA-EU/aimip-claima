@@ -1363,6 +1363,133 @@ def test_native_installer_lumi_mn5_dry_run_and_option_guards(tmp_path: pathlib.P
             assert (pfx / "bin" / "aimip").is_file()
 
 
+def test_train_wheels_bootstraps_pip_via_venv_and_cleans_up(tmp_path: pathlib.Path) -> None:
+    """`install/train-wheels.sh` works when the host CPython 3.12 has `venv` but no `pip` module, and cleans up `$build`."""
+    wheels_sh = REPO_ROOT / "install" / "train-wheels.sh"
+    script_text = wheels_sh.read_text(encoding="utf-8")
+    assert '"$python" -m pip' not in script_text
+    assert '"$python" -I -m pip' not in script_text
+
+    fake_venv_py = tmp_path / "fake-venv-python"
+    fake_venv_py.write_text(
+        "#!/bin/bash\n"
+        "set -euo pipefail\n"
+        'printf "%s\\n" "$*" >> "$FAKE_PIP_LOG"\n'
+        'if [ "${FAKE_FAIL_ON_FIRST_PIP:-0}" = "1" ] && [ "${2:-}" = "-m" ] && [ "${3:-}" = "pip" ]; then\n'
+        '  echo "simulated pip failure" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        'wdir=""\n'
+        'prev=""\n'
+        "has_harmonics=0\n"
+        "has_fme=0\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$prev" = "--wheel-dir" ]; then\n'
+        '    wdir="$arg"\n'
+        "  fi\n"
+        '  case "$arg" in\n'
+        "    *torch_harmonics-0.8.0.tar.gz*) has_harmonics=1 ;;\n"
+        "    fme==2026.5.1) has_fme=1 ;;\n"
+        "  esac\n"
+        '  prev="$arg"\n'
+        "done\n"
+        'if [ -n "$wdir" ]; then\n'
+        '  if [ "$has_harmonics" = "1" ]; then\n'
+        '    touch "$wdir/torch_harmonics-0.8.0-cp312-cp312-linux_x86_64.whl"\n'
+        '  elif [ "$has_fme" = "1" ]; then\n'
+        '    touch "$wdir/fme-2026.5.1-py3-none-any.whl"\n'
+        '    touch "$wdir/aimip-0.0.0-py3-none-any.whl"\n'
+        "  else\n"
+        '    touch "$wdir/torch-wheel.whl"\n'
+        "  fi\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_venv_py.chmod(0o755)
+
+    # Host Python 3.12 stub with `-m venv` support but NO `pip` module (reproduces Spack python3.12).
+    no_pip_py = tmp_path / "no-pip-python3.12"
+    no_pip_py.write_text(
+        "#!/bin/bash\n"
+        "set -euo pipefail\n"
+        'for arg in "$@"; do\n'
+        '  if [ "$arg" = "pip" ]; then\n'
+        '    echo "No module named pip" >&2\n'
+        "    exit 1\n"
+        "  fi\n"
+        "done\n"
+        'if [ "${1:-}" = "-c" ]; then\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [ "${1:-}" = "-I" ] && [ "${2:-}" = "-c" ]; then\n'
+        '  rm -rf "${4:?missing build dir}"\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [ "${1:-}" = "-m" ] && [ "${2:-}" = "venv" ]; then\n'
+        '  vdir="${3:?missing venv dir}"\n'
+        '  mkdir -p "$vdir/bin"\n'
+        '  cp "$FAKE_VENV_PY" "$vdir/bin/python"\n'
+        '  chmod 755 "$vdir/bin/python"\n'
+        "  exit 0\n"
+        "fi\n"
+        'echo "unexpected host python args: $*" >&2\n'
+        "exit 99\n",
+        encoding="utf-8",
+    )
+    no_pip_py.chmod(0o755)
+
+    for site, expected_index, expected_torch in (
+        ("lumi", "https://download.pytorch.org/whl/rocm6.4", "torch==2.9.1+rocm6.4"),
+        ("mn5", "https://download.pytorch.org/whl/cu130", "torch==2.14.0+cu130"),
+    ):
+        scratch_tmp = tmp_path / f"tmp_{site}"
+        scratch_tmp.mkdir()
+        out_dir = tmp_path / f"wheels_{site}"
+        pip_log = tmp_path / f"pip_{site}.log"
+        env = {
+            **os.environ,
+            "TMPDIR": str(scratch_tmp),
+            "FAKE_VENV_PY": str(fake_venv_py),
+            "FAKE_PIP_LOG": str(pip_log),
+        }
+        res = subprocess.run(
+            ["bash", str(wheels_sh), site, str(no_pip_py), str(out_dir), str(REPO_ROOT)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert res.returncode == 0, f"stderr: {res.stderr}\nstdout: {res.stdout}"
+        logged = pip_log.read_text(encoding="utf-8").splitlines()
+        assert logged[0] == f"-I -m pip wheel --wheel-dir {out_dir} --index-url {expected_index} {expected_torch}"
+        assert (out_dir / "torch-wheel.whl").is_file()
+        assert (out_dir / "torch_harmonics-0.8.0-cp312-cp312-linux_x86_64.whl").is_file()
+        assert (out_dir / "fme-2026.5.1-py3-none-any.whl").is_file()
+        assert list(scratch_tmp.glob("aimip-harmonics-*")) == []
+
+    # Cleanup trap also removes the temporary venv directory when the first pip call fails.
+    fail_tmp = tmp_path / "tmp_fail"
+    fail_tmp.mkdir()
+    fail_log = tmp_path / "pip_fail.log"
+    fail_res = subprocess.run(
+        ["bash", str(wheels_sh), "lumi", str(no_pip_py), str(tmp_path / "wheels_fail"), str(REPO_ROOT)],
+        capture_output=True,
+        text=True,
+        env={
+            **os.environ,
+            "TMPDIR": str(fail_tmp),
+            "FAKE_VENV_PY": str(fake_venv_py),
+            "FAKE_PIP_LOG": str(fail_log),
+            "FAKE_FAIL_ON_FIRST_PIP": "1",
+        },
+        check=False,
+    )
+    assert fail_res.returncode != 0
+    assert "simulated pip failure" in fail_res.stderr
+    assert list(fail_tmp.glob("aimip-harmonics-*")) == []
+
+
 def test_smoke_new_lora_supports_stochastic_models_and_refuses_deterministic(
     train_playground: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,

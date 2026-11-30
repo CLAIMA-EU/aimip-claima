@@ -14,16 +14,18 @@ case "$site" in
 esac
 "$python" -c 'import sys, platform; sys.exit(0 if sys.platform=="linux" and platform.machine()=="x86_64" and sys.version_info[:2]==(3,12) else "Use CPython 3.12 on Linux x86_64 for the partner wheel build.")'
 mkdir -p "$out"
-# Resolve torch and its vendor runtime from the vendor index first. The local
-# version constraint keeps pip from substituting a PyPI CUDA wheel on LUMI.
-"$python" -m pip wheel --wheel-dir "$out" --index-url "https://download.pytorch.org/whl/$index" "torch==$torch"
-# Build torch-harmonics with the target libtorch installed. This is a host
-# C++ build of disco_helpers; the ACE SHT runs tensor operations through torch.
+# System CPython 3.12 builds (for example Spack) may omit pip while shipping
+# venv/ensurepip. Create the temporary venv once and run all pip calls in it.
 build=$(mktemp -d "${TMPDIR:-/tmp}/aimip-harmonics-XXXXXXXX")
 cleanup() { "$python" -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$build"; }
 trap cleanup EXIT
 "$python" -m venv "$build/venv"
 bpy="$build/venv/bin/python"
+# Resolve torch and its vendor runtime from the vendor index first. The local
+# version constraint keeps pip from substituting a PyPI CUDA wheel on LUMI.
+"$bpy" -I -m pip wheel --wheel-dir "$out" --index-url "https://download.pytorch.org/whl/$index" "torch==$torch"
+# Build torch-harmonics with the target libtorch installed. This is a host
+# C++ build of disco_helpers; the ACE SHT runs tensor operations through torch.
 "$bpy" -I -m pip install -c "$constraints" --find-links "$out" "torch==$torch" numpy setuptools setuptools-scm wheel ninja
 "$bpy" -I -c 'import torch; from torch.utils.cpp_extension import CppExtension, BuildExtension; print(torch.__version__)'
 harmonics='https://files.pythonhosted.org/packages/9f/b5/fb47e55b935c868cce08cc5bb4912e665e5b3e438c76ba54ed3ab205cf77/torch_harmonics-0.8.0.tar.gz#sha256=b44340184416283a3636640a9050c2187515d6bd9858fa0421b048b66465f773'
