@@ -94,6 +94,7 @@ class MonthlyWriter:
 
         self.np = np
         self.path = path
+        self.n_members = int(n_members)
         self.lat = np.asarray(lat, dtype="f8")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self.ds = netCDF4.Dataset(path + ".part", "w", format="NETCDF4")
@@ -122,7 +123,16 @@ class MonthlyWriter:
         self.vars = {}
         for n in names:
             meta = (extra or {}).get(n, {})
-            v = self.ds.createVariable(n, "f4", dims, zlib=True, complevel=1, shuffle=True, chunksizes=chunks)
+            v = self.ds.createVariable(
+                n,
+                "f4",
+                dims,
+                zlib=True,
+                complevel=1,
+                shuffle=True,
+                chunksizes=chunks,
+                fill_value=np.float32(np.nan),
+            )
             for k, val in meta.items():
                 setattr(v, k, val)
             self.vars[n] = v
@@ -138,9 +148,15 @@ class MonthlyWriter:
 
     def write(self, member: int, month, fields: dict, count: int) -> None:
         np = self.np
+        is_new = month not in self.months
         i = self._index(month)
         day = (np.datetime64(str(month) + "-01") - np.datetime64("1970-01-01")).astype("timedelta64[D]").astype(float)
         self.ds["time"][i] = day
+        if is_new:
+            self.ds["valid_time"][:, i] = day
+            self.ds["counts"][:, i] = 0
+            for v in self.vars.values():
+                v[:, i, ...] = np.nan
         self.ds["valid_time"][member, i] = day
         self.ds["counts"][member, i] = int(count)
         for n, arr in fields.items():
@@ -193,13 +209,14 @@ class ExtraOutputs:
         self.units = units or {}
         self.levels = levels
         self.level_names = set(level_names)
+        self.n_members = int(n_members)
         self.lat, self.lon = np.asarray(lat, "f8"), np.asarray(lon, "f8")
         self.items = []
         for r in resolved:
             path = os.path.join(out_dir, r["file"])
             ds = netCDF4.Dataset(path + ".part", "w", format="NETCDF4")
-            ds.createDimension("sample", n_members)
-            ds.createDimension("time", r["values_per_member"] if r["freq"] != "monthly" else None)
+            ds.createDimension("sample", self.n_members)
+            ds.createDimension("time", None)
             ds.createDimension("lat", len(self.lat))
             ds.createDimension("lon", len(self.lon))
             for name, vals, u in (("lat", self.lat, "degrees_north"), ("lon", self.lon, "degrees_east")):
@@ -233,7 +250,16 @@ class ExtraOutputs:
                 dims = (("sample", "time", "level", "lat", "lon") if n in self.level_names
                         else ("sample", "time", "lat", "lon"))
                 chunks = tuple(1 if d in ("sample", "time") else ds.dimensions[d].size for d in dims)
-                v = ds.createVariable(n, "f4", dims, zlib=True, complevel=1, shuffle=True, chunksizes=chunks)
+                v = ds.createVariable(
+                    n,
+                    "f4",
+                    dims,
+                    zlib=True,
+                    complevel=1,
+                    shuffle=True,
+                    chunksizes=chunks,
+                    fill_value=self.np.float32(self.np.nan),
+                )
                 if n in self.units:
                     v.units = self.units[n]
                 item["vars"][n] = v
@@ -241,7 +267,16 @@ class ExtraOutputs:
 
     def _write(self, item, member: int, index: int, t_days: float, count: int, fields: dict) -> None:
         ds = item["ds"]
-        ds["time"][index] = t_days
+        cur_len = len(ds.dimensions["time"])
+        if index >= cur_len:
+            for slot in range(cur_len, index + 1):
+                ds["time"][slot] = t_days
+                ds["valid_time"][:, slot] = t_days
+                ds["counts"][:, slot] = 0
+                for v in item["vars"].values():
+                    v[:, slot, ...] = self.np.nan
+        else:
+            ds["time"][index] = t_days
         ds["valid_time"][member, index] = t_days
         ds["counts"][member, index] = int(count)
         for n, arr in fields.items():
@@ -333,27 +368,46 @@ def _check_month(names, arr, lat, month, member):
             raise Unstable(month, member, f"global-mean t2m {g:.1f} K outside {T2M_BAND_K[0]:.0f}-{T2M_BAND_K[1]:.0f} K")
 
 
-def _healpix_pad_backend() -> str:
+def _healpix_pad_backend(device: str = "cuda") -> str:
     """Select earth2grid's HEALPix padding backend and record it in emu-result.json.
 
     earth2grid is built with its CUDA padding kernel (`healpixpad_cuda`); if an environment was built without it,
-    fall back to the pure-PyTorch `indexing` backend and warn that DLESyM v1.1 values differ from the CUDA kernel."""
+    or if the active GPU's compute capability is outside the compiled CUDA arch list, fall back to the pure-PyTorch
+    `indexing` backend and warn that DLESyM v1.1 values differ from the CUDA kernel."""
     try:
         import earth2grid.healpix._padding as hp_pad
         from earth2grid.healpix._padding import cuda as hp_cuda
     except ImportError:
         return "unavailable"
-    if getattr(hp_cuda, "healpixpad_cuda", None) is None and hp_pad.current_pad_backend() == hp_pad.PaddingBackends.cuda:
-        hp_pad._backend = hp_pad.PaddingBackends.indexing
-        _log("WARNING: healpixpad_cuda is not installed; using earth2grid's indexing padding (DLESyM v1.1 values "
-             "differ from the CUDA kernel). Rebuild with install/install-container.sh or install/install-native.sh --with-emu.")
+    if hp_pad.current_pad_backend() == hp_pad.PaddingBackends.cuda:
+        if getattr(hp_cuda, "healpixpad_cuda", None) is None:
+            hp_pad._backend = hp_pad.PaddingBackends.indexing
+            _log("WARNING: healpixpad_cuda is not installed; using earth2grid's indexing padding (DLESyM v1.1 values "
+                 "differ from the CUDA kernel). Rebuild with install/install-container.sh or install/install-native.sh --with-emu.")
+        elif device.startswith("cuda"):
+            import torch
+            from .safe_pickle import cuda_arch_list_supports_cap, resolve_compiled_cuda_arch_list
+
+            get_cap = getattr(torch.cuda, "get_device_capability", None)
+            if callable(get_cap) and torch.cuda.is_available():
+                dev_idx = (
+                    int(device.split(":", 1)[1])
+                    if ":" in device and device.split(":", 1)[1].isdigit()
+                    else 0
+                )
+                maj, minr = get_cap(dev_idx)
+                arch_str = resolve_compiled_cuda_arch_list()
+                if not cuda_arch_list_supports_cap(arch_str, int(maj), int(minr)):
+                    hp_pad._backend = hp_pad.PaddingBackends.indexing
+                    _log(f"WARNING: GPU compute capability {maj}.{minr} is outside healpixpad_cuda build list "
+                         f"({arch_str}); falling back to earth2grid indexing padding.")
     return hp_pad.current_pad_backend().name
 
 
 def _dlesym_model(job: dict, device: str):
     from earth2studio.models.auto import Package
 
-    _log(f"earth2grid HEALPix padding backend: {_healpix_pad_backend()}")
+    _log(f"earth2grid HEALPix padding backend: {_healpix_pad_backend(device)}")
 
     pkg = Package(job["package_dir"], cache=False)
     if job["flavor"] == "v0":
@@ -407,6 +461,12 @@ class PrescribedSST:
         if not all(np.datetime64(s, "D") == np.datetime64(np.datetime64(s, "M"), "D") for s in self.starts):
             raise SystemExit(f"{path}: SST time stamps are not month starts")
         self.lat, self.lon = lat, lon
+        sst0 = np.ma.filled(self.ds["sea_surface_temperature"][0], np.nan)
+        self.land_mask = ~np.isfinite(sst0)
+        if "land_sea_mask" in self.ds.variables:
+            lsm0 = np.ma.filled(self.ds["land_sea_mask"][0], 0.0)
+            if lsm0.shape == self.land_mask.shape:
+                self.land_mask = self.land_mask | (lsm0 >= 0.5)
         self.cache: dict = {}
         self.used: set = set()
 
@@ -474,13 +534,38 @@ def stage_dlesym(out_dir: str, job: dict) -> None:
     )
 
 
+def _mask_dlesym_ocean_fields(fields: dict, ocean_land_mask) -> dict:
+    """Mask land grid cells to NaN in DLESyM ocean monthly outputs after stability checks."""
+    import numpy as np
+
+    if ocean_land_mask is None or "sst" not in fields:
+        return fields
+    sst_arr = np.asarray(fields["sst"], dtype=np.float32)
+    if sst_arr.shape != ocean_land_mask.shape:
+        return fields
+    out = dict(fields)
+    out["sst"] = np.where(ocean_land_mask, np.float32(np.nan), sst_arr)
+    return out
+
+
 def run_dlesym(out_dir: str, job: dict) -> dict:
     from collections import OrderedDict
 
     import numpy as np
     import torch
 
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    requested_device = str(job.get("device", "cuda"))
+    if requested_device.startswith("cuda"):
+        if not torch.cuda.is_available():
+            raise SystemExit(
+                f"{requested_device} requested for {job.get('model', 'dlesym')}, "
+                "but CUDA is unavailable in this job; refusing silent CPU fallback."
+            )
+        dev = requested_device
+    elif requested_device == "cpu":
+        dev = "cpu"
+    else:
+        raise SystemExit(f"Unsupported device {requested_device!r} for {job.get('model', 'dlesym')}.")
     model = _dlesym_model(job, dev)
     sst = None
     if job.get("sst_forcing"):
@@ -489,6 +574,14 @@ def run_dlesym(out_dir: str, job: dict) -> dict:
         model.rear_hook = sst.hook
         _log(f"prescribed SST from {job['sst_forcing']} ({sst.starts[0]} .. {sst.starts[-1]})")
     staged = torch.load(os.path.join(out_dir, "ic_era5.pt"), weights_only=False)
+    ocean_land_mask = sst.land_mask if sst is not None else None
+    if ocean_land_mask is None:
+        staged_vars = [str(v) for v in staged.get("coords", {}).get("variable", ())]
+        if "sst" in staged_vars:
+            sst_vi = staged_vars.index("sst")
+            ic_sst = staged["x"][0, 0, -1, sst_vi].detach().cpu().numpy()
+            if not np.isfinite(ic_sst).all():
+                ocean_land_mask = ~np.isfinite(ic_sst)
     start = np.datetime64(job["start"])
     end = start + np.timedelta64(6 * int(job["steps"]), "h")
     hours_per_step = int(model.atmos_output_times[-1] / np.timedelta64(1, "h"))
@@ -498,7 +591,7 @@ def run_dlesym(out_dir: str, job: dict) -> dict:
              "aimip_family": "e2s-dlesym"}
     if sst is not None:
         attrs["sst"] = ("prescribed: AIMIP Phase 1 forcing (Zenodo 17065758), linear in time between the monthly "
-                        "stamps, land filled by the model's SST interpolation; ocean files hold the prescribed SST")
+                        "stamps, land filled internally for HEALPix stepping and masked to NaN over land in ocean files")
     files = {"atmosphere": "atmosphere/monthly_mean_predictions.nc", "ocean": "ocean/monthly_mean_predictions.nc",
              "precip": "atmosphere/monthly_precip.nc"}
     precip_meta = {"tp6": {"long_name": "monthly mean of tp6 = log(P + eps) - log(eps)"},
@@ -512,7 +605,9 @@ def run_dlesym(out_dir: str, job: dict) -> dict:
         month, arr, count = done
         _check_month(names, arr, writers[key].lat, month, member)
         fields = {n: arr[i] for i, n in enumerate(names)}
-        if key == "precip":
+        if key == "ocean":
+            fields = _mask_dlesym_ocean_fields(fields, ocean_land_mask)
+        elif key == "precip":
             fields["tp06"] = (TP6_EPS * (arr[1].astype("f8") - 1.0)).astype("f4")
         writers[key].write(member, month, fields, count)
         written[key] = written.get(key, 0) + 1
@@ -542,7 +637,7 @@ def run_dlesym(out_dir: str, job: dict) -> dict:
     if "w" in extra_box:
         extra_box["w"].close()
     out = {"iterations_per_member": n_iter, "hours_per_iteration": hours_per_step, "months_written": written,
-           "members": n_members, "healpix_pad_backend": _healpix_pad_backend()}
+           "members": n_members, "healpix_pad_backend": _healpix_pad_backend(dev)}
     if sst is not None:
         used = sorted(sst.used)
         out["prescribed_sst"] = {"file": job["sst_forcing"], "months_used": len(used),
@@ -817,8 +912,16 @@ def _write_levels(path, arr, names, levels, lat, lon, months, dim, units, attrs)
             v = ds.createVariable(name, "f8", (name,))
             v[:], v.units = vals, u
         for i, n in enumerate(names):
-            v = ds.createVariable(n, "f4", ("time", dim, "lat", "lon"), zlib=True, complevel=1, shuffle=True,
-                                  chunksizes=(1, len(levels), len(lat), len(lon)))
+            v = ds.createVariable(
+                n,
+                "f4",
+                ("time", dim, "lat", "lon"),
+                zlib=True,
+                complevel=1,
+                shuffle=True,
+                chunksizes=(1, len(levels), len(lat), len(lon)),
+                fill_value=np.float32(np.nan),
+            )
             v[:] = arr[:, i]
         for k, val in attrs.items():
             setattr(ds, k, val)
@@ -993,18 +1096,29 @@ def run_geoarches(out_dir: str, job: dict) -> dict:
       the unfinished month's sums from restart.nc and continues the same noise sequence, so the result equals one
       longer run. Every run that ends without an unstable month writes restart.nc.
     """
-    _geoarches_code()
     import numpy as np
     import pandas as pd
     import torch
 
+    requested_device = str(job.get("device", "cuda"))
+    if requested_device.startswith("cuda"):
+        if not torch.cuda.is_available():
+            raise SystemExit(
+                f"{requested_device} requested for {job.get('model', 'geoarches')}, "
+                "but CUDA is unavailable in this job; refusing silent CPU fallback."
+            )
+        dev = requested_device
+    elif requested_device == "cpu":
+        dev = "cpu"
+    else:
+        raise SystemExit(f"Unsupported device {requested_device!r} for {job.get('model', 'geoarches')}.")
+
+    _geoarches_code()
     from geoarches.dataloaders import nan_util
     from geoarches.dataloaders.era5 import Era5Forecast
     from tensordict import TensorDict
 
     from .emu_catalog import AW_RESTART, AW_START
-
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
     torch.set_grad_enabled(False)
     t_load = time.time()
     norm = [f"stats.module.norm_file={job['norm_stats_file']}"]
@@ -1220,7 +1334,7 @@ def run_geoarches(out_dir: str, job: dict) -> dict:
     out = {"days_per_member": steps, "members": n_members, "load_seconds": round(load_s, 1),
            "rollout_seconds": round(roll_s, 1), "seconds_per_day": round(roll_s / max(1, steps * n_members), 4),
            "global_mean_tas_first_12_months_K": float(np.mean(first_year)) if first_year else None,
-           "device": torch.cuda.get_device_name(0) if dev == "cuda" else "cpu"}
+           "device": torch.cuda.get_device_name(0) if dev.startswith("cuda") else "cpu"}
     if gen_unused is not None:
         out["gen_checkpoint_unused_det_model_keys"] = gen_unused
     out["first_step_index"] = i0

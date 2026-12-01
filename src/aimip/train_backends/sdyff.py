@@ -1137,7 +1137,7 @@ def _find_latest_lightning_ckpt(exp_dir: str) -> str | None:
     ckpts = [
         os.path.join(ckpt_dir, fname)
         for fname in os.listdir(ckpt_dir)
-        if fname.endswith(".ckpt") and os.path.isfile(os.path.join(ckpt_dir, fname))
+        if fname.endswith(".ckpt") and fname != "aimip-best.ckpt" and os.path.isfile(os.path.join(ckpt_dir, fname))
     ]
     if not ckpts:
         return None
@@ -1216,15 +1216,14 @@ def _load_forecaster_weights_preserving_interpolator(model: Any, forecaster_ckpt
     return checked
 
 
-def _mirror_lightning_ckpt(
+def _build_sdyff_payload(
     plan: dict[str, Any],
     lightning_ckpt_path: str,
-    *,
-    ckpt_path: str,
-    best_path: str,
     state_root: str,
-) -> int:
-    """Mirror native Lightning `.ckpt` into `<run>/train/training_checkpoints/{ckpt,best_ckpt}.tar` and verify frozen interpolator."""
+    *,
+    val_metric: float | None = None,
+    best_val_metric: float | None = None,
+) -> tuple[dict[str, Any], int]:
     import torch
 
     ck = torch.load(lightning_ckpt_path, map_location="cpu", weights_only=False)
@@ -1273,7 +1272,7 @@ def _mirror_lightning_ckpt(
             k for k, v in fc_sd.items() if isinstance(v, torch.Tensor) and not k.startswith(emb_prefix)
         )
 
-    payload = {
+    payload: dict[str, Any] = {
         "epoch": int(committed_epoch),
         "num_batches_seen": int(global_step),
         "current_epoch_num_batches_seen": int(cur_epoch_batches),
@@ -1290,8 +1289,47 @@ def _mirror_lightning_ckpt(
         "backend": plan["backend"],
         "plan_digest": plan["digest"],
     }
+    if val_metric is not None:
+        payload["validation_metric"] = float(val_metric)
+    if best_val_metric is not None:
+        payload["best_validation_metric"] = float(best_val_metric)
+    return payload, global_step
+
+
+def _mirror_lightning_ckpt(
+    plan: dict[str, Any],
+    lightning_ckpt_path: str,
+    *,
+    ckpt_path: str,
+    best_path: str,
+    state_root: str,
+    val_metric: float | None = None,
+) -> int:
+    """Mirror native Lightning `.ckpt` into `ckpt.tar` and validation-tracked `best_ckpt.tar` and verify frozen interpolator."""
+    from . import decide_best_checkpoint_write
+
+    payload, global_step = _build_sdyff_payload(plan, lightning_ckpt_path, state_root)
+    write_best, best_src, last_val, best_val = decide_best_checkpoint_write(
+        state_root,
+        step=global_step,
+        best_path=best_path,
+        latest_ckpt_src=lightning_ckpt_path,
+        val_metric=val_metric,
+    )
+    if last_val is not None:
+        payload["validation_metric"] = last_val
+    if best_val is not None:
+        payload["best_validation_metric"] = best_val
     _atomic_torch_save(payload, ckpt_path)
-    _atomic_torch_save(payload, best_path)
+    if write_best:
+        best_payload = (
+            payload
+            if os.path.abspath(best_src) == os.path.abspath(lightning_ckpt_path)
+            else _build_sdyff_payload(
+                plan, best_src, state_root, val_metric=best_val, best_val_metric=best_val
+            )[0]
+        )
+        _atomic_torch_save(best_payload, best_path)
     return global_step
 
 
@@ -1411,6 +1449,34 @@ def _run_hydra_child(run_dir: str, segment: int, hydra_overrides: list[str]) -> 
                 if not math.isfinite(loss_val):
                     raise ExecutionError(f"Non-finite training loss at step {cur_step}: {loss_val!r}")
 
+            def on_validation_end(self, trainer: Any, pl_module: Any) -> None:
+                if not getattr(trainer, "is_global_zero", True) or getattr(trainer, "sanity_checking", False):
+                    return
+                cur_step = int(trainer.global_step)
+                if cur_step <= 0:
+                    return
+                metrics = dict(getattr(trainer, "callback_metrics", {}) or {})
+                mon = str(getattr(pl_module, "monitor", "val/avg/crps"))
+                for mk in (mon, "val/loss", "val/avg/crps", "val_loss"):
+                    if mk in metrics:
+                        raw = metrics[mk]
+                        val = float(raw.detach().mean().cpu().item() if hasattr(raw, "detach") else raw)
+                        if math.isfinite(val):
+                            from . import (
+                                is_better_validation_metric,
+                                record_validation_metric,
+                                save_lightning_best_snapshot,
+                            )
+
+                            best_native = os.path.join(state_root, "aimip-best.ckpt")
+                            if is_better_validation_metric(state_root, val):
+                                save_lightning_best_snapshot(trainer, pl_module, best_native)
+                            record_validation_metric(
+                                state_root, step=cur_step, value=val, metric_name=mk, ckpt_path=best_native
+                            )
+                            self._last_val_step = cur_step
+                            break
+
             def on_train_end(self, trainer: Any, pl_module: Any) -> None:
                 if not getattr(trainer, "is_global_zero", True):
                     return
@@ -1431,6 +1497,61 @@ def _run_hydra_child(run_dir: str, segment: int, hydra_overrides: list[str]) -> 
                             need_save = True
                     if need_save:
                         trainer.save_checkpoint(target)
+                    if getattr(self, "_last_val_step", -1) != cur_step:
+                        dm = getattr(trainer, "datamodule", None)
+                        vdl_fn = getattr(dm, "val_dataloader", None) if dm is not None else None
+                        if callable(vdl_fn):
+                            def _move_dev(obj: Any, dev: Any) -> Any:
+                                if isinstance(obj, torch.Tensor):
+                                    return obj.to(dev)
+                                if isinstance(obj, dict):
+                                    return {k: _move_dev(v, dev) for k, v in obj.items()}
+                                if isinstance(obj, list):
+                                    return [_move_dev(v, dev) for v in obj]
+                                if isinstance(obj, tuple):
+                                    return tuple(_move_dev(v, dev) for v in obj)
+                                return obj
+
+                            cpu_rng = torch.get_rng_state()
+                            cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+                            was_training = pl_module.training
+                            try:
+                                torch.manual_seed(int(plan["schedule"]["seed"]) + 9001)
+                                vdl_obj = vdl_fn()
+                                if isinstance(vdl_obj, (list, tuple)) and vdl_obj:
+                                    vdl_obj = vdl_obj[0]
+                                raw_vb = next(iter(vdl_obj))
+                                pl_module.eval()
+                                with torch.no_grad():
+                                    vb_dev = _move_dev(raw_vb, pl_module.device)
+                                    vout = pl_module.training_step(vb_dev, 0)
+                                    vloss_obj = vout["loss"] if isinstance(vout, dict) else vout
+                                    vloss_val = (
+                                        float(vloss_obj.detach().mean().cpu().item())
+                                        if isinstance(vloss_obj, torch.Tensor)
+                                        else float(vloss_obj)
+                                    )
+                                if math.isfinite(vloss_val):
+                                    from . import (
+                                        is_better_validation_metric,
+                                        record_validation_metric,
+                                        save_lightning_best_snapshot,
+                                    )
+
+                                    best_native = os.path.join(state_root, "aimip-best.ckpt")
+                                    if is_better_validation_metric(state_root, vloss_val):
+                                        save_lightning_best_snapshot(trainer, pl_module, best_native)
+                                    record_validation_metric(
+                                        state_root, step=cur_step, value=vloss_val, metric_name="val_loss", ckpt_path=best_native
+                                    )
+                            except StopIteration:
+                                pass
+                            finally:
+                                if was_training:
+                                    pl_module.train()
+                                torch.set_rng_state(cpu_rng)
+                                if cuda_rng is not None:
+                                    torch.cuda.set_rng_state_all(cuda_rng)
 
             def on_fit_end(self, trainer: Any, pl_module: Any) -> None:
                 if self._log_fh is not None:

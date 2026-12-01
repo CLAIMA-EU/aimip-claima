@@ -2056,7 +2056,7 @@ def ensure_camulator_selected_assets(
         if not auto_fetch:
             raise ConfigError(
                 f"CAMulator on-demand asset {rel_path} is not yet staged under {validated_dest}; "
-                "re-run without `--no-auto-fetch` so aimip can download and lock-verify it."
+                "re-run without `--no-fetch` so aimip can download and lock-verify it."
             )
 
         with _exclusive_fetch_lock(validated_dest, progress_stream=progress_stream):
@@ -3369,10 +3369,12 @@ def run_setup(
                 lines.append(
                     f"Failed model(s) were excluded from {registry_out} (0 models newly verified)."
                 )
+            failed_csv = ",".join(failed_models.keys())
             lines.append(
-                "Remediation: re-run with `--force-rebuild`, or if running on a non-x86_64/non-locked "
-                "libm/netCDF4 platform (e.g. experimental aarch64/arm64), pass `--accept-derived` "
-                "to record non-locked derived netCDF checksums in `<dest>/derived-overrides.json`."
+                f"Remediation: run `aimip fetch -m {failed_csv} --force-rebuild`, or if running on a "
+                "non-x86_64/non-locked libm/netCDF4 platform (e.g. experimental aarch64/arm64), run "
+                f"`aimip fetch -m {failed_csv} --accept-derived` to record non-locked derived netCDF "
+                "checksums in `<dest>/derived-overrides.json`."
             )
             raise ValidationError("\n".join(lines))
 

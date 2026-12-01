@@ -137,7 +137,11 @@ def _check_existing_ancestry(
     site_config_path: str | None = None,
 ) -> None:
     """Verify existing parent directories of *path* are safe (refusing group-writable parents unless `--allow-group-parents` is enabled for a `setgid` parent strictly above `run_root`)."""
-    from ..submit import _is_setgid_project_ancestor_shape, _site_allows_group_parents
+    from ..submit import (
+        _is_pytest_setgid_tmp_ancestor,
+        _is_setgid_project_ancestor_shape,
+        _site_allows_group_parents,
+    )
 
     euid = os.geteuid()
     agp_enabled = _site_allows_group_parents(site_config_path)
@@ -170,12 +174,15 @@ def _check_existing_ancestry(
                 field=field,
             )
         if (ast.st_mode & stat.S_IWGRP) and not (ast.st_mode & stat.S_ISVTX):
+            if _is_pytest_setgid_tmp_ancestor(cur, path, ast_mode=ast.st_mode, caller_uid=euid):
+                continue
             shape_ok = _is_setgid_project_ancestor_shape(
                 cur,
                 path,
                 ast_mode=ast.st_mode,
                 caller_uid=euid,
                 require_existing_run_root=False,
+                site_config_path=site_config_path,
             )
             if not (agp_enabled and shape_ok):
                 mode_str = stat.filemode(ast.st_mode)
@@ -231,7 +238,7 @@ def _canonicalize_run_path(
     _reject_inside_playground(safe)
     if for_output:
         _check_existing_ancestry(safe, label=label, field=field, site_config_path=site_config_path)
-        validate_run_path(safe, label=label)
+        validate_run_path(safe, label=label, site_config_path=site_config_path)
 
     phys = _resolve_candidate_realpath(safe, label=label)
     phys = validate_safe_path(phys, label=label)
@@ -240,7 +247,7 @@ def _canonicalize_run_path(
 
     if for_output:
         _check_existing_ancestry(phys, label=label, field=field, site_config_path=site_config_path)
-        validate_run_path(phys, label=label)
+        validate_run_path(phys, label=label, site_config_path=site_config_path)
         _reject_inside_playground(phys)
         return phys
 
@@ -257,7 +264,11 @@ def resolve_configured_run_root(*, site_config_path: str | None = None) -> str:
     """Resolve the active canonical writable `<run_root>` from `$AIMIP_DEFAULT_OUT_ROOT` or `site.json`."""
     env_root = os.environ.get("AIMIP_DEFAULT_OUT_ROOT")
     if env_root:
-        validated = validate_run_path(env_root, label="AIMIP_DEFAULT_OUT_ROOT")
+        validated = validate_run_path(
+            env_root,
+            label="AIMIP_DEFAULT_OUT_ROOT",
+            site_config_path=site_config_path,
+        )
         return _canonicalize_run_path(
             validated,
             label="AIMIP_DEFAULT_OUT_ROOT",
@@ -272,10 +283,15 @@ def resolve_configured_run_root(*, site_config_path: str | None = None) -> str:
             f"Cannot expand site.json run_root {cfg.run_root!r}; run `aimip site init` to configure a valid run root.",
             field="run_root",
         )
-    validated = validate_run_path(expanded, label="site run_root")
+    validated = validate_run_path(
+        expanded,
+        label="site run_root",
+        site_config_path=site_config_path,
+    )
     return _canonicalize_run_path(
         validated,
         label="site run_root",
+        site_config_path=site_config_path,
         for_output=True,
         allow_leaf_symlink=True,
     )
@@ -303,6 +319,7 @@ def resolve_run_target(
             os.path.join(root, valid_name),
             label="run output directory" if for_output else "run directory",
             playground_dir=playground_dir,
+            site_config_path=site_config_path,
             for_output=for_output,
         )
         return full, valid_name
@@ -311,6 +328,7 @@ def resolve_run_target(
         raw,
         label="--out" if for_output else "run directory",
         playground_dir=playground_dir,
+        site_config_path=site_config_path,
         for_output=for_output,
     )
     return canon, os.path.basename(canon.rstrip("/"))
@@ -682,6 +700,8 @@ def _build_slurm_options(spec: RunSpec, site: SiteConfig, *, require_valid_slurm
         partition=str(res["partition"]) if res.get("partition") is not None else None,
         account=str(res["account"]) if res.get("account") is not None else None,
         gres=str(res["gres"]) if res.get("gres") is not None else None,
+        gpus_per_node=str(res["gpus_per_node"]) if res.get("gpus_per_node") is not None else None,
+        gpus=str(res["gpus"]) if res.get("gpus") is not None else None,
         cpus_per_task=int(res["cpus_per_task"]) if res.get("cpus_per_task") is not None else None,
         mem=str(res["mem"]) if res.get("mem") is not None else None,
         qos=str(res["qos"]) if res.get("qos") is not None else None,
@@ -732,59 +752,62 @@ def plan(
         )
 
     slurm_opts = _build_slurm_options(spec, site, require_valid_slurm=(spec.mode != "local"))
+    from ..site_config import active_site_config_scope
 
-    try:
-        validated = adapter.validate(model_spec, spec, data_dir=resolved_data)
-    except AimipError as exc:
-        raise enrich_error(exc, model=model_spec.name) from exc
+    with active_site_config_scope(site_config_path):
+        try:
+            validated = adapter.validate(model_spec, spec, data_dir=resolved_data)
+        except AimipError as exc:
+            raise enrich_error(exc, model=model_spec.name) from exc
 
-    if slurm_opts.time:
-        validated["requested_walltime"] = slurm_opts.time
-    validated["effective_gres"] = slurm_opts.gres
-    validated["effective_constraint"] = slurm_opts.constraint
-    if _sealed_gpu_safety is not None:
-        validated["_sealed_gpu_safety"] = _sealed_gpu_safety
-    est = adapter.estimate(model_spec, validated, site)
+        if slurm_opts.time:
+            validated["requested_walltime"] = slurm_opts.time
+        validated["effective_gres"] = slurm_opts.gres
+        validated["effective_constraint"] = slurm_opts.constraint
+        if _sealed_gpu_safety is not None:
+            validated["_sealed_gpu_safety"] = _sealed_gpu_safety
+        est = adapter.estimate(model_spec, validated, site)
 
-    run_name: str | None = None
-    if spec.name:
-        output_dir, run_name = resolve_run_target(
-            spec.name,
-            site_config_path=site_config_path,
-            playground_dir=resolved_pg,
-            for_output=True,
-        )
-    elif spec.out:
-        output_dir, run_name = resolve_run_target(
-            spec.out,
-            site_config_path=site_config_path,
-            playground_dir=resolved_pg,
-            for_output=True,
-        )
-    else:
-        rroot = resolve_configured_run_root(site_config_path=site_config_path).rstrip("/")
-        start_slug = str(validated["norm_start"]).replace(":", "")
-        det_seed = (
-            f"{model_spec.name}|{validated['norm_start']}|{validated['steps']}|"
-            f"{validated['members']}|{validated['seed']}|{spec.ic}|{spec.ocean_ic}|"
-            f"{validated.get('lora_checkpoint')}|{spec.forcing_set}"
-        )
-        short_hash = hashlib.sha256(det_seed.encode("utf-8")).hexdigest()[:8]
-        output_dir = _canonicalize_run_path(
-            f"{rroot}/{model_spec.name}-{start_slug}-{short_hash}",
-            label="default --out directory",
-            playground_dir=resolved_pg,
-            for_output=True,
-        )
-        run_name = os.path.basename(output_dir.rstrip("/"))
+        run_name: str | None = None
+        if spec.name:
+            output_dir, run_name = resolve_run_target(
+                spec.name,
+                site_config_path=site_config_path,
+                playground_dir=resolved_pg,
+                for_output=True,
+            )
+        elif spec.out:
+            output_dir, run_name = resolve_run_target(
+                spec.out,
+                site_config_path=site_config_path,
+                playground_dir=resolved_pg,
+                for_output=True,
+            )
+        else:
+            rroot = resolve_configured_run_root(site_config_path=site_config_path).rstrip("/")
+            start_slug = str(validated["norm_start"]).replace(":", "")
+            det_seed = (
+                f"{model_spec.name}|{validated['norm_start']}|{validated['steps']}|"
+                f"{validated['members']}|{validated['seed']}|{spec.ic}|{spec.ocean_ic}|"
+                f"{validated.get('lora_checkpoint')}|{spec.forcing_set}"
+            )
+            short_hash = hashlib.sha256(det_seed.encode("utf-8")).hexdigest()[:8]
+            output_dir = _canonicalize_run_path(
+                f"{rroot}/{model_spec.name}-{start_slug}-{short_hash}",
+                label="default --out directory",
+                playground_dir=resolved_pg,
+                site_config_path=site_config_path,
+                for_output=True,
+            )
+            run_name = os.path.basename(output_dir.rstrip("/"))
 
-    assets = tuple(
-        adapter.stage_list(
-            model_spec,
-            {**validated, "output_dir": output_dir},
-            data_dir=resolved_data,
+        assets = tuple(
+            adapter.stage_list(
+                model_spec,
+                {**validated, "output_dir": output_dir},
+                data_dir=resolved_data,
+            )
         )
-    )
     missing_assets = tuple(a for a in assets if not a.cached)
     missing_bytes = sum(int(a.size_bytes or 0) for a in missing_assets)
     staged_dyn_ic = next(
@@ -811,6 +834,8 @@ def plan(
         "partition": slurm_opts.partition,
         "account": slurm_opts.account,
         "gres": slurm_opts.gres,
+        **({"gpus_per_node": slurm_opts.gpus_per_node} if slurm_opts.gpus_per_node else {}),
+        **({"gpus": slurm_opts.gpus} if slurm_opts.gpus else {}),
         "cpus_per_task": slurm_opts.cpus_per_task,
         "mem": slurm_opts.mem,
         "qos": slurm_opts.qos,
@@ -970,6 +995,8 @@ def plan(
             "partition": resources_dict["partition"],
             "account": resources_dict["account"],
             "gres": resources_dict["gres"],
+            **({"gpus_per_node": slurm_opts.gpus_per_node} if slurm_opts.gpus_per_node else {}),
+            **({"gpus": slurm_opts.gpus} if slurm_opts.gpus else {}),
             "cpus_per_task": resources_dict["cpus_per_task"],
             "mem": resources_dict["mem"],
             **({"qos": slurm_opts.qos} if slurm_opts.qos else {}),
@@ -1231,6 +1258,7 @@ def prepare(
             initial_plan.output_dir,
             label="run output directory",
             playground_dir=playground_dir,
+            site_config_path=site_config_path,
             for_output=True,
         )
         if canonical_out != initial_plan.output_dir:
@@ -1246,6 +1274,7 @@ def prepare(
             run_name=spec.name,
             replace=replace,
             dry_check_only=True,
+            site_config_path=site_config_path,
         )
 
         if require_authorization or authorization is not None:
@@ -1329,7 +1358,10 @@ def prepare(
         adapter = get_family_adapter(model_spec.family)
         site = load_site_config(site_config_path)
         slurm_opts = _build_slurm_options(spec, site, require_valid_slurm=(spec.mode != "local"))
-        validated = adapter.validate(model_spec, spec, data_dir=resolved_data)
+        from ..site_config import active_site_config_scope
+
+        with active_site_config_scope(site_config_path):
+            validated = adapter.validate(model_spec, spec, data_dir=resolved_data)
         sealed_gpu_safety = (
             int(initial_plan.resources.get("walltime_gpu_factor") or 1),
             str(initial_plan.resources.get("walltime_gpu_label") or "unmeasured"),
@@ -1343,74 +1375,76 @@ def prepare(
                 run_name=spec.name,
                 replace=True,
                 dry_check_only=False,
+                site_config_path=site_config_path,
             )
         prep_lock_fd: int | None = None
         if os.path.isdir(canonical_out) and not os.path.islink(canonical_out):
             prep_lock_fd = _submit_mod._acquire_run_submit_lock(canonical_out)
         try:
-            manifest = adapter.build_config(
-                model_spec,
-                spec,
-                validated,
-                out_dir=canonical_out,
-                allow_fetch=effective_allow_fetch,
-                slurm_opts=slurm_opts,
-                site_config=site,
-                playground_dir=resolved_pg,
-                data_dir=resolved_data,
-                manifest_mode=eff_manifest_mode,
-                replace=replace,
-                argv=argv,
-            )
-            if prep_lock_fd is None and os.path.isdir(canonical_out) and not os.path.islink(canonical_out):
-                prep_lock_fd = _submit_mod._acquire_run_submit_lock(canonical_out)
+            with active_site_config_scope(site_config_path):
+                manifest = adapter.build_config(
+                    model_spec,
+                    spec,
+                    validated,
+                    out_dir=canonical_out,
+                    allow_fetch=effective_allow_fetch,
+                    slurm_opts=slurm_opts,
+                    site_config=site,
+                    playground_dir=resolved_pg,
+                    data_dir=resolved_data,
+                    manifest_mode=eff_manifest_mode,
+                    replace=replace,
+                    argv=argv,
+                )
+                if prep_lock_fd is None and os.path.isdir(canonical_out) and not os.path.islink(canonical_out):
+                    prep_lock_fd = _submit_mod._acquire_run_submit_lock(canonical_out)
 
-            # Re-resolve `plan(...)` after staging on the bound physical `canonical_out` path so `plan.json`
-            # carries exact post-stage IC digests, `missing_assets == ()`, and the immutable physical destination.
-            resolved_spec = RunSpec(
-                **{
-                    **spec.to_dict(),
-                    "out": canonical_out,
-                    "name": None,
-                    "cli_overrides": spec.cli_overrides,
-                }
-            )
-            final_plan = plan(
-                resolved_spec,
-                registry_path=registry_path,
-                playground_dir=resolved_pg,
-                data_dir=resolved_data,
-                site_config_path=site_config_path,
-                _sealed_gpu_safety=sealed_gpu_safety,
-            )
-            if spec.name:
-                final_plan = dataclasses.replace(final_plan, run_name=spec.name, spec=resolved_spec)
+                # Re-resolve `plan(...)` after staging on the bound physical `canonical_out` path so `plan.json`
+                # carries exact post-stage IC digests, `missing_assets == ()`, and the immutable physical destination.
+                resolved_spec = RunSpec(
+                    **{
+                        **spec.to_dict(),
+                        "out": canonical_out,
+                        "name": None,
+                        "cli_overrides": spec.cli_overrides,
+                    }
+                )
+                final_plan = plan(
+                    resolved_spec,
+                    registry_path=registry_path,
+                    playground_dir=resolved_pg,
+                    data_dir=resolved_data,
+                    site_config_path=site_config_path,
+                    _sealed_gpu_safety=sealed_gpu_safety,
+                )
+                if spec.name:
+                    final_plan = dataclasses.replace(final_plan, run_name=spec.name, spec=resolved_spec)
 
-            from ..lora import sha256_file
+                from ..lora import sha256_file
 
-            trusted_out = check_trusted_run_dir(canonical_out)
-            _verify_prepared_source_tree_matches_plan(
-                trusted_out,
-                manifest,
-                final_plan,
-                resolved_data=resolved_data,
-            )
-
-            if spec.mode == "local":
-                manifest["mode"] = "local"
-                write_in_trusted_dir(
+                trusted_out = check_trusted_run_dir(canonical_out, site_config_path=site_config_path)
+                _verify_prepared_source_tree_matches_plan(
                     trusted_out,
-                    "aimip-manifest.json",
-                    json.dumps(manifest, indent=2),
+                    manifest,
+                    final_plan,
+                    resolved_data=resolved_data,
                 )
 
-            if execute_local and spec.mode == "local":
-                if require_authorization or authorization is not None:
-                    raise ApprovalError(
-                        "Authorization-controlled preparation cannot execute locally inline.",
-                        field="execute_local",
+                if spec.mode == "local":
+                    manifest["mode"] = "local"
+                    write_in_trusted_dir(
+                        trusted_out,
+                        "aimip-manifest.json",
+                        json.dumps(manifest, indent=2),
                     )
-                manifest = adapter.execute(trusted_out)
+
+                if execute_local and spec.mode == "local":
+                    if require_authorization or authorization is not None:
+                        raise ApprovalError(
+                            "Authorization-controlled preparation cannot execute locally inline.",
+                            field="execute_local",
+                        )
+                    manifest = adapter.execute(trusted_out)
 
             artifact_hashes: dict[str, str] = {}
             for fname in _SEALED_EXECUTION_ARTIFACTS:
@@ -1443,10 +1477,15 @@ def prepare(
                 "plan.json",
                 json.dumps(plan_doc, indent=2),
             )
+            exp_doc = {
+                k: v
+                for k, v in spec.to_dict().items()
+                if k not in ("config_file", "cli_overrides")
+            }
             write_in_trusted_dir(
                 trusted_out,
                 "experiment.yaml",
-                yaml.safe_dump(spec.to_dict(), sort_keys=False),
+                yaml.safe_dump(exp_doc, sort_keys=False),
             )
 
             return PreparedRun(
@@ -1491,7 +1530,7 @@ def verify_prepared_run_for_submit(
     """
     from ..lora import sha256_file
 
-    trusted_dir = check_trusted_run_dir(run_dir)
+    trusted_dir = check_trusted_run_dir(run_dir, site_config_path=site_config_path)
     plan_file = os.path.join(trusted_dir, "plan.json")
     has_manifest = os.path.lexists(os.path.join(trusted_dir, "aimip-manifest.json"))
     norm_expected = expected_digest.strip().lower() if expected_digest else None
@@ -1665,6 +1704,8 @@ def verify_prepared_run_for_submit(
 
     # Independently verify `job.sbatch` and `aimip-manifest.json` against the canonical `rechecked` plan
     # so rewriting `artifact_hashes` in place without `$AIMIP_STATE` is ALSO rejected!
+    from ..site_config import active_site_config_scope
+
     resolved_pg = resolve_playground_dir(playground_dir)
     site = load_site_config(site_config_path)
     slurm_opts = _build_slurm_options(
@@ -1672,13 +1713,15 @@ def verify_prepared_run_for_submit(
         site,
         require_valid_slurm=(spec_for_replan.mode != "local"),
     )
-    expected_sbatch = render_sbatch_script(
-        model_name=rechecked.model,
-        out_dir=trusted_dir,
-        playground_dir=resolved_pg,
-        slurm_opts=slurm_opts,
-        default_walltime=str(rechecked.resources["time"]),
-    )
+    with active_site_config_scope(site_config_path):
+        expected_sbatch = render_sbatch_script(
+            model_name=rechecked.model,
+            out_dir=trusted_dir,
+            playground_dir=resolved_pg,
+            slurm_opts=slurm_opts,
+            default_walltime=str(rechecked.resources["time"]),
+            site_config_path=site_config_path,
+        )
     sbatch_to_check = (
         validate_safe_path(script_override_path, label="--script-path")
         if script_override_path
@@ -1945,6 +1988,7 @@ def execute_tty_plan_flow(
         run_name=spec.name,
         replace=replace,
         dry_check_only=True,
+        site_config_path=site_config_path,
     )
     if not allow_fetch and initial.missing_assets:
         active_broker.revoke_all()
@@ -2089,6 +2133,7 @@ def status(
         run_dir,
         sacct_json_path=sacct_json_path,
         min_sacct_interval_seconds=min_sacct_interval_seconds,
+        site_config_path=site_config_path,
     )
     info["run_name"] = run_name
     return _enrich_status_provenance(info, run_dir)
@@ -2175,7 +2220,7 @@ def logs(
     if max_bytes < 64 or max_bytes > 16 * 1024 * 1024:
         raise ValidationError("max_bytes must be between 64 and 16777216.", field="max_bytes")
     run_dir, run_name = resolve_run_target(run, site_config_path=site_config_path)
-    trusted = check_trusted_run_dir(run_dir)
+    trusted = check_trusted_run_dir(run_dir, site_config_path=site_config_path)
     offsets: dict[str, int] = {}
 
     def _discover_log_files() -> list[str]:
@@ -2318,7 +2363,7 @@ def ls(
         cand = os.path.join(root, entry)
         if os.path.islink(cand) or not os.path.isdir(cand):
             continue
-        if not is_trusted_run_dir(cand):
+        if not is_trusted_run_dir(cand, run_root=root, site_config_path=site_config_path):
             continue
         has_marker = any(
             os.path.isfile(os.path.join(cand, m))
@@ -2347,6 +2392,7 @@ def ls(
         refresh_sacct_batch(
             batch_jobs,
             min_interval_seconds=max(0.0, float(min_sacct_interval_seconds)),
+            site_config_path=site_config_path,
         )
     per_run_interval = max(float(min_sacct_interval_seconds), 5.0 if batch_jobs else 0.0)
 
@@ -2354,7 +2400,11 @@ def ls(
     for entry, cand in candidates:
         try:
             st_info = _enrich_status_provenance(
-                get_run_status(cand, min_sacct_interval_seconds=per_run_interval),
+                get_run_status(
+                    cand,
+                    min_sacct_interval_seconds=per_run_interval,
+                    site_config_path=site_config_path,
+                ),
                 cand,
             )
         except Exception:
@@ -2408,10 +2458,29 @@ def cancel(
 ) -> dict[str, Any]:
     """Cancel an active Slurm job (`scancel`) or detached local process (`SIGTERM`), refusing terminal runs."""
     run_dir, run_name = resolve_run_target(run, site_config_path=site_config_path)
-    trusted = check_trusted_run_dir(run_dir)
-    snap = get_run_status(trusted)
-    job_id = snap.get("slurm_job_id") or snap.get("job_id")
-    local_pid = snap.get("local_pid")
+    trusted = check_trusted_run_dir(run_dir, site_config_path=site_config_path)
+    if os.path.isfile(os.path.join(trusted, "train-plan.json")):
+        from ..train_exec import _inspect_train_array_sacct, train_status
+
+        tsnap = train_status(trusted, site_config_path=site_config_path)
+        raw_tid = str(tsnap.get("job_id") or "").strip()
+        job_id = raw_tid if raw_tid.isdigit() else None
+        local_pid = None
+        t_state = str(tsnap.get("state") or "unknown")
+        if t_state in ("submitted", "between segments") and job_id:
+            arr_term, arr_canc, _ = _inspect_train_array_sacct(
+                trusted,
+                list(tsnap.get("segments") or []),
+                job_id=job_id,
+                segments_planned=int(tsnap.get("segments_planned") or 1),
+            )
+            if arr_term:
+                t_state = "cancelled" if arr_canc else "completed"
+        snap = {"state": t_state}
+    else:
+        snap = get_run_status(trusted, site_config_path=site_config_path)
+        job_id = snap.get("slurm_job_id") or snap.get("job_id")
+        local_pid = snap.get("local_pid")
 
     if not job_id and not local_pid:
         raise ConfigError(
@@ -2421,7 +2490,11 @@ def cancel(
 
     cur_state = str(snap.get("state") or "unknown").strip()
     base_cur = (cur_state.split() or [""])[0].rstrip("+").upper()
-    if base_cur in TERMINAL_RUN_STATES or cur_state.upper() in TERMINAL_RUN_STATES:
+    if (
+        base_cur in TERMINAL_RUN_STATES
+        or cur_state.upper() in TERMINAL_RUN_STATES
+        or cur_state.lower() in ("complete", "stopped", "cancelled", "interrupted")
+    ):
         raise ConfigError(
             f"Run {run_name!r} ({trusted}) is already in terminal state {cur_state!r} and cannot be cancelled. "
             f"To prepare a replacement run under the same name, run `aimip run ... --name {run_name} --replace`.",
@@ -2575,10 +2648,17 @@ def summary(
     site_config_path: str | None = None,
 ) -> Result:
     """Compute area-weighted monthly diagnostic series for *run* (accepting a run name or path)."""
+    from ..site_config import active_site_config_scope
+
     run_dir, _ = resolve_run_target(run, site_config_path=site_config_path)
-    raw = summarize_run(run_dir)
+    with active_site_config_scope(site_config_path):
+        raw = summarize_run(run_dir, site_config_path=site_config_path)
     try:
-        snap = get_run_status(run_dir, min_sacct_interval_seconds=15.0)
+        snap = get_run_status(
+            run_dir,
+            min_sacct_interval_seconds=15.0,
+            site_config_path=site_config_path,
+        )
     except AimipError:
         snap = {}
     return Result(
@@ -2821,8 +2901,24 @@ def doctor(
                     timeout=5,
                     check=False,
                 )
-                first_gpu = (gproc.stdout.strip().splitlines() or ["ok"])[0][:120]
-                if gproc.returncode == 0:
+                is_rocminfo = os.path.basename(gpu_bin) == "rocminfo"
+                if gproc.returncode == 0 and is_rocminfo:
+                    from ..runner import _parse_rocminfo_gpu_name
+
+                    rocm_gpu = _parse_rocminfo_gpu_name(gproc.stdout)
+                    if rocm_gpu:
+                        _add("gpu", True, sanitize_terminal_text(rocm_gpu))
+                    elif site.scheduler == "slurm":
+                        _add("gpu", True, login_gpu_info, status_level="info")
+                    else:
+                        _add(
+                            "gpu",
+                            False,
+                            "rocminfo reported no GPU agent (CPU-only node or ROCk kernel module not loaded)",
+                            "Run on a ROCm GPU node or check `/dev/kfd` and `rocminfo`.",
+                        )
+                elif gproc.returncode == 0:
+                    first_gpu = (gproc.stdout.strip().splitlines() or ["ok"])[0][:120]
                     det_cap = os.environ.get("AIMIP_HOST_GPU_CAP")
                     det_name: str | None = None
                     if not det_cap and os.path.basename(gpu_bin) == "nvidia-smi":

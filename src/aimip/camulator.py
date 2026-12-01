@@ -903,8 +903,10 @@ def consolidate_camulator_monthly_outputs(
         v_lon[:] = lon
 
         v_time = out_ds.createVariable("time", "i8", ("time",))
-        v_time.units = "months"
-        v_time[:] = np.arange(n_months, dtype=np.int64)
+        v_time.units = "days since 1970-01-01 00:00:00"
+        v_time.calendar = "noleap"
+        v_time.long_name = "first day of the month"
+        v_time[:] = [noleap_days_since_1970(yy, mm, 1) for _, yy, mm, _, _ in parsed_files]
 
         v_valid = out_ds.createVariable("valid_time", "i8", ("sample", "time"))
         v_valid.units = "days since 1970-01-01 00:00:00"
@@ -917,7 +919,9 @@ def consolidate_camulator_monthly_outputs(
 
         for v_name in present_sfc:
             v_meta = meta_doc.get(v_name) if isinstance(meta_doc.get(v_name), dict) else {}
-            nc_var = out_ds.createVariable(v_name, "f4", ("sample", "time", "lat", "lon"))
+            nc_var = out_ds.createVariable(
+                v_name, "f4", ("sample", "time", "lat", "lon"), fill_value=np.float32(np.nan)
+            )
             if v_meta.get("units"):
                 nc_var.units = str(v_meta["units"])
             if v_meta.get("long_name"):
@@ -969,6 +973,7 @@ def consolidate_camulator_monthly_outputs(
                     complevel=1,
                     shuffle=True,
                     chunksizes=(1, levels.size, lat.size, lon.size),
+                    fill_value=np.float32(np.nan),
                 )
                 if v_meta.get("units"):
                     lvar.units = str(v_meta["units"])

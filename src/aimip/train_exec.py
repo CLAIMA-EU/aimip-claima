@@ -166,29 +166,129 @@ def _record_path(run_dir: str, job: str, task: str) -> str:
 # ----------------------------------------------------------------------------- devices
 
 
-def _allocated_cvd() -> list[str] | None:
-    """CUDA_VISIBLE_DEVICES of the allocation (native: inherited; container: AIMIP_HOST_ copy with ';')."""
-    raw = os.environ.get("AIMIP_HOST_CUDA_VISIBLE_DEVICES", "").replace(";", ",") or os.environ.get("CUDA_VISIBLE_DEVICES")
-    if not raw:
-        return None
-    return [x.strip() for x in raw.split(",") if x.strip()]
+def _allocated_cvd(max_devices: int | None = None) -> list[str] | None:
+    """CUDA_VISIBLE_DEVICES of the allocation (native: inherited; container: AIMIP_HOST_ copy with ';'),
+    restricted to the first *max_devices* entries when narrowing an over-allocation."""
+    if "AIMIP_HOST_CUDA_VISIBLE_DEVICES" in os.environ:
+        raw = os.environ["AIMIP_HOST_CUDA_VISIBLE_DEVICES"].replace(";", ",")
+    elif "CUDA_VISIBLE_DEVICES" in os.environ:
+        raw = os.environ["CUDA_VISIBLE_DEVICES"]
+    else:
+        return [str(i) for i in range(max_devices)] if max_devices is not None else None
+    devs = [x.strip() for x in raw.split(",") if x.strip()]
+    if not devs or any(d.startswith("-") for d in devs):
+        return []
+    return devs[:max_devices] if max_devices is not None else devs
 
 
-def gpu_env(base: dict[str, str] | None = None, *, rocm: bool = False) -> dict[str, str]:
-    """Keep Slurm's device allocation; torch uses local ordinals within this mask."""
+def gpu_env(
+    base: dict[str, str] | None = None,
+    *,
+    rocm: bool = False,
+    max_devices: int | None = None,
+) -> dict[str, str]:
+    """Keep Slurm's device allocation (or its first *max_devices* entries); torch uses local ordinals within this mask."""
     env = dict(os.environ if base is None else base)
+    max_n = int(max_devices) if max_devices is not None else None
+    if max_n is not None and max_n < 1:
+        raise ValidationError("--gpus must be >= 1", field="gpus")
+    if max_n is not None:
+        for key in ("SLURM_GPUS_ON_NODE", "AIMIP_HOST_SLURM_GPUS_ON_NODE", "SLURM_GPUS_PER_NODE", "SLURM_GPUS"):
+            if key in env:
+                env[key] = str(max_n)
+        for key in ("SLURM_JOB_GPUS", "SLURM_STEP_GPUS", "GPU_DEVICE_ORDINAL"):
+            if key in env:
+                parts = [x.strip() for x in env[key].split(",") if x.strip()]
+                if len(parts) > max_n:
+                    env[key] = ",".join(parts[:max_n])
     if rocm:
         # ROCR filters the physical GCDs first. Applying the identical physical IDs a
         # second time as HIP ordinals can hide an allocated device such as GCD 5.
+        if "AIMIP_HOST_ROCR_VISIBLE_DEVICES" in env and "ROCR_VISIBLE_DEVICES" not in env:
+            env["ROCR_VISIBLE_DEVICES"] = env["AIMIP_HOST_ROCR_VISIBLE_DEVICES"].replace(";", ",")
+        if "AIMIP_HOST_HIP_VISIBLE_DEVICES" in env and "HIP_VISIBLE_DEVICES" not in env:
+            env["HIP_VISIBLE_DEVICES"] = env["AIMIP_HOST_HIP_VISIBLE_DEVICES"].replace(";", ",")
+        if "AIMIP_HOST_CUDA_VISIBLE_DEVICES" in env and "CUDA_VISIBLE_DEVICES" not in env:
+            env["CUDA_VISIBLE_DEVICES"] = env["AIMIP_HOST_CUDA_VISIBLE_DEVICES"].replace(";", ",")
+        has_rocr = "ROCR_VISIBLE_DEVICES" in env
         rocr = env.get("ROCR_VISIBLE_DEVICES")
         for alias in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
             if rocr and env.get(alias) == rocr:
                 env.pop(alias)
+                env.pop(f"AIMIP_HOST_{alias}", None)
+        if max_n is not None:
+            hip_key = (
+                "HIP_VISIBLE_DEVICES"
+                if "HIP_VISIBLE_DEVICES" in env
+                else ("CUDA_VISIBLE_DEVICES" if "CUDA_VISIBLE_DEVICES" in env else None)
+            )
+            r_devs = [x.strip() for x in (rocr or "").split(",") if x.strip()]
+            h_devs = [x.strip() for x in env[hip_key].split(",") if x.strip()] if hip_key is not None else []
+            if (has_rocr and (not r_devs or any(d.startswith("-") for d in r_devs))) or (
+                hip_key is not None and (not h_devs or any(d.startswith("-") for d in h_devs))
+            ):
+                return env
+            if has_rocr and hip_key is not None:
+                if all(h.isdigit() and int(h) < len(r_devs) for h in h_devs):
+                    eff_r = [r_devs[int(h)] for h in h_devs][:max_n]
+                    env["ROCR_VISIBLE_DEVICES"] = ",".join(eff_r)
+                    if "AIMIP_HOST_ROCR_VISIBLE_DEVICES" in env:
+                        env["AIMIP_HOST_ROCR_VISIBLE_DEVICES"] = ";".join(eff_r)
+                    env.pop("HIP_VISIBLE_DEVICES", None)
+                    env.pop("AIMIP_HOST_HIP_VISIBLE_DEVICES", None)
+                    env.pop("CUDA_VISIBLE_DEVICES", None)
+                    env.pop("AIMIP_HOST_CUDA_VISIBLE_DEVICES", None)
+                elif len(h_devs) > max_n:
+                    env[hip_key] = ",".join(h_devs[:max_n])
+                    if f"AIMIP_HOST_{hip_key}" in env:
+                        env[f"AIMIP_HOST_{hip_key}"] = ";".join(h_devs[:max_n])
+            elif has_rocr:
+                if len(r_devs) > max_n:
+                    env["ROCR_VISIBLE_DEVICES"] = ",".join(r_devs[:max_n])
+                    if "AIMIP_HOST_ROCR_VISIBLE_DEVICES" in env:
+                        env["AIMIP_HOST_ROCR_VISIBLE_DEVICES"] = ";".join(r_devs[:max_n])
+            elif hip_key is not None:
+                if len(h_devs) > max_n:
+                    env[hip_key] = ",".join(h_devs[:max_n])
+                    if f"AIMIP_HOST_{hip_key}" in env:
+                        env[f"AIMIP_HOST_{hip_key}"] = ";".join(h_devs[:max_n])
+            else:
+                env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in range(max_n))
         return env
-    cvd = env.get("AIMIP_HOST_CUDA_VISIBLE_DEVICES", "").replace(";", ",") or env.get("CUDA_VISIBLE_DEVICES")
-    if cvd:
-        env["CUDA_VISIBLE_DEVICES"] = cvd
+    if "AIMIP_HOST_CUDA_VISIBLE_DEVICES" in env:
+        has_cvd = True
+        raw_cvd = env["AIMIP_HOST_CUDA_VISIBLE_DEVICES"].replace(";", ",")
+    elif "CUDA_VISIBLE_DEVICES" in env:
+        has_cvd = True
+        raw_cvd = env["CUDA_VISIBLE_DEVICES"]
+    else:
+        has_cvd = False
+        raw_cvd = ""
+    devs = [x.strip() for x in raw_cvd.split(",") if x.strip()]
+    if has_cvd and (not devs or any(d.startswith("-") for d in devs)):
+        empty_val = raw_cvd.strip() if any(d.startswith("-") for d in devs) else ""
+        env["CUDA_VISIBLE_DEVICES"] = empty_val
+        if "AIMIP_HOST_CUDA_VISIBLE_DEVICES" in env:
+            env["AIMIP_HOST_CUDA_VISIBLE_DEVICES"] = empty_val.replace(",", ";")
+        return env
+    if max_n is not None:
+        devs = devs[:max_n] if has_cvd else [str(i) for i in range(max_n)]
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(devs)
+        if "AIMIP_HOST_CUDA_VISIBLE_DEVICES" in env:
+            env["AIMIP_HOST_CUDA_VISIBLE_DEVICES"] = ";".join(devs)
+    elif devs:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(devs)
     return env
+
+
+def _plan_gpu_env(plan: dict[str, Any], base: dict[str, str] | None = None) -> dict[str, str]:
+    """Build the device-masked environment for *plan* (narrowing over-allocated whole-node jobs to `gpus_per_node`)."""
+    res = plan["resources"]
+    rocm = str(res.get("image_variant", "")).startswith("rocm-")
+    need = int(res["gpus_per_node"])
+    charged = int(res.get("charged_devices_per_node", need))
+    narrow = bool(res.get("exclusive")) or charged > need
+    return gpu_env(base, rocm=rocm, max_devices=need if narrow else None)
 
 
 def _visible_rocm_gpus() -> list[str]:
@@ -233,6 +333,8 @@ def _gpu_mem_used_mib() -> list[int]:
         return []
     try:
         selected = _allocated_cvd()
+        if selected is not None and not selected:
+            return []
         ids = [f"--id={','.join(selected)}"] if selected else []
         res = subprocess.run([exe, *ids, "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=30, check=False)
@@ -501,11 +603,13 @@ def _launch_ranks(plan: dict[str, Any], *, log_tag: str, segment: int = 1) -> di
     d = plan["run_dir"]
     res = plan["resources"]
     world = int(res["gpus_per_node"]) * int(res["nodes"])
+    # Lightning-managed multi-GPU (`geoarches`) spawns `devices=gpus_per_node` DDP workers inside one coordinator.
+    outer_ranks = 1 if plan.get("backend") == "geoarches" else world
     cfg_path = os.path.join(d, CONFIG_FILE)
     sd = state_dir(d)
 
     rocm = res["image_variant"].startswith("rocm-")
-    base_env = gpu_env(rocm=True) if rocm else gpu_env()
+    base_env = _plan_gpu_env(plan)
     backend = train_backend(plan["backend"])
     if backend is None:
         argv = trainer_command(plan, cfg_path)
@@ -530,7 +634,17 @@ def _launch_ranks(plan: dict[str, Any], *, log_tag: str, segment: int = 1) -> di
         "CUBLAS_WORKSPACE_CONFIG",
     ):
         base_env.pop(k, None)
-    port = _free_port() if world > 1 else 0
+    if bool(res.get("exclusive")) and int(res["gpus_per_node"]) < int(res.get("charged_devices_per_node", res["gpus_per_node"])):
+        for k in (
+            "SLURM_GPUS",
+            "SLURM_GPUS_ON_NODE",
+            "SLURM_GPUS_PER_NODE",
+            "SLURM_JOB_GPUS",
+            "SLURM_STEP_GPUS",
+            "AIMIP_HOST_SLURM_GPUS_ON_NODE",
+        ):
+            base_env.pop(k, None)
+    port = _free_port() if outer_ranks > 1 else 0
 
     procs: list[subprocess.Popen[bytes]] = []
     logs: list[Any] = []
@@ -555,12 +669,12 @@ def _launch_ranks(plan: dict[str, Any], *, log_tag: str, segment: int = 1) -> di
     last_sample = 0.0
     deadline = None
     try:
-        for rank in range(world):
+        for rank in range(outer_ranks):
             if term["requested"]:
                 break
             env = dict(base_env)
-            if world > 1:
-                env.update({"RANK": str(rank), "LOCAL_RANK": str(rank), "WORLD_SIZE": str(world),
+            if outer_ranks > 1:
+                env.update({"RANK": str(rank), "LOCAL_RANK": str(rank), "WORLD_SIZE": str(outer_ranks),
                             "MASTER_ADDR": "127.0.0.1", "MASTER_PORT": str(port)})
             if rank == 0:
                 out = None  # rank 0 writes to the job's Slurm log
@@ -880,7 +994,7 @@ def run_smoke_inference(plan: dict[str, Any], export_path: str, export_sha: str)
     for key, flag in (("playground_dir", "--playground"), ("data_dir", "--data")):
         if registry.get(key):
             cmd.extend((flag, registry[key]))
-    env = gpu_env(rocm=True) if plan["resources"]["image_variant"].startswith("rocm-") else gpu_env()
+    env = _plan_gpu_env(plan)
     res = subprocess.run(cmd, cwd=d, capture_output=True, text=True, check=False, env=env)
     result: dict[str, Any] = {"steps": steps, "rc": res.returncode, "start": start}
     if res.returncode != 0:
@@ -1028,7 +1142,7 @@ def _run_bounded_smoke_finalize(plan: dict[str, Any], segment_deadline: float) -
         record["timeout_seconds"] = 0
     else:
         cmd = [_backend_python(plan), "-I", "-B", "-m", "aimip.train_exec", "--smoke-finalize", d]
-        with subprocess.Popen(cmd, cwd=d, start_new_session=True) as child:
+        with subprocess.Popen(cmd, cwd=d, env=_plan_gpu_env(plan), start_new_session=True) as child:
             try:
                 rc = child.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -1088,22 +1202,53 @@ def exec_train(run_dir: str) -> int:
         lock_fh.close()
         raise ExecutionError(f"Cannot lock the training run: {exc}") from exc
     try:
-        if plan["resources"]["image_variant"].startswith("rocm-"):
-            # MIOpen's databases require local filesystem locking. Cover the
-            # inference subprocess as well as every trainer rank in this segment.
-            with tempfile.TemporaryDirectory(prefix="aimip-miopen-", dir="/tmp") as cache:
-                keys = ("MIOPEN_USER_DB_PATH", "MIOPEN_CUSTOM_CACHE_DIR")
-                previous = {key: os.environ.get(key) for key in keys}
-                try:
-                    os.environ.update(dict.fromkeys(keys, cache))
-                    return _exec_train_locked(plan, sd, segment_started)
-                finally:
-                    for key, value in previous.items():
-                        if value is None:
-                            os.environ.pop(key, None)
-                        else:
-                            os.environ[key] = value
-        return _exec_train_locked(plan, sd, segment_started)
+        # Apply the plan's active GPU mask (`gpus_per_node`) across device probes, memory sampling,
+        # synthetic smoke-data setup, rank launch, and S4 smoke verification, then restore os.environ.
+        masked_env = _plan_gpu_env(plan, os.environ)
+        tracked_gpu_keys = (
+            "CUDA_VISIBLE_DEVICES",
+            "AIMIP_HOST_CUDA_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "AIMIP_HOST_ROCR_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "AIMIP_HOST_HIP_VISIBLE_DEVICES",
+            "SLURM_GPUS_ON_NODE",
+            "AIMIP_HOST_SLURM_GPUS_ON_NODE",
+            "SLURM_GPUS_PER_NODE",
+            "SLURM_GPUS",
+            "SLURM_JOB_GPUS",
+            "SLURM_STEP_GPUS",
+            "GPU_DEVICE_ORDINAL",
+        )
+        saved_gpu_env = {k: os.environ.get(k) for k in tracked_gpu_keys}
+        try:
+            for k in tracked_gpu_keys:
+                if k in masked_env:
+                    os.environ[k] = masked_env[k]
+                else:
+                    os.environ.pop(k, None)
+            if plan["resources"]["image_variant"].startswith("rocm-"):
+                # MIOpen's databases require local filesystem locking. Cover the
+                # inference subprocess as well as every trainer rank in this segment.
+                with tempfile.TemporaryDirectory(prefix="aimip-miopen-", dir="/tmp") as cache:
+                    keys = ("MIOPEN_USER_DB_PATH", "MIOPEN_CUSTOM_CACHE_DIR")
+                    previous = {key: os.environ.get(key) for key in keys}
+                    try:
+                        os.environ.update(dict.fromkeys(keys, cache))
+                        return _exec_train_locked(plan, sd, segment_started)
+                    finally:
+                        for key, value in previous.items():
+                            if value is None:
+                                os.environ.pop(key, None)
+                            else:
+                                os.environ[key] = value
+            return _exec_train_locked(plan, sd, segment_started)
+        finally:
+            for k, val in saved_gpu_env.items():
+                if val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = val
     finally:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
@@ -1157,7 +1302,11 @@ def _exec_train_locked(plan: dict[str, Any], sd: str, segment_started: float) ->
     worked = [r for r in list_segment_records(d) if r.get("status") not in ("skipped",)]
     if worked:
         last = worked[-1]
-        if last.get("status") != "ok" and _batches(last.get("start_progress")) == _batches(last.get("end_progress")):
+        if (
+            last.get("status") != "ok"
+            and _batches(last.get("start_progress")) == _batches(last.get("end_progress"))
+            and not last.get("epoch_boundary_signal")
+        ):
             reason = f"segment {last.get('job_id')}_{last.get('task_id')} ended ({last.get('status')}) without new committed progress"
             _write_json(stop_path, {"reason": reason, "written_utc": _now()})
             return skip(reason, 1)
@@ -1221,7 +1370,7 @@ def _exec_train_locked(plan: dict[str, Any], sd: str, segment_started: float) ->
                     summary = generate_synthetic_data(plan)
                 else:
                     subprocess.run([_backend_python(plan), "-I", "-B", "-m", "aimip.train_exec",
-                                    "--smoke-data", d], cwd=d, check=True)
+                                    "--smoke-data", d], cwd=d, env=_plan_gpu_env(plan), check=True)
                     break  # the backend worker atomically published the summary
             except (ImportError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
                 reason = f"Synthetic dataset setup failed: {exc}"
@@ -1235,11 +1384,17 @@ def _exec_train_locked(plan: dict[str, Any], sd: str, segment_started: float) ->
     record: dict[str, Any] = {
         "job_id": job, "task_id": task, "seq": seq, "status": "running", "started_utc": _now(),
         "start_progress": progress, "ranks": need * int(plan["resources"]["nodes"]),
-        "gpus": [re.sub(r"\(UUID: [^)]*\)", "", g).strip() for g in (gpus or [])],
+        "gpus": [re.sub(r"\(UUID: [^)]*\)", "", g).strip() for g in (gpus or [])[:need]],
     }
     _write_json(rec_path, record)
     t0 = time.monotonic()
+    sig_marker_path = os.path.join(sd, "epoch-boundary-signal.json")
+    if os.path.isfile(sig_marker_path) and not os.path.islink(sig_marker_path):
+        os.unlink(sig_marker_path)
     launch = _launch_ranks(plan, log_tag=tag, segment=seq)
+    sig_marker = _read_json(sig_marker_path)
+    if os.path.isfile(sig_marker_path) and not os.path.islink(sig_marker_path):
+        os.unlink(sig_marker_path)
     after = read_progress(d)
     record.update({
         "finished_utc": _now(), "wall_seconds": round(time.monotonic() - t0, 1), "rc": launch["rc"],
@@ -1247,16 +1402,26 @@ def _exec_train_locked(plan: dict[str, Any], sd: str, segment_started: float) ->
         "peak_mem_mib": launch["peak_mem_mib"], "end_progress": after,
     })
     progressed = _batches(after) > _batches(progress)
+    uncommitted = int((sig_marker or {}).get("uncommitted_batches") or 0)
+    prev_same_epoch_sig = bool(
+        worked
+        and worked[-1].get("epoch_boundary_signal")
+        and _batches(worked[-1].get("end_progress")) == _batches(after)
+    )
     if _epochs(after) < _epochs(progress) or _batches(after) < _batches(progress):
         raise ExecutionError("Checkpoint progress regressed during the segment.")
     if launch["rc"] == 0 and (progressed or _epochs(after) > _epochs(progress)):
         record["status"] = "ok"
     elif launch["terminated"] and progressed:
         record["status"] = "interrupted"
+    elif launch["rc"] == 0 and uncommitted > 0 and not prev_same_epoch_sig:
+        record["status"] = "interrupted"
+        record["epoch_boundary_signal"] = True
+        record["uncommitted_batches"] = uncommitted
     else:
         record["status"] = "failed" if launch["rc"] != 0 else "no_progress"
     _write_json(rec_path, record)
-    if not progressed and record["status"] != "ok":
+    if not progressed and record["status"] != "ok" and not record.get("epoch_boundary_signal"):
         _write_json(stop_path, {"reason": f"segment {tag} ended ({record['status']}, rc={launch['rc']}) "
                                           "without new committed progress", "written_utc": _now()})
     if after and _epochs(after) >= max_epochs and record["status"] in ("ok", "interrupted"):
@@ -1269,10 +1434,262 @@ def _exec_train_locked(plan: dict[str, Any], sd: str, segment_started: float) ->
 # ----------------------------------------------------------------------------- status / verify / submit
 
 
-def train_status(run_dir: str) -> dict[str, Any]:
+_TRAIN_ARRAY_TERMINAL_STATES: frozenset[str] = frozenset(
+    {
+        "COMPLETED",
+        "FAILED",
+        "TIMEOUT",
+        "OUT_OF_MEMORY",
+        "NODE_FAIL",
+        "BOOT_FAIL",
+        "DEADLINE",
+        "PREEMPTED",
+    }
+)
+
+_SQUEUE_TERMINAL_STATES: frozenset[str] = frozenset(
+    {
+        *_TRAIN_ARRAY_TERMINAL_STATES,
+        "CD",
+        "F",
+        "CA",
+        "TO",
+        "OOM",
+        "NF",
+        "BF",
+        "DL",
+        "PR",
+    }
+)
+
+
+def _squeue_lines_confirm_empty(lines: list[str], array_job_id: str) -> bool:
+    """Return True when `squeue` lines contain zero queued/running tasks for *array_job_id*."""
+    for raw in lines:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split("|") if "|" in s else s.split()
+        if not parts:
+            continue
+        jid_tok = parts[0].strip()
+        if jid_tok == array_job_id or jid_tok.startswith(f"{array_job_id}_"):
+            st_tok = ((parts[1].strip().split() or [""])[0].rstrip("+").upper()) if len(parts) >= 2 else ""
+            if not st_tok or (not st_tok.startswith("CANCELLED") and st_tok not in _SQUEUE_TERMINAL_STATES):
+                return False
+        elif len(parts) == 1 and jid_tok.isalpha():
+            st_tok = jid_tok.rstrip("+").upper()
+            if not st_tok.startswith("CANCELLED") and st_tok not in _SQUEUE_TERMINAL_STATES:
+                return False
+    return True
+
+
+def _is_train_array_queue_confirmed_empty(run_dir: str, array_job_id: str) -> bool:
+    """Confirm via `squeue` (or host-written `<run_dir>/squeue.txt`) that *array_job_id* has no active siblings."""
+    from .submit import sanitized_subprocess_env
+
+    squeue_bin = shutil.which("squeue")
+    if squeue_bin:
+        try:
+            proc = subprocess.run(
+                [squeue_bin, "-h", "-j", array_job_id, "-o", "%i|%T"],
+                capture_output=True,
+                text=True,
+                env=sanitized_subprocess_env(),
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if proc.returncode == 0:
+            return _squeue_lines_confirm_empty(proc.stdout.splitlines(), array_job_id)
+        low_detail = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+        return "invalid job id" in low_detail
+
+    squeue_txt = os.path.join(run_dir, "squeue.txt")
+    if os.path.isfile(squeue_txt) and not os.path.islink(squeue_txt):
+        try:
+            with open(squeue_txt, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            return False
+        if any(ln.strip() == f"# confirmed:{array_job_id}" for ln in lines):
+            return _squeue_lines_confirm_empty(lines, array_job_id)
+    return False
+
+
+def _expand_slurm_array_spec(spec: str) -> set[int] | None:
+    """Expand a Slurm array task range spec (e.g. `'2-4'` or `'2,4-6%1'`) into task IDs, or `None` if malformed."""
+    body = spec.split("%", 1)[0].strip()
+    if not body:
+        return None
+    tasks: set[int] = set()
+    for part in body.split(","):
+        tok = part.strip()
+        if tok.isdigit():
+            tasks.add(int(tok))
+        elif "-" in tok:
+            left_s, right_s = tok.split("-", 1)
+            if not (left_s.isdigit() and right_s.isdigit()):
+                return None
+            lo, hi = int(left_s), int(right_s)
+            if hi < lo or (hi - lo) > 100_000:
+                return None
+            tasks.update(range(lo, hi + 1))
+        else:
+            return None
+    return tasks
+
+
+def _read_train_sacct_lines(run_dir: str, array_job_id: str) -> list[str]:
+    """Query `sacct -j <array_job_id>` when available on PATH, else read host-written `<run_dir>/sacct.txt`."""
+    from .submit import sanitized_subprocess_env
+
+    sacct_bin = shutil.which("sacct")
+    if sacct_bin:
+        try:
+            proc = subprocess.run(
+                [sacct_bin, "-n", "-X", "-P", "-j", array_job_id, "-o", "JobID,State"],
+                capture_output=True,
+                text=True,
+                env=sanitized_subprocess_env(),
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.splitlines()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    sacct_txt = os.path.join(run_dir, "sacct.txt")
+    if os.path.isfile(sacct_txt) and not os.path.islink(sacct_txt):
+        try:
+            with open(sacct_txt, encoding="utf-8", errors="replace") as fh:
+                return fh.read().splitlines()
+        except OSError:
+            return []
+    return []
+
+
+def _inspect_train_array_sacct(
+    run_dir: str,
+    recs: list[dict[str, Any]],
+    *,
+    job_id: str | None = None,
+    segments_planned: int = 1,
+    confirm_queue_on_partial: bool = False,
+) -> tuple[bool, bool, bool]:
+    """Return `(whole_array_terminal, saw_cancelled, saw_non_completed_failure)` for the training Slurm array."""
+    running_recs = [r for r in recs if r.get("status") == "running"]
+    arr_ids: set[str] = set()
+    if job_id and _DIGITS_RE.match(job_id):
+        arr_ids.add(job_id)
+    for r in running_recs:
+        rjid = str(r.get("job_id") or "")
+        if not _DIGITS_RE.match(rjid):
+            return False, False, False
+        arr_ids.add(rjid)
+    if not arr_ids:
+        for r in recs:
+            rjid = str(r.get("job_id") or "")
+            if _DIGITS_RE.match(rjid):
+                arr_ids.add(rjid)
+    if not arr_ids:
+        return False, False, False
+
+    need_count = max(1, int(segments_planned))
+    saw_cancelled = False
+    saw_failure = False
+
+    for arr_jid in sorted(arr_ids):
+        lines = _read_train_sacct_lines(run_dir, arr_jid)
+        if not lines:
+            return False, False, False
+        sacct_tasks: set[int] = set()
+        matched_rows = 0
+        for line in lines:
+            parts = line.strip().split("|")
+            if len(parts) < 2:
+                continue
+            raw_id = parts[0].strip()
+            if not raw_id or "." in raw_id:
+                continue
+            if raw_id != arr_jid and not raw_id.startswith(f"{arr_jid}_"):
+                continue
+            matched_rows += 1
+            st_tok = (parts[1].strip().split() or [""])[0].rstrip("+").upper()
+            if st_tok.startswith("CANCELLED"):
+                saw_cancelled = True
+            elif st_tok in _TRAIN_ARRAY_TERMINAL_STATES:
+                if st_tok != "COMPLETED":
+                    saw_failure = True
+            else:
+                return False, False, False
+
+            if raw_id == arr_jid:
+                sacct_tasks.update(range(1, need_count + 1))
+            else:
+                rest = raw_id[len(arr_jid) + 1 :]
+                if rest.isdigit():
+                    sacct_tasks.add(int(rest))
+                elif rest.startswith("[") and rest.endswith("]"):
+                    expanded = _expand_slurm_array_spec(rest[1:-1])
+                    if expanded is None:
+                        return False, False, False
+                    sacct_tasks.update(expanded)
+                else:
+                    return False, False, False
+
+        if matched_rows == 0:
+            return False, False, False
+
+        for r in running_recs:
+            if str(r.get("job_id") or "") != arr_jid:
+                continue
+            tid_s = str(r.get("task_id") or "").split("_")[0]
+            if not _DIGITS_RE.match(tid_s) or int(tid_s) not in sacct_tasks:
+                return False, False, False
+
+        done_disk = {
+            int(str(r.get("task_id") or "").split("_")[0])
+            for r in recs
+            if str(r.get("job_id") or "") == arr_jid
+            and r.get("status") != "running"
+            and _DIGITS_RE.match(str(r.get("task_id") or "").split("_")[0])
+        }
+        covered = done_disk | sacct_tasks
+        if not set(range(1, need_count + 1)).issubset(covered):
+            if not (confirm_queue_on_partial and _is_train_array_queue_confirmed_empty(run_dir, arr_jid)):
+                return False, False, False
+
+    return True, saw_cancelled, saw_failure
+
+
+def _reconcile_killed_running_segment(
+    recs: list[dict[str, Any]],
+    *,
+    run_dir: str = "",
+    job_id: str | None = None,
+    segments_planned: int = 1,
+) -> str | None:
+    """Return `'cancelled'` / `'interrupted'` when killed `'running'` segments are terminal in `sacct` and no sibling task is queued/running."""
+    if not any(r.get("status") == "running" for r in recs):
+        return None
+    all_term, saw_cancelled, _ = _inspect_train_array_sacct(
+        run_dir,
+        recs,
+        job_id=job_id,
+        segments_planned=segments_planned,
+        confirm_queue_on_partial=True,
+    )
+    if not all_term:
+        return None
+    return "cancelled" if saw_cancelled else "interrupted"
+
+
+def train_status(run_dir: str, *, site_config_path: str | None = None) -> dict[str, Any]:
     from .submit import check_trusted_run_dir
 
-    d = check_trusted_run_dir(run_dir)
+    d = check_trusted_run_dir(run_dir, site_config_path=site_config_path)
     plan = load_plan(d)
     sd = state_dir(d)
     recs = list_segment_records(d)
@@ -1288,20 +1705,48 @@ def train_status(run_dir: str) -> dict[str, Any]:
         if r.get("end_progress"):
             last_progress = r["end_progress"]
             break
+    segs_planned = int(plan["resources"]["segments"])
     state = "prepared"
     if os.path.exists(os.path.join(sd, "COMPLETE")):
         state = "complete"
     elif os.path.exists(os.path.join(sd, "STOP")):
         state = "stopped"
     elif any(r.get("status") == "running" for r in recs):
-        state = "running"
+        state = (
+            _reconcile_killed_running_segment(
+                recs,
+                run_dir=d,
+                job_id=job_id,
+                segments_planned=segs_planned,
+            )
+            or "running"
+        )
     elif recs:
-        state = "between segments"
+        all_term, saw_canc, saw_fail = _inspect_train_array_sacct(
+            d, recs, job_id=job_id, segments_planned=segs_planned
+        )
+        if all_term and saw_canc:
+            state = "cancelled"
+        elif all_term and saw_fail:
+            state = "interrupted"
+        else:
+            state = "between segments"
     elif job_id:
-        state = "submission unconfirmed" if job_id == "pending" else "submitted"
+        if job_id == "pending":
+            state = "submission unconfirmed"
+        else:
+            all_term, saw_canc, saw_fail = _inspect_train_array_sacct(
+                d, recs, job_id=job_id, segments_planned=segs_planned
+            )
+            if all_term and saw_canc:
+                state = "cancelled"
+            elif all_term and saw_fail:
+                state = "interrupted"
+            else:
+                state = "submitted"
     return {
         "run_dir": d, "model": plan["model"], "digest": plan["digest"], "smoke": plan["smoke"], "state": state,
-        "job_id": job_id, "epochs_planned": plan["schedule"]["epochs"], "segments_planned": plan["resources"]["segments"],
+        "job_id": job_id, "epochs_planned": plan["schedule"]["epochs"], "segments_planned": segs_planned,
         "progress": last_progress, "segments": recs,
         "stop_reason": (_read_json(os.path.join(sd, "STOP")) or {}).get("reason"),
         "exports": sorted(n for n in os.listdir(os.path.join(d, "export")) if n.endswith(".tar"))
@@ -1313,8 +1758,7 @@ _LOSS_RE = re.compile(r"loss[A-Za-z0-9_/]*'?\"?\s*[:=]\s*(?:tensor\()?([-+]?(?:[
                       re.IGNORECASE)
 
 
-def _losses_from_log(run_dir: str) -> dict[int, float]:
-    path = os.path.join(run_dir, EXPERIMENT_SUBDIR, "out.log")
+def _losses_from_file(path: str) -> dict[int, float]:
     vals: dict[int, float] = {}
     if not os.path.isfile(path):
         return vals
@@ -1325,6 +1769,35 @@ def _losses_from_log(run_dir: str) -> dict[int, float]:
                 metric = _LOSS_RE.search(line, step.end())
                 vals[int(step.group(1))] = float(metric.group(1)) if metric else float("nan")
     return vals
+
+
+def _losses_from_log(run_dir: str) -> dict[int, float]:
+    return _losses_from_file(os.path.join(run_dir, EXPERIMENT_SUBDIR, "out.log"))
+
+
+def _ranks_reporting_loss(run_dir: str, sd: str, *, max_step: int | None = None) -> int:
+    import math
+
+    seen_ranks: set[int] = set()
+    r0 = _losses_from_log(run_dir)
+    if any(math.isfinite(v) for s, v in r0.items() if max_step is None or 1 <= s <= max_step):
+        seen_ranks.add(0)
+    rl_dir = os.path.join(sd, "rank-losses")
+    if os.path.isdir(rl_dir):
+        for fn in os.listdir(rl_dir):
+            m = re.fullmatch(r"rank(\d+)\.log", fn)
+            if m:
+                vals = _losses_from_file(os.path.join(rl_dir, fn))
+                if any(math.isfinite(v) for s, v in vals.items() if max_step is None or 1 <= s <= max_step):
+                    seen_ranks.add(int(m.group(1)))
+    if os.path.isdir(sd):
+        for fn in os.listdir(sd):
+            m = re.fullmatch(r"rank(\d+)-.*\.log", fn)
+            if m:
+                vals = _losses_from_file(os.path.join(sd, fn))
+                if any(math.isfinite(v) for s, v in vals.items() if max_step is None or 1 <= s <= max_step):
+                    seen_ranks.add(int(m.group(1)))
+    return len(seen_ranks)
 
 
 def smoke_verify(run_dir: str) -> dict[str, Any]:
@@ -1383,11 +1856,15 @@ def smoke_verify(run_dir: str) -> dict[str, Any]:
         s4_error = "no input checkpoint parameters verified at initialization"
     elif not inf.get("ok"):
         s4_error = "inference verification failed (see private smoke-s4.json)"
+    s2_ranks_with_loss = _ranks_reporting_loss(d, sd, max_step=bpe)
+    total_ranks_with_loss = _ranks_reporting_loss(d, sd)
+    ranks_loss_ok = (s2_ranks_with_loss >= need) if plan["backend"] == "geoarches" else (s2_ranks_with_loss >= 1)
     stages = {
         "S2_first_segment": stage(
             bool(s2) and _batches(s2.get("end_progress")) == bpe and len(gpus2) >= need
-            and len(losses) == bpe and all(math.isfinite(x) for x in losses),
+            and len(losses) == bpe and all(math.isfinite(x) for x in losses) and ranks_loss_ok,
             {"updates": _batches((s2 or {}).get("end_progress")), "planned": bpe, "ranks": (s2 or {}).get("ranks"),
+             "ranks_reporting_loss": s2_ranks_with_loss,
              "devices_seen": len(gpus2), "loss_values": len(losses),
              "first_loss": losses[0] if losses and math.isfinite(losses[0]) else None,
              "last_loss": losses[-1] if losses and math.isfinite(losses[-1]) else None,
@@ -1426,6 +1903,7 @@ def smoke_verify(run_dir: str) -> dict[str, Any]:
         "site_profile": plan["resources"]["site"],
         "gpu_model_reported": gpu_model,
         "devices_per_node": need,
+        "ranks_reporting_loss": total_ranks_with_loss,
         "nodes": plan["resources"]["nodes"],
         "model": plan["model"],
         "init": plan["init"]["mode"],
@@ -1448,7 +1926,81 @@ def verify_submit_train(run_dir: str, script_path: str, prefix: str | None = Non
     pfx = prefix or _resolve_submit_prefix(None)
     check_train_job_script(script_path, d, pfx)
     verify_train_files(plan, script_path=script_path, check_data=True, check_checkpoint=True)
+    _backend_python(plan)
+    if plan.get("backend") == "samudra":
+        from .train_backends import samudra as _samudra
+
+        if _samudra.resolve_samudra24_python(plan.get("backend_extra")) is None:
+            raise ConfigError(
+                f"{plan['model']} requires the 2024 training environment (venv-samudra24 or AIMIP_SAMUDRA24_PYTHON); "
+                "run `bash install/train-samudra24.sh --data-dir $AIMIP_DATA`."
+            )
     return plan["digest"]
+
+
+_SBATCH_AMBIGUOUS_TOKENS: tuple[str, ...] = (
+    "socket",
+    "timed out",
+    "timeout",
+    "connection",
+    "reset by peer",
+    "broken pipe",
+    "unable to contact",
+    "slurm_receive_msg",
+    "slurm_send",
+    "transport endpoint",
+    "zero bytes",
+    "communication",
+    "temporarily unavailable",
+    "try again",
+    "eof",
+)
+_SBATCH_DEFINITE_REJECTION_TOKENS: tuple[str, ...] = (
+    "invalid account",
+    "invalid partition",
+    "invalid qos",
+    "invalid feature",
+    "invalid constraint",
+    "invalid generic resource",
+    "invalid gres",
+    "invalid argument",
+    "invalid directive",
+    "invalid time",
+    "invalid node",
+    "invalid memory",
+    "invalid trackable",
+    "invalid tres",
+    "invalid reservation",
+    "unrecognized option",
+    "unknown option",
+    "ambiguous option",
+    "option requires an argument",
+    "requested node configuration is not available",
+    "time limit specification required",
+    "job violates accounting",
+    "qos not permitted",
+    "account not permitted",
+    "group not permitted",
+    "partition not permitted",
+    "access/permission denied",
+    "association",
+    "memory specification",
+    "explicit memory request",
+    "cpu count per node",
+    "processor count",
+    "gres specification",
+    "tres specification",
+)
+
+
+def _is_definite_sbatch_rejection(detail: str) -> bool:
+    """Return True only when *detail* is an unambiguous pre-acceptance validation/policy rejection."""
+    low = (detail or "").strip().lower()
+    if not low:
+        return False
+    if any(tok in low for tok in _SBATCH_AMBIGUOUS_TOKENS):
+        return False
+    return any(tok in low for tok in _SBATCH_DEFINITE_REJECTION_TOKENS)
 
 
 def submit_train(run_dir: str, prefix: str | None = None) -> dict[str, Any]:
@@ -1482,14 +2034,44 @@ def submit_train(run_dir: str, prefix: str | None = None) -> dict[str, Any]:
                 raise ConfigError(f"Cannot copy {SCRIPT_FILE} for verification: {exc.strerror}") from exc
             os.chmod(copy, 0o400)
             digest = verify_submit_train(d, copy, pfx)
+            jobid_path = os.path.join(d, JOBID_FILE)
             write_in_trusted_dir(d, JOBID_FILE, "pending")
-            res = subprocess.run([sbatch, "--parsable", copy], capture_output=True, text=True,
-                                 env=sanitized_subprocess_env(), timeout=120, check=False)
+            try:
+                res = subprocess.run([sbatch, "--parsable", copy], capture_output=True, text=True,
+                                     env=sanitized_subprocess_env(), timeout=120, check=False)
+            except subprocess.TimeoutExpired as exc:
+                raise ExecutionError(
+                    "sbatch timed out after 120s (keeping train-job.id=pending to prevent duplicate submission; "
+                    "check `squeue` / `sacct` before retrying)."
+                ) from exc
+            except OSError as exc:
+                try:
+                    if not os.path.islink(jobid_path):
+                        os.unlink(jobid_path)
+                except OSError:
+                    pass
+                raise ConfigError(f"sbatch failed: {exc}") from exc
             if res.returncode != 0:
-                raise ConfigError(f"sbatch failed: {res.stderr.strip()}")
-            jid = res.stdout.strip().split(";")[0]
+                detail = (res.stderr or res.stdout or "").strip()
+                if 0 < res.returncode < 128 and _is_definite_sbatch_rejection(detail):
+                    try:
+                        if not os.path.islink(jobid_path):
+                            os.unlink(jobid_path)
+                    except OSError:
+                        pass
+                    raise ConfigError(f"sbatch failed: {detail}")
+                shown = detail if detail else f"exit status {res.returncode}"
+                raise ExecutionError(
+                    f"sbatch returned an uncertain transport error or unconfirmed exit ({shown}); "
+                    f"keeping {JOBID_FILE}=pending to prevent duplicate submission "
+                    "(check `squeue` / `sacct` before retrying)."
+                )
+            jid = res.stdout.strip().split(";")[0].strip()
             if not _DIGITS_RE.match(jid):
-                raise ExecutionError(f"sbatch returned a non-numeric job ID: {res.stdout.strip()!r}")
+                raise ExecutionError(
+                    f"sbatch returned a non-numeric job ID ({res.stdout.strip()!r}); "
+                    f"keeping {JOBID_FILE}=pending — check `squeue` / `sacct` before retrying."
+                )
             write_in_trusted_dir(d, JOBID_FILE, jid)
         finally:
             shutil.rmtree(priv, ignore_errors=True)
@@ -1511,6 +2093,9 @@ if __name__ == "__main__":
         plan = load_plan(check_trusted_run_dir(sys.argv[2]))
         if not plan["smoke"]:
             sys.exit("S4 requires a training smoke plan.")
+        masked_cli_env = _plan_gpu_env(plan, os.environ)
+        os.environ.clear()
+        os.environ.update(masked_cli_env)
         if sys.argv[1] == "--smoke-data":
             backend = train_backend(plan["backend"])
             summary = backend.write_synthetic(plan, os.path.join(plan["run_dir"], "smoke-data"))

@@ -293,8 +293,15 @@ def output_grid(family: str) -> tuple[int | None, set[str], int]:
     return None, set(), 1
 
 
-def describe_outputs(resolved: Sequence[dict[str, Any]], *, members: int, grid_cells: int | None,
-                     level_names: set[str] | frozenset[str] = frozenset(), n_levels: int = 1) -> list[str]:
+def describe_outputs(
+    resolved: Sequence[dict[str, Any]],
+    *,
+    members: int,
+    grid_cells: int | None,
+    level_names: set[str] | frozenset[str] = frozenset(),
+    n_levels: int = 1,
+    all_names: Sequence[str] | None = None,
+) -> list[str]:
     """One plan-card line per file, with the number of values and, when known, its size."""
     lines = []
     for item in resolved:
@@ -303,8 +310,9 @@ def describe_outputs(resolved: Sequence[dict[str, Any]], *, members: int, grid_c
         n = item["values_per_member"]
         count = "one value per month" if n is None else f"{n} per member"
         size = ""
-        if n is not None and item["names"] and grid_cells:
-            fields = sum(n_levels if name in level_names else 1 for name in item["names"])
+        eff_names = item["names"] if item["names"] else list(all_names or ())
+        if n is not None and eff_names and grid_cells:
+            fields = sum(n_levels if name in level_names else 1 for name in eff_names)
             nbytes = n * fields * grid_cells * 4 * max(1, members)
             size = f", ~{nbytes / 2**30:.2f} GiB" if nbytes >= 2**30 else f", ~{nbytes / 2**20:.0f} MiB"
         lines.append(f"{item['file']}: {item['description']} of {what}, {span} ({count}{size})")

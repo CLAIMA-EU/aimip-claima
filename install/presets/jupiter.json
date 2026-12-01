@@ -1,0 +1,17 @@
+{
+  "name": "jupiter",
+  "scheduler": "slurm",
+  "sbatch": {
+    "partition": "booster",
+    "account": "CHANGE_ME",
+    "gres": "gpu:1",
+    "cpus_per_task": 72,
+    "mem": "0",
+    "max_time": "12:00:00",
+    "hint": ""
+  },
+  "run_root": "${HOME}/aimip-runs",
+  "extra_ro_binds": [],
+  "gpu_check": "nvidia-smi",
+  "gpu_model": "gh200"
+}

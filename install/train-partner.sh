@@ -72,8 +72,8 @@ mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
 unset AIMIP_REGISTRY AIMIP_TRAIN_SITE_CONFIG
 partition_args=()
 if [[ -n "${AIMIP_PARTNER_PARTITION:-}" ]]; then partition_args=(--partition "$AIMIP_PARTNER_PARTITION"); fi
-bash install/install-native.sh --site "$site" --python "$py" --prefix "$prefix" --run-root "$work/runs" "${partition_args[@]}" \
-  --account "$account" --wheelhouse "$PWD/wheels"
+bash install/install-native.sh --site "$site" --python "$py" --prefix "$prefix" --run-root "$work/runs" --allow-group-parents \
+  "${partition_args[@]}" --account "$account" --wheelhouse "$PWD/wheels"
 # Reuse disk blocks on the same filesystem. Cross-filesystem copies are allowed.
 cp -al data/. "$prefix/data/" 2>/dev/null || cp -a data/. "$prefix/data/"
 cp smoke-registry.json "$prefix/data/registry.json"

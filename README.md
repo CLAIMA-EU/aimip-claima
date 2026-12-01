@@ -56,7 +56,8 @@ aimip summary my-first-year                                                  # g
   checksums of the files used, the seed and the software versions.
 - **Runs it** on Slurm or on the current machine, and summarises the results.
 - **Writes what you ask for:** monthly means by default; for the ACE, DLESyM and ArchesWeather models also daily or
-  6-hourly files of chosen variables and periods (`--output`).
+  6-hourly files of chosen variables and periods (`--output`, which rejects unknown variable names up front with the
+  model name, the variable and `aimip show <model> --variables`).
 - **Trains and fine-tunes models (`aimip train`)** on Slurm GPU clusters with the authors' training code where one is
   published (or LoRA adapters where supported), exports checkpoints for `aimip run --lora`, and records the comparison
   with each published trainer in [docs/training-parity.md](docs/training-parity.md); see
@@ -72,8 +73,10 @@ the published one.
 
 **Where it runs.** On NVIDIA GPUs it has been tested on A100 80 GB (Levante, DKRZ), with the container and with the
 native installation, on 1, 2 and 4 GPUs. Clusters without internet, such as MareNostrum 5, get an offline bundle.
-MareNostrum 5 and JUPITER have presets but have not been run yet. LUMI-G (AMD MI250X) uses a native installation with
-PyTorch for ROCm 6.4. It builds, but has not been run on MI250X yet.
+MareNostrum 5 and JUPITER have presets but have not been run yet (on whole-node sites such as JUPITER, 1-GPU models
+and `--gpus 1..4` runs allocate and bill the whole 4-GPU node while using N of 4 GPUs). LUMI-G (AMD MI250X) uses a
+native installation with PyTorch for ROCm 6.4 (its preset defaults to one GPU device per node via `gpus_per_node`, and
+`--gpus N` at install replaces it); it builds, but has not been run on MI250X yet.
 
 **How to run it.** First, a short test of about 30 minutes on one GPU with synthetic data. It checks training,
 restart, export and inference, and reports the seconds per training step:
@@ -81,7 +84,7 @@ restart, export and inference, and reports the seconds per training step:
 ```bash
 aimip train site init --preset <levante|mn5|lumi|jupiter> --account <your-account>   # once: the Slurm settings
 aimip fetch -m ace2-era5
-aimip train smoke new ace2-era5 --out smoke-ace2                          # add --lora 8 for a LoRA model
+aimip train smoke new ace2-era5 --out smoke-ace2                          # --lora 8 for LoRA; or: archesweather --gpus 2 --out smoke-aw2
 aimip train submit smoke-ace2
 aimip train status smoke-ace2                                             # until both segments have finished
 aimip train smoke verify smoke-ace2                                       # writes smoke-report.json
@@ -92,9 +95,9 @@ Then a real training run on your own data:
 ```bash
 aimip train new ace2-era5 --data <data root>/train --train-start 1990-01-01 --train-stop 1999-12-31 \
     --valid-start 2000-01-01 --valid-stop 2000-12-31 --epochs 4 --lr 1e-5 --gpus 4 --out ft-ace2-era5
-aimip train submit ft-ace2-era5        # one Slurm job array; long runs continue segment by segment
+aimip train submit ft-ace2-era5        # one Slurm job array; an ambiguous sbatch error keeps it pending (check squeue)
 aimip train status ft-ace2-era5
-aimip train export ft-ace2-era5
+aimip train export ft-ace2-era5        # --which best (default): lowest validation metric across segments, else latest
 aimip run -m ace2-era5 --lora <run root>/ft-ace2-era5/export/<file>.tar --start 2001-01-01 --length 1y
 ```
 

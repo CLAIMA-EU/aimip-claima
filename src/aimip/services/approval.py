@@ -94,7 +94,10 @@ def resolve_state_dir(
 
 
 def _open_readonly_verified_private_subdir(
-    base_state: Path, subdir_name: str
+    base_state: Path,
+    subdir_name: str,
+    *,
+    site_config_path: str | None = None,
 ) -> tuple[Path, int] | None:
     """Open an existing `<base_state>/<subdir_name>` read-only (`0700`, caller-owned) without `mkdir`/`chmod`."""
     if base_state.is_symlink():
@@ -127,10 +130,10 @@ def _open_readonly_verified_private_subdir(
         return None
 
     try:
-        check_ancestry(str(sub))
+        check_ancestry(str(sub), site_config_path=site_config_path)
         phys = os.path.realpath(str(sub))
         if phys != str(sub):
-            check_ancestry(phys)
+            check_ancestry(phys, site_config_path=site_config_path)
     except ValidationError as exc:
         raise ApprovalError(f"Untrusted state directory ancestry ({sub}): {exc}") from exc
 
@@ -155,7 +158,12 @@ def _open_readonly_verified_private_subdir(
         raise
 
 
-def _open_verified_private_subdir(base_state: Path, subdir_name: str) -> tuple[Path, int]:
+def _open_verified_private_subdir(
+    base_state: Path,
+    subdir_name: str,
+    *,
+    site_config_path: str | None = None,
+) -> tuple[Path, int]:
     """Create `<base_state>/<subdir_name>` with mode `0700` and return `(path, dir_fd)` after ancestry/mode checks."""
     base_state.mkdir(parents=True, exist_ok=True, mode=0o700)
     if base_state.is_symlink():
@@ -168,10 +176,10 @@ def _open_verified_private_subdir(base_state: Path, subdir_name: str) -> tuple[P
     sub.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     try:
-        check_ancestry(str(sub))
+        check_ancestry(str(sub), site_config_path=site_config_path)
         phys = os.path.realpath(str(sub))
         if phys != str(sub):
-            check_ancestry(phys)
+            check_ancestry(phys, site_config_path=site_config_path)
     except ValidationError as exc:
         raise ApprovalError(f"Untrusted state directory ancestry ({sub}): {exc}") from exc
 
@@ -844,7 +852,11 @@ def record_sealed_prepared(
             site_config_path=site_config_path,
             fallback_run_dir=run_dir,
         )
-        prep_dir, dfd = _open_verified_private_subdir(base, "prepared")
+        prep_dir, dfd = _open_verified_private_subdir(
+            base,
+            "prepared",
+            site_config_path=site_config_path,
+        )
     except OSError as exc:
         raise ApprovalError(
             f"Cannot create private prepared-run seal directory: {exc}",
@@ -886,7 +898,11 @@ def read_sealed_prepared(
         site_config_path=site_config_path,
         fallback_run_dir=run_dir,
     )
-    opened = _open_readonly_verified_private_subdir(base, "prepared")
+    opened = _open_readonly_verified_private_subdir(
+        base,
+        "prepared",
+        site_config_path=site_config_path,
+    )
     if opened is None:
         return None
     _, dfd = opened

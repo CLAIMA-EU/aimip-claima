@@ -35,12 +35,12 @@ aimip train site check     # compares the profile with this machine and image; s
 
 - Presets: `levante`, `jupiter`, `mn5`, `lumi`. Each preset says in its `status` block whether its values were
   checked on the machine. Only `levante` has been. The table in [Sites](#sites) shows what each preset sets.
-- The file is looked up in this order: `--train-site PATH`, the installation directory, your state directory
-  (`<run root>/.aimip-state/`). In a container installation the installation directory is read-only for
-  users, so `init` writes to the state directory. The install owner can place one `train-site.json` in the
-  installation directory for everybody.
-- `--partition`, `--qos` and `--account` override the preset. `--qos none` and `--account none` leave that Slurm
-  line out of the job script.
+- The file is looked up in this order: `--train-site PATH`, `$AIMIP_TRAIN_SITE_CONFIG`, your state directory
+  (`<run root>/.aimip-state/train-site.json`), and the installation directory (`<prefix>/train-site.json`). The
+  install owner can place a default `train-site.json` in the installation directory, and a user's `init` in the
+  state directory overrides it even when `<prefix>` is read-only.
+- `--partition`, `--qos`, `--account` and `--mem-per-gpu` override the preset. `--qos none`, `--account none` and
+  `--mem-per-gpu none` leave that Slurm line out of the job script.
 
 ## 2. A smoke test first
 
@@ -60,10 +60,17 @@ only; the weights it produces mean nothing. The report says which kind of data w
 `smoke-report.json` contains no user name, host name or path, so it can be passed on.
 
 For a model with LoRA support, `aimip train smoke new ace2s --lora 8 --out smoke-lora` runs the same chain with
-LoRA adapters ([LoRA](#lora)). It also checks that the published weights are unchanged in the result.
+LoRA adapters ([LoRA](#lora)). It also checks that the published weights are unchanged in the result. For
+multi-GPU ArchesWeather, pass `--gpus`:
+
+```bash
+aimip train smoke new archesweather --gpus 2 --out smoke-aw2
+```
 
 On a machine where the profile shares nodes (`levante`, `mn5`, `lumi`) the smoke test uses one GPU unless you give
-`--gpus`. Each of the two segments has a time limit of 30 minutes.
+`--gpus` (supported for `fme` models and `archesweather`/`archesweathergen`). On a whole-node profile (`jupiter`),
+multi-GPU `fme` smoke tests default to all 4 GPUs on the allocated node while other backends default to 1 of the 4 GPUs
+(`--gpus 1`..`4` is accepted on multi-GPU backends). Each of the two segments has a time limit of 30 minutes.
 
 ## 3. A training run
 
@@ -85,6 +92,11 @@ aimip train status ft-ace2-era5        # segments, progress, stop reason, export
 aimip train export ft-ace2-era5        # copies the best checkpoint to ft-ace2-era5/export/
 aimip run -m ace2-era5 --lora <run root>/ft-ace2-era5/export/<file>.tar --start 2001-01-01 --length 1y
 ```
+
+If `sbatch` definitely rejects the script (for example a bad account or QoS), `train submit` clears `train-job.id`
+so you can fix the profile and retry; if `sbatch` fails ambiguously (a timeout, dropped connection or signal), it
+keeps `train-job.id` set to `pending` and tells you to check `squeue` and `sacct` before retrying so the array is
+not submitted twice.
 
 `aimip run --lora` takes any checkpoint of the same model, not only LoRA checkpoints; the option keeps its
 name. The manifest of that run records the sha256 of the checkpoint, which ties the output to the training run.
@@ -112,9 +124,9 @@ A checkpoint is a Python pickle and can run code when it is loaded. Use only che
 | `--segment-epochs N` | 1 | epochs per Slurm segment; choose it so that one segment fits `--time` |
 | `--segments K` | enough for all epochs, plus one | size of the job array |
 | `--checkpoint-every N` | 500 | save the restart checkpoint every N batches |
-| `--amp` | off | automatic mixed precision |
+| `--amp` | off | automatic mixed precision (`archesweather` and `archesweathergen` always use the authors' `16-mixed` Lightning setting) |
 | `--seed N` | 0 | random seed |
-| `--gpus N` | 1 | GPUs on the node |
+| `--gpus N` | 1 (`per_node` on exclusive profiles for multi-GPU models) | GPUs used by the trainer on the node (`1..per_node`; exclusive profiles still allocate and bill the whole node) |
 | `--time HH:MM:SS` | profile `max_time` | time limit of one segment |
 | `--num-data-workers N` | 4 | data loader processes |
 
@@ -163,14 +175,17 @@ one task at a time**. Each task is a segment:
 - when all epochs are done, the remaining tasks end within seconds;
 - when a segment fails, the chain stops and `aimip train status` shows the reason.
 
-The array uses at most GPUs × `--time` × segments. That upper bound is on the plan card next to the estimate.
+The array uses at most charged GPUs × `--time` × segments (all node GPUs on whole-node profiles such as `jupiter`).
+That upper bound is on the plan card next to the estimate.
 
 A run directory is submitted once. To train again, make a new directory.
 
 ## Several GPUs
 
-`--gpus N` uses N GPUs of one node. aimip starts one training process per GPU inside one container. Training
-across several nodes is not available yet.
+`--gpus N` uses N GPUs of one node (`fme` starts one training process per GPU; `archesweather` and
+`archesweathergen` start one Lightning coordinator that spawns N DDP workers and divides the global batch across
+GPUs). On whole-node profiles (`jupiter`), 1-GPU models and `--gpus 1..3` runs still allocate and are billed for
+the whole 4-GPU node while using N of 4 GPUs. Training across several nodes is not available yet.
 
 ## The run directory
 
@@ -186,7 +201,9 @@ across several nodes is not available yet.
   smoke-data/, smoke-report.json     smoke tests only
 ```
 
-`aimip train export --which best|latest|best-inference` chooses the checkpoint. An export is named after the
+`aimip train export <dir> --which best|latest|best-inference` chooses the checkpoint (`best` is the default).
+`best` exports the checkpoint with the lowest validation metric recorded across all segments and intra-segment
+validation steps; when a run records no validation metric, `best` follows `latest`. An export is named after the
 model, the plan digest and the choice, and is never replaced by other content.
 
 ## Data
@@ -239,7 +256,7 @@ charges the downloader. For most other models no public training set was found. 
      bash install/train-samudra24.sh --data-dir <prefix>/data
      ```
      (or point `AIMIP_SAMUDRA24_PYTHON` at its `bin/python`). The script checks imports and writes `venv-samudra24-freeze.txt` beside the venv.
-  3. Set `AIMIP_SAMUDRA_DATA_DIR` to a 2024 Zarr directory containing `OM4`, `OM4_means`, `OM4_stds`, `OM4_wetmask`, and `Grid_New.nc` (for smoke tests, `aimip` stages a small synthetic Zarr directory automatically when the pinned code tree is present). Note that `src/train_3D.py:Trainer` checkpoints at epoch boundaries only, so mid-epoch preemption restarts the interrupted epoch from the last completed epoch boundary.
+  3. Pass `--data <dir>` (and optional `--valid-data <dir>`) with your OM4 NetCDF files or a 2024 Zarr directory (`--engine zarr`, containing `OM4`, `OM4_means`, `OM4_stds`, `OM4_wetmask`, and `Grid_New.nc`; `AIMIP_SAMUDRA_DATA_DIR` points `aimip train parity samudra-om4` at that Zarr directory, and smoke tests stage a small synthetic Zarr directory automatically when the pinned code tree is present). Note that `src/train_3D.py:Trainer` checkpoints at epoch boundaries only, so mid-epoch preemption restarts the interrupted epoch from the last completed epoch boundary.
 
 For the `bit-identical` and `within-noise` rows in [Same training as the authors](training-parity.md), training through
 `aimip train` gives the same weight updates as the authors' own training code (see that page for the `failed` and
@@ -257,7 +274,7 @@ listed separately, in [Rows actually run](#rows-actually-run).
 | `levante` | Levante, 4 × A100 80 GB | `gpu` | `--gres=gpu:a100_80:N` | 32, 64 GB | 12 h | yes |
 | `mn5` | MareNostrum 5 ACC, 4 × H100 64 GB | `acc`, `acc_ehpc` | `--gres=gpu:N` | 20, 96 GB | 72 h | no |
 | `lumi` | LUMI-G, 4 × MI250X = 8 GPU devices of 64 GB | `small-g` | `--gpus-per-node=N` | 7, 56 GB | 72 h | no |
-| `jupiter` | JUPITER Booster, 4 × GH200 | `booster` | `--gres=gpu:4`, whole node | 72 | 12 h | no |
+| `jupiter` | JUPITER Booster, 4 × GH200 | `booster` | `--gres=gpu:4`, whole node (`--gpus 1..4`) | 72 | 12 h | no |
 
 - **MareNostrum 5.** The login and compute nodes have no connection to the internet. Everything is carried in:
   the software, the model files and the test data. Your project may use another QoS than `acc_ehpc`
@@ -266,7 +283,9 @@ listed separately, in [Rows actually run](#rows-actually-run).
   training on LUMI-G uses an installation with the AMD (ROCm) build of PyTorch. This is another PyTorch version
   than on the NVIDIA machines, because the newest version has no build for the ROCm versions that the GPU driver
   of LUMI supports. Slurm counts each MI250X card as two GPU devices, and `--gpus` counts devices.
-- **JUPITER.** The preset asks for whole nodes, so `--gpus` must be 4.
+- **JUPITER.** The preset asks Slurm for whole 4-GPU nodes (`--gres=gpu:4`, `--exclusive`), while `--gpus 1..4`
+  chooses how many of those GPUs the trainer uses (single-GPU backends run on the first GPU only; the plan card
+  notes `whole node allocated, N of 4 GPUs used` and charges all 4 node GPUs in the cost estimate and upper bound).
 
 Step-by-step installation and smoke-test instructions for `mn5` and `lumi` are in
 [Training on MareNostrum 5 and LUMI-G](training-partner-test.md).
@@ -290,7 +309,7 @@ reported.
 | Message or symptom | What to do |
 |---|---|
 | `No training site profile found` | `aimip train site init --preset <name> --account <acct>` |
-| `already submitted (… train-job.id exists)` | a run directory is submitted once; make a new one with `aimip train new` |
+| `already submitted (… train-job.id exists)` or `train-job.id exists` | a run directory is submitted once; if the previous `train submit` ended with an ambiguous `sbatch` error (`train-job.id=pending`), check `squeue` and `sacct` first before making a new directory with `aimip train new` |
 | `… is not an aimip training script` or `unexpected … line` | `train.sbatch` was edited; create the run directory again |
 | the data directory is "not found" although it exists | it is outside the directories the container sees; see [Data](#data) |
 | `aimip submit <training dir>` says there is no `job.sbatch` | use `aimip train submit` for training directories |

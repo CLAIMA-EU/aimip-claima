@@ -23,7 +23,7 @@ import tempfile
 from typing import Any
 
 from .errors import ConfigError, ExecutionError, ValidationError
-from .site_config import load_site_config
+from .site_config import expand_run_root_template, load_site_config
 
 _WRAPPER_SAFE_PATH_RE = re.compile(r"\A/[A-Za-z0-9._/+-]*\Z")
 _SBATCH_VAL_RE = re.compile(r"\A[A-Za-z0-9._/:%+-]+\Z")
@@ -72,6 +72,8 @@ ALLOWED_SBATCH_KEYS: frozenset[str] = frozenset(
         "qos",
         "constraint",
         "gres",
+        "gpus-per-node",
+        "gpus",
         "cpus-per-task",
         "mem",
         "time",
@@ -94,6 +96,7 @@ TRUSTED_RUN_FILES: tuple[str, ...] = (
     ".submit.lock",
     "slurm.jobid",
     "sacct.txt",
+    "squeue.txt",
     "local.pid",
     "local-exited.txt",
     "local-run.log",
@@ -139,12 +142,16 @@ def _site_allows_group_parents(site_config_path: str | None = None) -> bool:
         return False
 
 
-def _resolve_active_run_roots(explicit_run_root: str | None = None) -> tuple[str, str]:
+def _resolve_active_run_roots(
+    explicit_run_root: str | None = None,
+    *,
+    site_config_path: str | None = None,
+) -> tuple[str, str]:
     """Return `(logical_run_root, realpath_run_root)` if configured, else `('', '')`."""
     raw = (explicit_run_root or os.environ.get("AIMIP_DEFAULT_OUT_ROOT") or "").strip()
     if not raw:
         try:
-            raw = load_site_config().expand_run_root()
+            raw = expand_run_root_template(load_site_config(site_config_path).run_root) or ""
         except Exception:
             raw = ""
     raw = raw.rstrip("/")
@@ -179,6 +186,7 @@ def _is_setgid_project_ancestor_shape(
     caller_uid: int,
     explicit_run_root: str | None = None,
     require_existing_run_root: bool = True,
+    site_config_path: str | None = None,
 ) -> bool:
     """Return True ONLY when *ancestor* is a `setgid` (`2775`/`2770`, non-world-writable) HPC project root
     strictly above a caller-owned, non-symlink, `go-w` `run_root`, and *target_path* lies at/under `run_root`.
@@ -200,7 +208,9 @@ def _is_setgid_project_ancestor_shape(
     """
     if (ast_mode & stat.S_IWOTH) or not (ast_mode & stat.S_ISGID):
         return False
-    logical_rr, phys_rr = _resolve_active_run_roots(explicit_run_root)
+    logical_rr, phys_rr = _resolve_active_run_roots(
+        explicit_run_root, site_config_path=site_config_path
+    )
     if not logical_rr:
         return False
     if os.path.lexists(logical_rr):
@@ -248,7 +258,39 @@ def _is_allowed_setgid_project_ancestor(
         caller_uid=caller_uid,
         explicit_run_root=explicit_run_root,
         require_existing_run_root=require_existing_run_root,
+        site_config_path=site_config_path,
     )
+
+
+def _is_pytest_setgid_tmp_ancestor(
+    ancestor: str,
+    target_path: str,
+    *,
+    ast_mode: int,
+    caller_uid: int,
+) -> bool:
+    """Allow an ambient HPC `setgid` parent strictly above `install-native.sh`'s `0700` `aimip-pytest.*` root."""
+    raw_root = (os.environ.get("AIMIP_PYTEST_SETGID_TMP_ROOT") or "").strip().rstrip("/")
+    if not raw_root or not os.path.basename(raw_root).startswith("aimip-pytest."):
+        return False
+    if (ast_mode & stat.S_IWOTH) or not (ast_mode & stat.S_ISGID):
+        return False
+    try:
+        rst = os.lstat(raw_root)
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(rst.st_mode)
+        or not stat.S_ISDIR(rst.st_mode)
+        or rst.st_uid != caller_uid
+        or (rst.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+    ):
+        return False
+    phys_root = os.path.realpath(raw_root).rstrip("/")
+    for rr in (raw_root, phys_root):
+        if rr and _is_at_or_under(target_path, rr) and _is_strict_ancestor(ancestor, rr):
+            return True
+    return False
 
 
 def find_group_writable_setgid_ancestors(path: str) -> list[tuple[str, str]]:
@@ -333,6 +375,8 @@ def check_ancestry(
                 f"a parent directory is writable by others without sticky bit ({mode_str}): {cur}"
             )
         if (ast.st_mode & stat.S_IWGRP) and not (ast.st_mode & stat.S_ISVTX):
+            if _is_pytest_setgid_tmp_ancestor(cur, path, ast_mode=ast.st_mode, caller_uid=euid):
+                continue
             shape_ok = _is_setgid_project_ancestor_shape(
                 cur,
                 path,
@@ -340,6 +384,7 @@ def check_ancestry(
                 caller_uid=euid,
                 explicit_run_root=run_root,
                 require_existing_run_root=not allow_missing_parents,
+                site_config_path=site_config_path,
             )
             if not (agp_enabled and shape_ok):
                 mode_str = stat.filemode(ast.st_mode)
@@ -354,7 +399,12 @@ def check_ancestry(
                 )
 
 
-def check_trusted_run_dir(run_dir: str, *, run_root: str | None = None) -> str:
+def check_trusted_run_dir(
+    run_dir: str,
+    *,
+    run_root: str | None = None,
+    site_config_path: str | None = None,
+) -> str:
     """Verify *run_dir* and its control files are caller-owned, non-symlinked, and non-group/world-writable."""
     check_safe_path(run_dir)
     d = run_dir.rstrip("/") or "/"
@@ -398,7 +448,7 @@ def check_trusted_run_dir(run_dir: str, *, run_root: str | None = None) -> str:
                 f"{fpath} is group- or world-writable ({mode_str}) — fix with: chmod go-w {fpath}"
             )
 
-    check_ancestry(d, caller_uid=euid, run_root=run_root)
+    check_ancestry(d, caller_uid=euid, run_root=run_root, site_config_path=site_config_path)
     try:
         phys = os.path.realpath(d)
     except OSError as exc:
@@ -406,15 +456,24 @@ def check_trusted_run_dir(run_dir: str, *, run_root: str | None = None) -> str:
     if not os.path.isdir(phys):
         raise ValidationError(f"cannot resolve {d}")
     if phys != d:
-        check_ancestry(phys, caller_uid=euid, run_root=run_root)
+        check_ancestry(phys, caller_uid=euid, run_root=run_root, site_config_path=site_config_path)
 
     return d
 
 
-def is_trusted_run_dir(run_dir: str) -> bool:
+def is_trusted_run_dir(
+    run_dir: str,
+    *,
+    run_root: str | None = None,
+    site_config_path: str | None = None,
+) -> bool:
     """Return True when *run_dir* passes `check_trusted_run_dir` without raising."""
     try:
-        check_trusted_run_dir(run_dir)
+        check_trusted_run_dir(
+            run_dir,
+            run_root=run_root,
+            site_config_path=site_config_path,
+        )
         return True
     except (ValidationError, ConfigError):
         return False
@@ -829,7 +888,7 @@ def submit_run(
     if not run_dir:
         raise ConfigError("usage: aimip submit <run-dir>")
     check_safe_path(run_dir)
-    d = check_trusted_run_dir(run_dir)
+    d = check_trusted_run_dir(run_dir, site_config_path=site_config_path)
 
     sbatch_src = f"{d}/job.sbatch"
     if os.path.islink(sbatch_src) or not os.path.isfile(sbatch_src):
@@ -845,7 +904,9 @@ def submit_run(
             try:
                 from .status import get_run_status
 
-                st_cur = str(get_run_status(d).get("state") or "").strip()
+                st_cur = str(
+                    get_run_status(d, site_config_path=site_config_path).get("state") or ""
+                ).strip()
                 if st_cur:
                     state_note = f" (state={st_cur})"
             except Exception:

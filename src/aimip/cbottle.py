@@ -611,6 +611,7 @@ def _write_cbottle_monthly_netcdf(
                     complevel=1,
                     shuffle=True,
                     chunksizes=(1, 1, int(lat_arr.size), int(lon_arr.size)),
+                    fill_value=np.float32(np.nan),
                 )
                 for mk, mv in meta.items():
                     setattr(v, mk, mv)
@@ -743,6 +744,7 @@ class _CBottleMonthlyAppender:
                             complevel=1,
                             shuffle=True,
                             chunksizes=(1, 1, int(self.lat_arr.size), int(self.lon_arr.size)),
+                            fill_value=np.float32(np.nan),
                         )
                         for mk, mv in meta.items():
                             setattr(v, mk, mv)
@@ -818,6 +820,10 @@ def run_cbottle(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
         device = "cpu"
     else:
         raise SystemExit(f"Unsupported device {requested_device!r} for cbottle-3d.")
+
+    from .emu_job import _healpix_pad_backend
+
+    hp_backend = _healpix_pad_backend(device)
 
     validated_out = validate_safe_path(out_dir, label="cbottle-3d out_dir")
     ckpt_entries = job.get("expert_checkpoints")
@@ -1094,6 +1100,7 @@ def run_cbottle(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
         "inference_seconds": infer_s,
         "flush_seconds": flush_s,
         "slabs_written": slabs_written,
+        "healpix_pad_backend": hp_backend,
     }
     res_path = os.path.join(validated_out, "emu-result.json")
     tmp_res = f"{res_path}.tmp-{os.getpid()}"

@@ -972,7 +972,10 @@ def prepare_emu_run(
         validated_out = validate_run_path(out_dir, label="--out")
     else:
         validated_out = default_out_dir(
-            model.name, req["start"], extra_entropy=f"{req['steps']}|{req['members']}|{resolved_seed}|{req['scenario']}"
+            model.name,
+            req["start"],
+            extra_entropy=f"{req['steps']}|{req['members']}|{resolved_seed}|{req['scenario']}",
+            site_config=site_config,
         )
     if resolved_playground:
         pg = resolved_playground.rstrip("/")
@@ -1551,6 +1554,8 @@ def prepare_emu_run(
             "cpus_per_task": effective_slurm.cpus_per_task, "mem": effective_slurm.mem,
             **({"qos": effective_slurm.qos} if effective_slurm.qos else {}),
             **({"constraint": effective_slurm.constraint} if effective_slurm.constraint else {}),
+            **({"gpus_per_node": effective_slurm.gpus_per_node} if effective_slurm.gpus_per_node else {}),
+            **({"gpus": effective_slurm.gpus} if effective_slurm.gpus else {}),
             **({"hint": effective_slurm.hint} if effective_slurm.hint != "nomultithread" else {}),
             "time": effective_slurm.time or default_walltime, "unclamped_estimated_time": unclamped,
             "walltime_capped": walltime_capped,

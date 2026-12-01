@@ -103,3 +103,50 @@ def test_month_weights_are_linear_between_month_starts():
     for t in ("1978-09-30T18:00", "1978-12-01T06:00", "1978-12-15T00:00"):
         with pytest.raises(SystemExit, match="does not cover"):
             month_weights(t, starts)
+
+
+def test_dlesym_prescribed_sst_masks_land_cells_in_ocean_summary(tmp_path, allow_tmp_run_root):
+    import netCDF4
+    from aimip.emu_job import MonthlyWriter, PrescribedSST, _check_month, _mask_dlesym_ocean_fields
+    from aimip.status import summarize_run
+
+    sst_nc = tmp_path / "sst_forcing.nc"
+    lat = np.linspace(90.0, -90.0, 721, dtype=np.float64)
+    lon = np.linspace(0.0, 359.75, 1440, dtype=np.float64)
+    land = lat[:, None] >= 30.0
+    sst_raw = np.where(land, np.nan, 300.0).astype(np.float32)
+    with netCDF4.Dataset(sst_nc, "w") as ds:
+        ds.createDimension("time", 2)
+        ds.createDimension("latitude", 721)
+        ds.createDimension("longitude", 1440)
+        ds.createVariable("latitude", "f8", ("latitude",))[:] = lat
+        ds.createVariable("longitude", "f8", ("longitude",))[:] = lon
+        tv = ds.createVariable("time", "f8", ("time",))
+        tv.units, tv.calendar = "days since 1978-10-01 00:00:00", "proleptic_gregorian"
+        tv[:] = [0.0, 31.0]
+        v = ds.createVariable("sea_surface_temperature", "f4", ("time", "latitude", "longitude"))
+        v[0] = sst_raw
+        v[1] = sst_raw
+
+    psst = PrescribedSST(object(), str(sst_nc), "cpu")
+    assert psst.land_mask.shape == (721, 1440) and bool(psst.land_mask[0, 0]) is True
+
+    land_filled = np.where(psst.land_mask, np.float32(260.0), np.float32(300.0))[None, :, :]
+    _check_month(["sst"], land_filled, lat, "1978-10", 0)
+    masked_fields = _mask_dlesym_ocean_fields({"sst": land_filled[0]}, psst.land_mask)
+
+    run_dir = allow_tmp_run_root / "dlesym_ocean_mask"
+    wo = MonthlyWriter(
+        str(run_dir / "ocean" / "monthly_mean_predictions.nc"),
+        ["sst"],
+        lat,
+        lon,
+        1,
+        extra={"sst": {"units": "K"}},
+    )
+    wo.write(0, np.datetime64("1978-10", "M"), masked_fields, 124)
+    wo.close()
+
+    summary = summarize_run(str(run_dir))
+    assert summary["variables"]["ocean.sst"]["series"][0]["ensemble_mean"] == pytest.approx(300.0, abs=1e-4)
+

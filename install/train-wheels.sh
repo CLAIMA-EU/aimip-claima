@@ -18,10 +18,15 @@ cxx=${CXX:-g++}
 command -v "$cxx" >/dev/null 2>&1 || { echo "No C++ compiler ($cxx) on PATH; load a GCC 8+ module (on LUMI for example: module load PrgEnv-gnu)." >&2; exit 2; }
 printf '#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 8\n#error GCC older than 8\n#endif\nint main(){return 0;}\n' | "$cxx" -std=c++17 -x c++ - -o /dev/null 2>/dev/null \
   || { echo "$cxx cannot compile C++17 ($("$cxx" -dumpversion 2>/dev/null)); load a GCC 8+ module (on LUMI for example: module load PrgEnv-gnu) or set CXX." >&2; exit 2; }
-mkdir -p "$out"
+out_trimmed=${out%/}
+out_parent=$(dirname "${out_trimmed:-$out}")
+mkdir -p "$out_parent" "$out"
 # System CPython 3.12 builds (for example Spack) may omit pip while shipping
-# venv/ensurepip. Create the temporary venv once and run all pip calls in it.
-build=$(mktemp -d "${TMPDIR:-/tmp}/aimip-harmonics-XXXXXXXX")
+# venv/ensurepip. Place the temporary venv under $TMPDIR if set, else beside $out on scratch.
+build_base=${TMPDIR:-$out_parent}
+build=$(mktemp -d "${build_base%/}/aimip-harmonics-XXXXXXXX")
+mkdir -p "$build/tmp"
+[ -n "${TMPDIR:-}" ] || export TMPDIR="$build/tmp"
 cleanup() { "$python" -I -c 'import shutil, sys; shutil.rmtree(sys.argv[1])' "$build"; }
 trap cleanup EXIT
 "$python" -m venv "$build/venv"

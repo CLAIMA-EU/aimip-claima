@@ -1461,7 +1461,7 @@ def _find_latest_lightning_ckpt(exp_dir: str) -> str | None:
         return None
     candidates: list[tuple[int, float, str]] = []
     for fname in os.listdir(ckpt_dir):
-        if not fname.endswith(".ckpt"):
+        if not fname.endswith(".ckpt") or fname == "aimip-best.ckpt":
             continue
         full = os.path.join(ckpt_dir, fname)
         if not os.path.isfile(full):
@@ -1628,15 +1628,14 @@ def _stage_warmstart_checkpoint(plan: dict[str, Any], stage_root: str) -> tuple[
     return warmstart_path, receipt
 
 
-def _mirror_lightning_ckpt(
+def _build_arches_payload(
     plan: dict[str, Any],
     lightning_ckpt_path: str,
-    *,
-    ckpt_path: str,
-    best_path: str,
     state_root: str,
-) -> int:
-    """Mirror native Lightning `.ckpt` into `<run>/train/training_checkpoints/{ckpt,best_ckpt}.tar`."""
+    *,
+    val_metric: float | None = None,
+    best_val_metric: float | None = None,
+) -> tuple[dict[str, Any], int]:
     import torch
 
     ck = torch.load(lightning_ckpt_path, map_location="cpu", weights_only=False)
@@ -1661,7 +1660,7 @@ def _mirror_lightning_ckpt(
     if not trainable_keys:
         trainable_keys = sorted(k for k, v in sd.items() if isinstance(v, torch.Tensor))
 
-    payload = {
+    payload: dict[str, Any] = {
         "epoch": int(committed_epoch),
         "num_batches_seen": int(global_step),
         "current_epoch_num_batches_seen": int(cur_epoch_batches),
@@ -1675,8 +1674,47 @@ def _mirror_lightning_ckpt(
         "backend": plan["backend"],
         "plan_digest": plan["digest"],
     }
+    if val_metric is not None:
+        payload["validation_metric"] = float(val_metric)
+    if best_val_metric is not None:
+        payload["best_validation_metric"] = float(best_val_metric)
+    return payload, global_step
+
+
+def _mirror_lightning_ckpt(
+    plan: dict[str, Any],
+    lightning_ckpt_path: str,
+    *,
+    ckpt_path: str,
+    best_path: str,
+    state_root: str,
+    val_metric: float | None = None,
+) -> int:
+    """Mirror native Lightning `.ckpt` into `ckpt.tar` and sync `best_ckpt.tar` to the best validation step (or latest if unvalidated)."""
+    from . import decide_best_checkpoint_write
+
+    payload, global_step = _build_arches_payload(plan, lightning_ckpt_path, state_root)
+    write_best, best_src, last_val, best_val = decide_best_checkpoint_write(
+        state_root,
+        step=global_step,
+        best_path=best_path,
+        latest_ckpt_src=lightning_ckpt_path,
+        val_metric=val_metric,
+    )
+    if last_val is not None:
+        payload["validation_metric"] = last_val
+    if best_val is not None:
+        payload["best_validation_metric"] = best_val
     _atomic_torch_save(payload, ckpt_path)
-    _atomic_torch_save(payload, best_path)
+    if write_best:
+        best_payload = (
+            payload
+            if os.path.abspath(best_src) == os.path.abspath(lightning_ckpt_path)
+            else _build_arches_payload(
+                plan, best_src, state_root, val_metric=best_val, best_val_metric=best_val
+            )[0]
+        )
+        _atomic_torch_save(best_payload, best_path)
     return global_step
 
 
@@ -1797,6 +1835,33 @@ def _run_hydra_child(run_dir: str, segment: int, hydra_overrides: list[str]) -> 
                 if not math.isfinite(loss_val):
                     raise ExecutionError(f"Non-finite training loss at step {cur_step}: {loss_val!r}")
 
+            def on_validation_end(self, trainer: Any, pl_module: Any) -> None:
+                if not getattr(trainer, "is_global_zero", True) or getattr(trainer, "sanity_checking", False):
+                    return
+                cur_step = int(trainer.global_step)
+                if cur_step <= 0:
+                    return
+                metrics = dict(getattr(trainer, "callback_metrics", {}) or {})
+                for mk in ("val_rollout_skill", "val_loss", "val/loss"):
+                    if mk in metrics:
+                        raw = metrics[mk]
+                        val = float(raw.detach().mean().cpu().item() if hasattr(raw, "detach") else raw)
+                        if math.isfinite(val):
+                            from . import (
+                                is_better_validation_metric,
+                                record_validation_metric,
+                                save_lightning_best_snapshot,
+                            )
+
+                            best_native = os.path.join(state_root, "aimip-best.ckpt")
+                            if is_better_validation_metric(state_root, val):
+                                save_lightning_best_snapshot(trainer, pl_module, best_native)
+                            record_validation_metric(
+                                state_root, step=cur_step, value=val, metric_name=mk, ckpt_path=best_native
+                            )
+                            self._last_val_step = cur_step
+                            break
+
             def on_train_end(self, trainer: Any, pl_module: Any) -> None:
                 if not getattr(trainer, "is_global_zero", True):
                     return
@@ -1807,6 +1872,43 @@ def _run_hydra_child(run_dir: str, segment: int, hydra_overrides: list[str]) -> 
                     target = os.path.join(ckpt_dir, f"step-{cur_step:06d}.ckpt")
                     if not os.path.isfile(target):
                         trainer.save_checkpoint(target)
+                    if getattr(self, "_last_val_step", -1) != cur_step:
+                        vdl = getattr(trainer, "val_dataloaders", None)
+                        vds = getattr(vdl, "dataset", None) if vdl is not None else None
+                        if vds is not None and len(vds) > 0:
+                            cpu_rng = torch.get_rng_state()
+                            cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+                            was_training = pl_module.training
+                            try:
+                                torch.manual_seed(int(plan["schedule"]["seed"]) + 9001)
+                                pl_module.eval()
+                                with torch.no_grad():
+                                    vbatch = _to_device(_collate_batch([vds[0]]), pl_module.device)
+                                    use_cond = torch.ones((vbatch["state"].shape[0],), dtype=torch.bool, device=pl_module.device)
+                                    if getattr(pl_module, "use_energy_score", False) and int(getattr(pl_module, "n_energy_score_members", 1)) > 1:
+                                        preds = [pl_module.forward(vbatch, use_condition=use_cond) for _ in range(int(pl_module.n_energy_score_members))]
+                                    else:
+                                        preds = pl_module.forward(vbatch, use_condition=use_cond)
+                                    vloss = float(pl_module.loss(preds, vbatch["next_state"]).detach().mean().cpu().item())
+                                if math.isfinite(vloss):
+                                    from . import (
+                                        is_better_validation_metric,
+                                        record_validation_metric,
+                                        save_lightning_best_snapshot,
+                                    )
+
+                                    best_native = os.path.join(state_root, "aimip-best.ckpt")
+                                    if is_better_validation_metric(state_root, vloss):
+                                        save_lightning_best_snapshot(trainer, pl_module, best_native)
+                                    record_validation_metric(
+                                        state_root, step=cur_step, value=vloss, metric_name="val_loss", ckpt_path=best_native
+                                    )
+                            finally:
+                                if was_training:
+                                    pl_module.train()
+                                torch.set_rng_state(cpu_rng)
+                                if cuda_rng is not None:
+                                    torch.cuda.set_rng_state_all(cuda_rng)
 
             def on_fit_end(self, trainer: Any, pl_module: Any) -> None:
                 if self._log_fh is not None:

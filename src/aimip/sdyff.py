@@ -1597,6 +1597,7 @@ def consolidate_sdyff_daily_to_monthly(
                     complevel=1,
                     shuffle=True,
                     chunksizes=(1, 1, int(lat_vals.size), int(lon_vals.size)),
+                    fill_value=np.float32(np.nan),
                 )
                 for mk, mv in _sdyff_var_meta(out_name).items():
                     if mv:
@@ -1913,6 +1914,8 @@ def run_sdyff(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
         seed=seed,
         out_dir=validated_out,
     )
+    if not bool(job.get("save_prediction", False)) and os.path.isdir(raw_exp_dir) and not os.path.islink(raw_exp_dir):
+        shutil.rmtree(raw_exp_dir, ignore_errors=True)
 
     result = {
         "family": "sdyff",

@@ -253,12 +253,11 @@ def _pick_free_port() -> int:
 _CBOTTLE_STATE_RE = re.compile(r"^training-state-(\d+)\.checkpoint$")
 
 
-def _find_latest_cbottle_checkpoint(exp_dir: str) -> tuple[str | None, int]:
-    """Return `(path, cur_nimg)` for the highest-`cur_nimg` native cBottle checkpoint in *exp_dir*."""
+def _list_cbottle_checkpoints_since(exp_dir: str, min_nimg: int) -> list[tuple[int, str]]:
+    """Return ascending `(cur_nimg, path)` native cBottle checkpoints in *exp_dir* with `cur_nimg > min_nimg`."""
     if not os.path.isdir(exp_dir):
-        return None, 0
-    best_path: str | None = None
-    best_nimg = -1
+        return []
+    found: list[tuple[int, str]] = []
     for fn in os.listdir(exp_dir):
         m = _CBOTTLE_STATE_RE.match(fn)
         if not m:
@@ -267,10 +266,19 @@ def _find_latest_cbottle_checkpoint(exp_dir: str) -> tuple[str | None, int]:
         if not os.path.isfile(fp) or os.path.islink(fp):
             continue
         nimg = int(m.group(1))
-        if nimg > best_nimg:
-            best_nimg = nimg
-            best_path = fp
-    return best_path, max(0, best_nimg)
+        if nimg > int(min_nimg):
+            found.append((nimg, fp))
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def _find_latest_cbottle_checkpoint(exp_dir: str) -> tuple[str | None, int]:
+    """Return `(path, cur_nimg)` for the highest-`cur_nimg` native cBottle checkpoint in *exp_dir*."""
+    found = _list_cbottle_checkpoints_since(exp_dir, -1)
+    if not found:
+        return None, 0
+    nimg, fp = found[-1]
+    return fp, max(0, nimg)
 
 
 def _resolve_cbottle_train_file(plan: dict[str, Any], state_root: str) -> str:
@@ -292,6 +300,27 @@ def _resolve_cbottle_train_file(plan: dict[str, Any], state_root: str) -> str:
         if os.path.isfile(checked) and not os.path.islink(checked):
             return checked
     raise ExecutionError(f"Missing cBottle-3d synthetic training file in {candidates}.")
+
+
+def _resolve_cbottle_valid_file(plan: dict[str, Any], state_root: str) -> str:
+    """Resolve validation `synthetic_cbottle.pt` via `smoke-data.json` or `plan['data']['valid']['path']`."""
+    candidates: list[str] = []
+    smoke_meta_path = os.path.join(state_root, "smoke-data.json")
+    if os.path.isfile(smoke_meta_path):
+        with open(smoke_meta_path, encoding="utf-8") as fh:
+            smoke_meta = json.load(fh)
+        vf = smoke_meta.get("valid_file")
+        if isinstance(vf, str) and vf.strip():
+            candidates.append(vf)
+    valid_path = str(((plan.get("data") or {}).get("valid") or {}).get("path") or "")
+    if valid_path:
+        candidates.append(os.path.join(valid_path, "synthetic_cbottle.pt"))
+        candidates.append(os.path.join(os.path.dirname(valid_path.rstrip("/")), "valid", "synthetic_cbottle.pt"))
+    for cand in candidates:
+        checked = validate_safe_path(cand, label="cbottle synthetic valid file")
+        if os.path.isfile(checked) and not os.path.islink(checked):
+            return checked
+    return _resolve_cbottle_train_file(plan, state_root)
 
 _EXPERT_REL_PATHS: dict[str, str] = {
     "000512000": CBOTTLE_CKPT_512K_REL_PATH,
@@ -1039,17 +1068,16 @@ def _build_synthetic_cbottle_dataset_and_loader(
     return ds, loader
 
 
-def _mirror_cbottle_ckpt(
+def _build_cbottle_payload(
     plan: dict[str, Any],
     native_ckpt_path: str,
     *,
-    ckpt_path: str,
-    best_path: str,
     trainable_keys: list[str],
     epoch_done: int,
     steps_seen: int,
-) -> None:
-    """Mirror native `training-state-*.checkpoint` ZIP into `training_checkpoints/{ckpt,best_ckpt}.tar`."""
+    val_metric: float | None = None,
+    best_val_metric: float | None = None,
+) -> dict[str, Any]:
     import torch
     import cbottle.checkpointing
 
@@ -1065,7 +1093,7 @@ def _mirror_cbottle_ckpt(
 
     extra = plan["backend_extra"]
     trained_tag = str(extra.get("trained_expert") or TRAINED_EXPERT_STEP)
-    payload = {
+    payload: dict[str, Any] = {
         "epoch": int(epoch_done),
         "num_batches_seen": int(steps_seen),
         "current_epoch_num_batches_seen": 0,
@@ -1079,8 +1107,69 @@ def _mirror_cbottle_ckpt(
         "plan_digest": plan["digest"],
         "native_checkpoint": native_ckpt_path,
     }
+    if val_metric is not None:
+        payload["validation_metric"] = float(val_metric)
+    if best_val_metric is not None:
+        payload["best_validation_metric"] = float(best_val_metric)
+    return payload
+
+
+def _mirror_cbottle_ckpt(
+    plan: dict[str, Any],
+    native_ckpt_path: str,
+    *,
+    ckpt_path: str,
+    best_path: str,
+    trainable_keys: list[str],
+    epoch_done: int,
+    steps_seen: int,
+    state_root: str | None = None,
+    val_metric: float | None = None,
+) -> None:
+    """Mirror native `training-state-*.checkpoint` ZIP into `ckpt.tar` and validation-tracked `best_ckpt.tar`."""
+    from . import decide_best_checkpoint_write
+
+    sroot = state_root or os.path.join(plan["run_dir"], "train-state")
+    payload = _build_cbottle_payload(
+        plan,
+        native_ckpt_path,
+        trainable_keys=trainable_keys,
+        epoch_done=epoch_done,
+        steps_seen=steps_seen,
+    )
+    write_best, best_src, last_val, best_val = decide_best_checkpoint_write(
+        sroot,
+        step=int(steps_seen),
+        best_path=best_path,
+        latest_ckpt_src=native_ckpt_path,
+        val_metric=val_metric,
+    )
+    if last_val is not None:
+        payload["validation_metric"] = last_val
+    if best_val is not None:
+        payload["best_validation_metric"] = best_val
     _atomic_torch_save(payload, ckpt_path)
-    _atomic_torch_save(payload, best_path)
+    if write_best:
+        if os.path.abspath(best_src) == os.path.abspath(native_ckpt_path):
+            best_payload = payload
+        else:
+            best_doc_path = os.path.join(sroot, "best-validation.json")
+            best_step = int(steps_seen)
+            if os.path.isfile(best_doc_path):
+                with open(best_doc_path, encoding="utf-8") as fh:
+                    bdoc = json.load(fh)
+                best_step = int(bdoc.get("best_step") or steps_seen)
+            bpe = max(1, int(plan["schedule"].get("batches_per_epoch") or 2))
+            best_payload = _build_cbottle_payload(
+                plan,
+                best_src,
+                trainable_keys=trainable_keys,
+                epoch_done=max(1, best_step // bpe),
+                steps_seen=best_step,
+                val_metric=best_val,
+                best_val_metric=best_val,
+            )
+        _atomic_torch_save(best_payload, best_path)
 
 
 def _run_cbottle_child(run_dir: str, segment: int) -> int:
@@ -1130,6 +1219,7 @@ def _run_cbottle_child(run_dir: str, segment: int) -> int:
         step_state_path = os.path.join(state_root, "cbottle-step-state.json")
 
         syn_path = _resolve_cbottle_train_file(plan, state_root)
+        val_syn_path = _resolve_cbottle_valid_file(plan, state_root)
         with cbottle.checkpointing.Checkpoint(base_ckpt_path, "r") as ckpt_reader:
             pinned_model_cfg = ckpt_reader.read_model_config()
             pinned_batch_info = ckpt_reader.read_batch_info()
@@ -1203,7 +1293,12 @@ def _run_cbottle_child(run_dir: str, segment: int) -> int:
                     pinned_batch_info,
                     batch_size=int(batch_gpu),
                 )
-                return ds, loader, loader
+                _, vloader = _build_synthetic_cbottle_dataset_and_loader(
+                    val_syn_path,
+                    pinned_batch_info,
+                    batch_size=int(batch_gpu),
+                )
+                return ds, loader, vloader
 
             def train_step(self, *, target: Any, timestamp: Any = None, **batch: Any) -> Any:
                 if not obs_state["init_recorded"]:
@@ -1307,6 +1402,70 @@ def _run_cbottle_child(run_dir: str, segment: int) -> int:
                 loop.ema.load_state_dict(loop.net.state_dict(), strict=True)
 
             loop.train()
+            new_ckpts = _list_cbottle_checkpoints_since(exp_dir, prev_nimg)
+            if int(obs_state["steps_seen"]) > int(prior_steps) and new_ckpts:
+                from . import is_better_validation_metric, record_validation_metric
+
+                cpu_rng = torch.get_rng_state()
+                cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+                was_training = loop.net.training
+                try:
+                    _, eval_loader = _build_synthetic_cbottle_dataset_and_loader(
+                        val_syn_path,
+                        pinned_batch_info,
+                        batch_size=int(loop_cfg["batch_gpu"]),
+                    )
+                    raw_vb = next(iter(eval_loader))
+                    vb_dev = {
+                        k: v.to(device=dev) if isinstance(v, torch.Tensor) else v
+                        for k, v in raw_vb.items()
+                    }
+                    best_native = os.path.join(state_root, "aimip-best.checkpoint")
+                    for idx_ck, (ck_nimg, ck_fp) in enumerate(new_ckpts):
+                        if len(new_ckpts) > 1:
+                            with cbottle.checkpointing.Checkpoint(ck_fp, "r") as ck_reader:
+                                with ck_reader.open("net_state.pth", "r") as nfh:
+                                    ck_sd = torch.load(nfh, map_location=dev, weights_only=True)
+                            loop.net.load_state_dict(ck_sd, strict=True)
+                        ck_step = (
+                            int(obs_state["steps_seen"])
+                            if idx_ck == len(new_ckpts) - 1
+                            else max(1, ck_nimg // eff_batch)
+                        )
+                        torch.manual_seed(int(loop_cfg["seed"]) + 9001)
+                        if torch.cuda.is_available():
+                            torch.cuda.manual_seed_all(int(loop_cfg["seed"]) + 9001)
+                        loop.net.eval()
+                        with torch.no_grad():
+                            vloss_total = super(_AimipCBottleTrainingLoop, loop).train_step(**vb_dev)
+                            vtlen = int(vloss_total.shape[2])
+                            vlmean = vloss_total.detach().sum().mul(
+                                float(loop.loss_scaling) / (int(loop.batch_gpu_total) * vtlen)
+                            )
+                            vloss_val = float(vlmean.cpu().item())
+                        if math.isfinite(vloss_val):
+                            if is_better_validation_metric(state_root, vloss_val):
+                                tmp_best = os.path.join(state_root, f".aimip-best.{os.getpid()}.checkpoint")
+                                try:
+                                    shutil.copyfile(ck_fp, tmp_best)
+                                    os.chmod(tmp_best, 0o644)
+                                    os.replace(tmp_best, best_native)
+                                finally:
+                                    if os.path.exists(tmp_best):
+                                        os.unlink(tmp_best)
+                            record_validation_metric(
+                                state_root,
+                                step=ck_step,
+                                value=vloss_val,
+                                metric_name="val_loss",
+                                ckpt_path=best_native,
+                            )
+                finally:
+                    if was_training:
+                        loop.net.train()
+                    torch.set_rng_state(cpu_rng)
+                    if cuda_rng is not None:
+                        torch.cuda.set_rng_state_all(cuda_rng)
             _write_json_atomic(
                 step_state_path,
                 {
@@ -1419,6 +1578,7 @@ def _train_segment(run_dir: str, segment: int) -> int:
         trainable_keys=trainable_keys,
         epoch_done=epochs_done,
         steps_seen=steps_seen,
+        state_root=state_root,
     )
     return 0
 

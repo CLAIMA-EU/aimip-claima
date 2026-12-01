@@ -84,12 +84,12 @@ install/install-container.sh \
 
 | option | what to give |
 |---|---|
-| `--site generic-slurm` | the settings preset. Use `levante` on DKRZ Levante (then `--partition` is not needed), `local` for a machine without a scheduler |
+| `--site generic-slurm` | the settings preset (`levante`, `jupiter`, `mn5`, `lumi`, `generic-slurm`, or `local` for a machine without a scheduler) |
 | `--run-root /big/disk/aimip-runs` | where runs are written (recommended on clusters so runs do not fill `$HOME`) |
 | `--partition gpu` | the Slurm partition with GPUs on your cluster (`sinfo` lists them) |
 | `--account myproject` | the account your GPU hours are charged to, or `none` if your cluster has no accounts |
-| `--gres gpu:1` | optional: how to ask for one GPU, if your cluster needs another form (for example `gpu:a100:1`), or `none` if your partition assigns GPUs automatically |
-| `--mem 64G` | optional: memory per job, or `none` to omit `#SBATCH --mem` on clusters whose GPU partitions allocate memory per GPU automatically |
+| `--gres gpu:1` | optional: how to ask for GPUs (`--gres gpu:a100:1`, `--gpus-per-node N`, or `--gpus N`; `lumi` defaults to `gpus_per_node="1"`, and passing `--gpus N` or `--gres G` replaces it; `none` omits the directive) |
+| `--mem 64G` | optional: memory per job (`0` requests whole-node memory, as on `jupiter`), or `none` to omit `#SBATCH --mem` on clusters whose GPU partitions allocate memory per GPU automatically |
 | `--qos <qos>` / `--constraint <arch>` | optional: default Slurm `--qos` or `--constraint` (`--constraint` takes one feature token, no `&` or `\|`; for a boolean expression such as `a100&80gb`, use `SBATCH_CONSTRAINT`; `--hint none` omits `#SBATCH --hint=nomultithread`) |
 | `--build` | builds the image on this machine (20–40 minutes, no root needed). Leave it out only for a release version: then the installer downloads the ready image `ghcr.io/claima-eu/aimip-claima:<version>` instead |
 
@@ -285,10 +285,12 @@ On clusters where unprivileged Apptainer cannot mount `.sif` squashfs images dir
 export APPTAINER_TMPDIR=/tmp        # or node-local $SLURM_TMPDIR — NEVER Lustre or GPFS
 ```
 
+When `APPTAINER_TMPDIR` is unset and the container must be unpacked or built (`--build`, `--unsquash`, `container-shell`, or per-node training sandboxes), the installer and `aimip` check local temp directories for at least **20.0 GiB** of free space before unpacking and stop at once with the required and available space if none has enough; set `export APPTAINER_TMPDIR=/path/to/dir` (also copied to `SINGULARITY_TMPDIR`) to choose another directory explicitly.
+
 **The image build stops at `mksquashfs`** on a shared login node: too many threads. Run the installer again with
 `AIMIP_BUILD_THREADS=2` in front of it. If the login node disables unprivileged user namespaces / fakeroot for `apptainer build`, build the `.sif` image on a workstation or VM of the same architecture and copy it into `<prefix>/images/aimip-<version>.sif` (or prepare an offline bundle with `aimip bundle`), then run `install-container.sh` without `--build`.
 
-**Clusters with CUDA 12.x drivers.** The default environments install PyTorch `2.14.0+cu130` (requiring an NVIDIA driver supporting CUDA 13.0+). On a cluster whose host driver supports CUDA 12.x only, use native mode with a matching PyTorch wheel index (for example `AIMIP_TORCH_INDEX=https://download.pytorch.org/whl/cu128 install/install-native.sh ...`); note that bit-for-bit agreement is qualified against CUDA 13.0 (`cu130`).
+**Clusters with CUDA 12.x drivers (or CPU-only checks).** The default environments install PyTorch `2.14.0+cu130` (requiring an NVIDIA driver supporting CUDA 13.0+). On a cluster whose host driver supports CUDA 12.x only, use native mode with a matching PyTorch wheel index (for example `AIMIP_TORCH_INDEX=https://download.pytorch.org/whl/cu128 install/install-native.sh ...`); note that bit-for-bit agreement is qualified against CUDA 13.0 (`cu130`). GPU jobs refuse silent CPU fallback when no usable GPU or compatible CUDA driver is visible; for local `fme` checks without a GPU, `FME_FORCE_CPU=1` forces CPU execution unconditionally, while `AIMIP_ALLOW_CPU_FALLBACK=1` uses a healthy GPU when available and falls back to CPU only when no usable GPU or driver is present.
 
 **aarch64 machines (ARM GPU nodes such as GH200) and Blackwell GPUs (B100/B200, RTX 50 series).** There is no published aarch64 image, so the installer builds one (it switches
 to `--build` by itself; about 10 minutes on a GH200 node with a fast local `/tmp`). The image runs only on the
@@ -423,8 +425,8 @@ nothing else, except `~/.aimip/` if you stored credentials for the assistant the
 | option | container | native | meaning |
 |---|---|---|---|
 | `--prefix DIR` | yes | yes | where to install (required) |
-| `--site generic-slurm \| local \| levante` | yes | yes | the settings preset: any Slurm cluster, a machine without a scheduler, or DKRZ Levante |
-| `--partition P`, `--account A\|none`, `--gres G\|none` | yes | yes | Slurm defaults for every run |
+| `--site generic-slurm \| local \| levante \| jupiter \| mn5 \| lumi` | yes | yes | the settings preset (`lumi` defaults to `gpus_per_node="1"`; `jupiter` sets `--mem=0`) |
+| `--partition P`, `--account A\|none`, `--gres G\|none`, `--gpus-per-node N\|none`, `--gpus N\|none` | yes | yes | Slurm defaults for every run (passing `--gpus`, `--gpus-per-node`, or `--gres` replaces the preset's GPU directive) |
 | `--run-root R` | yes | yes | where runs go (default: `$HOME/aimip-runs`, with a warning on Slurm presets — pass a scratch/project path on clusters; on Levante `/scratch/<letter>/<user>/aimip-runs`) |
 | `--allow-group-parents` | yes | yes | allow a `setgid` (`2775`/`2770`) group-writable project parent strictly above your private `--run-root` (default: refused; see [One installation for a whole group](#one-installation-for-a-whole-group)) |
 | `--build` | yes | | build the image here instead of downloading it |

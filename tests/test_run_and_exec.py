@@ -1511,3 +1511,161 @@ def test_pin_cudnn_benchmark_restores_a_prior_true_value_even_after_an_exception
         assert torch.backends.cudnn.benchmark is True
     finally:
         torch.backends.cudnn.benchmark = False
+
+
+def test_exec_fme_rocm_mask_normalization_and_no_silent_cpu_fallback(
+    playground_env: dict[str, Any],
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    torch = pytest.importorskip("torch")
+    from aimip import emu_job
+    from aimip.cli import main
+    from aimip.errors import ConfigError
+    from aimip.runner import exec_fme
+
+    runs_dir: pathlib.Path = playground_env["runs_dir"]
+
+    # 1. DLESyM and GeoArches refuse silent CPU fallback when CUDA is unavailable.
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(SystemExit, match="refusing silent CPU fallback"):
+        emu_job.run_dlesym(str(tmp_path), {"model": "dlesym-v1.1"})
+    with pytest.raises(SystemExit, match="refusing silent CPU fallback"):
+        emu_job.run_geoarches(str(tmp_path), {"model": "archesweather"})
+
+    # 2. `exec_fme` refuses silent CPU fallback when `fme.using_gpu()` / `torch.cuda.is_available()` is False.
+    out_cpu_fail = runs_dir / "fme_no_gpu"
+    assert main(["run", "-m", "ace2-era5", "--start", "1979-01-01T00:00:00", "--steps", "4", "--out", str(out_cpu_fail), "--dry-run"]) == 0
+
+    env_trace = tmp_path / "env_trace.json"
+    fake_pkg = tmp_path / "real_like_fme"
+    (fake_pkg / "fme" / "ace" / "inference").mkdir(parents=True)
+    (fake_pkg / "fme" / "core").mkdir(parents=True)
+    (fake_pkg / "fme" / "core" / "device.py").write_text(
+        "import contextlib, os, torch\n"
+        "_force_cpu = os.environ.get('FME_FORCE_CPU', '0').strip().lower() in ('1', 'true', 'yes')\n"
+        "@contextlib.contextmanager\n"
+        "def force_cpu():\n"
+        "    global _force_cpu\n"
+        "    prev = _force_cpu\n"
+        "    _force_cpu = True\n"
+        "    try:\n"
+        "        yield\n"
+        "    finally:\n"
+        "        _force_cpu = prev\n"
+        "def get_device():\n"
+        "    if _force_cpu:\n"
+        "        return torch.device('cpu')\n"
+        "    return torch.device('cuda' if torch.cuda.is_available() else 'cpu')\n"
+        "def using_gpu() -> bool:\n"
+        "    return get_device().type == 'cuda'\n",
+        encoding="utf-8",
+    )
+    (fake_pkg / "fme" / "core" / "__init__.py").write_text(
+        "def set_seed(s: int) -> None:\n    pass\n",
+        encoding="utf-8",
+    )
+    (fake_pkg / "fme" / "__init__.py").write_text(
+        'from .core.device import using_gpu\n__version__ = "2026.5.1"\n',
+        encoding="utf-8",
+    )
+    (fake_pkg / "fme" / "ace" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_pkg / "fme" / "ace" / "inference" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_pkg / "fme" / "ace" / "inference" / "__main__.py").write_text(
+        f"import json, os, pathlib, fme\npathlib.Path({str(env_trace)!r}).write_text(json.dumps({{"
+        "'ROCR': os.environ.get('ROCR_VISIBLE_DEVICES'), "
+        "'HIP': os.environ.get('HIP_VISIBLE_DEVICES'), "
+        "'CUDA': os.environ.get('CUDA_VISIBLE_DEVICES'), "
+        "'using_gpu': bool(fme.using_gpu())"
+        "}))\n",
+        encoding="utf-8",
+    )
+    for mod_k in [k for k in list(sys.modules) if k == "fme" or k.startswith("fme.")]:
+        monkeypatch.delitem(sys.modules, mod_k, raising=False)
+    monkeypatch.syspath_prepend(str(fake_pkg))
+
+    with pytest.raises(ConfigError, match="refusing silent CPU fallback"):
+        exec_fme(str(out_cpu_fail))
+    assert not env_trace.exists()
+    fail_man = json.loads((out_cpu_fail / "aimip-manifest.json").read_text(encoding="utf-8"))
+    assert fail_man["rc"] == 1
+    assert "refusing silent CPU fallback" in fail_man["error"]
+
+    # 3. Duplicate ROCm physical GCD masks (`ROCR` == `HIP` == `CUDA`) are stripped before `fme` runs and restored after.
+    out_rocm = runs_dir / "fme_rocm_ok"
+    assert main(["run", "-m", "ace2-era5", "--start", "1979-01-01T00:00:00", "--steps", "4", "--out", str(out_rocm), "--dry-run"]) == 0
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "5")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "5")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5")
+
+    res = exec_fme(str(out_rocm))
+    assert res["rc"] == 0
+    observed = json.loads(env_trace.read_text(encoding="utf-8"))
+    assert observed == {"ROCR": "5", "HIP": None, "CUDA": None, "using_gpu": True}
+    assert os.environ.get("HIP_VISIBLE_DEVICES") == "5"
+    assert os.environ.get("CUDA_VISIBLE_DEVICES") == "5"
+
+    # 4. Explicit `FME_FORCE_CPU=1` local CPU choice succeeds even on a GPU host (`using_gpu() == False`),
+    #    records `device == 'cpu'`, while an explicit `device: 'cuda'` manifest still rejects CPU fallback.
+    out_force_cpu = runs_dir / "fme_explicit_cpu"
+    assert main(["run", "-m", "ace2-era5", "--start", "1979-01-01T00:00:00", "--steps", "4", "--out", str(out_force_cpu), "--dry-run"]) == 0
+    for mod_k in [k for k in list(sys.modules) if k == "fme" or k.startswith("fme.")]:
+        monkeypatch.delitem(sys.modules, mod_k, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setenv("FME_FORCE_CPU", "1")
+    res_cpu = exec_fme(str(out_force_cpu))
+    assert res_cpu["rc"] == 0
+    assert json.loads(env_trace.read_text(encoding="utf-8"))["using_gpu"] is False
+    cpu_man = json.loads((out_force_cpu / "aimip-manifest.json").read_text(encoding="utf-8"))
+    assert cpu_man["device"] == "cpu"
+
+    out_explicit_cuda = runs_dir / "fme_explicit_cuda_conflict"
+    assert main(["run", "-m", "ace2-era5", "--start", "1979-01-01T00:00:00", "--steps", "4", "--out", str(out_explicit_cuda), "--dry-run"]) == 0
+    man_cuda = json.loads((out_explicit_cuda / "aimip-manifest.json").read_text(encoding="utf-8"))
+    man_cuda["device"] = "cuda"
+    (out_explicit_cuda / "aimip-manifest.json").write_text(json.dumps(man_cuda), encoding="utf-8")
+    with pytest.raises(ConfigError, match="refusing silent CPU fallback"):
+        exec_fme(str(out_explicit_cuda))
+
+    # 5. `AIMIP_ALLOW_CPU_FALLBACK=1` keeps a healthy GPU allocation on the GPU (`using_gpu() == True`),
+    #    and falls back to CPU only when no GPU is available.
+    monkeypatch.delenv("FME_FORCE_CPU", raising=False)
+    monkeypatch.setenv("AIMIP_ALLOW_CPU_FALLBACK", "1")
+    for mod_k in [k for k in list(sys.modules) if k == "fme" or k.startswith("fme.")]:
+        monkeypatch.delitem(sys.modules, mod_k, raising=False)
+
+    out_fb_gpu = runs_dir / "fme_allow_fb_with_gpu"
+    assert main(["run", "-m", "ace2-era5", "--start", "1979-01-01T00:00:00", "--steps", "4", "--out", str(out_fb_gpu), "--dry-run"]) == 0
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    res_fb_gpu = exec_fme(str(out_fb_gpu))
+    assert res_fb_gpu["rc"] == 0
+    assert json.loads(env_trace.read_text(encoding="utf-8"))["using_gpu"] is True
+    fb_gpu_man = json.loads((out_fb_gpu / "aimip-manifest.json").read_text(encoding="utf-8"))
+    assert fb_gpu_man.get("device") != "cpu"
+
+    out_fb_cpu = runs_dir / "fme_allow_fb_no_gpu"
+    assert main(["run", "-m", "ace2-era5", "--start", "1979-01-01T00:00:00", "--steps", "4", "--out", str(out_fb_cpu), "--dry-run"]) == 0
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    res_fb_cpu = exec_fme(str(out_fb_cpu))
+    assert res_fb_cpu["rc"] == 0
+    assert json.loads(env_trace.read_text(encoding="utf-8"))["using_gpu"] is False
+    fb_cpu_man = json.loads((out_fb_cpu / "aimip-manifest.json").read_text(encoding="utf-8"))
+    assert fb_cpu_man["device"] == "cpu"
+
+    # 6. With `AIMIP_ALLOW_CPU_FALLBACK=1` and unspecified device, a rejected CUDA driver keeps CPU selected
+    #    even when both `torch.cuda.is_available()` and `fme.using_gpu()` report True.
+    import aimip.runner as runner_mod
+
+    out_fb_drv = runs_dir / "fme_allow_fb_bad_driver"
+    assert main(["run", "-m", "ace2-era5", "--start", "1979-01-01T00:00:00", "--steps", "4", "--out", str(out_fb_drv), "--dry-run"]) == 0
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(runner_mod, "_default_torch_cuda_version", lambda: "12.8")
+    monkeypatch.setattr(runner_mod, "_query_host_driver_cuda_version", lambda: (12, 2))
+    res_fb_drv = exec_fme(str(out_fb_drv))
+    assert res_fb_drv["rc"] == 0
+    assert json.loads(env_trace.read_text(encoding="utf-8"))["using_gpu"] is False
+    fb_drv_man = json.loads((out_fb_drv / "aimip-manifest.json").read_text(encoding="utf-8"))
+    assert fb_drv_man["device"] == "cpu"

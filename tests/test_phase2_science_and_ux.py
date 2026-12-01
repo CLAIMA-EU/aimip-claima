@@ -117,7 +117,7 @@ def test_logs_follow_keeps_printing_after_max_bytes(tmp_path: Path, monkeypatch:
     err_log = run / "slurm-1.err"
     err_log.write_text("warn-0\n", encoding="utf-8")
     monkeypatch.setattr(core, "resolve_run_target", lambda r, **k: (str(run), "r"))
-    monkeypatch.setattr(core, "check_trusted_run_dir", lambda d: d)
+    monkeypatch.setattr(core, "check_trusted_run_dir", lambda d, **_kw: d)
     states = iter(["running", "running", "completed"])
     monkeypatch.setattr(core, "status", lambda r, **k: {"state": next(states)})
     seen: list[str] = []
@@ -372,7 +372,7 @@ def test_stderr_hints_watch_exit_codes_dead_local_pid_and_truthful_cancel(
         services.cancel("dead-local")
 
     # Force non-terminal (and whitespace-only) status via monkeypatch to verify no IndexError and ProcessLookupError raises ExecutionError
-    monkeypatch.setattr("aimip.services.core.get_run_status", lambda _d: {"state": "   ", "local_pid": 99999999})
+    monkeypatch.setattr("aimip.services.core.get_run_status", lambda _d, **_kw: {"state": "   ", "local_pid": 99999999})
     with pytest.raises(ExecutionError, match="not found"):
         services.cancel("dead-local")
 
@@ -514,3 +514,76 @@ def test_doctor_never_crashes_on_filesystem_oserror_107_and_continues_other_chec
     assert by_name["data_root"]["fix_hint"] and "mount" in by_name["data_root"]["fix_hint"].lower()
     assert by_name["permissions"]["ok"] is True
     assert by_name["image_version"]["ok"] is True
+
+
+def test_doctor_and_runner_rocminfo_require_gpu_agent(
+    tmp_path: Path, allow_tmp_run_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """rocminfo with 'ROCk module is NOT loaded' or CPU-only agents is not reported as a GPU; GPU agent extracts MI250X."""
+    from aimip.runner import _probe_local_gpu_name
+    from aimip.site_config import SiteConfig
+
+    fbin = tmp_path / "rocm_bin"
+    fbin.mkdir()
+    rocminfo = fbin / "rocminfo"
+    monkeypatch.setenv("PATH", f"{fbin}:/usr/bin:/bin")
+    data_dir = tmp_path / "rocm_data"
+    data_dir.mkdir()
+    monkeypatch.setenv("AIMIP_DATA", str(data_dir))
+    monkeypatch.setenv("AIMIP_IMAGE_SHA", "native")
+
+    site_local = tmp_path / "rocm_local.json"
+    site_local.write_text(
+        json.dumps(
+            {
+                "name": "rocm-local",
+                "scheduler": "none",
+                "runtime": "native",
+                "sbatch": {},
+                "run_root": str(allow_tmp_run_root / "rocm_runs"),
+                "gpu_check": "rocminfo",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rocminfo.write_text(
+        "#!/bin/sh\n"
+        "printf 'ROCk module is NOT loaded, possibly no GPU devices\\n'\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    rocminfo.chmod(0o755)
+    rep_bad = services.doctor(site_config_path=str(site_local))
+    gpu_chk_bad = next(c for c in rep_bad["checks"] if c["name"] == "gpu")
+    assert gpu_chk_bad["ok"] is False
+    assert _probe_local_gpu_name(SiteConfig.from_dict(json.loads(site_local.read_text(encoding="utf-8")))) is None
+
+    rocminfo.write_text(
+        "#!/bin/sh\n"
+        "cat <<'EOF'\n"
+        "ROCk module is loaded\n"
+        "*******\n"
+        "Agent 1\n"
+        "*******\n"
+        "  Name:                    AMD EPYC 7A53 64-Core Processor\n"
+        "  Marketing Name:          AMD EPYC 7A53 64-Core Processor\n"
+        "  Device Type:             CPU\n"
+        "*******\n"
+        "Agent 2\n"
+        "*******\n"
+        "  Name:                    gfx90a\n"
+        "  Marketing Name:          AMD Instinct MI250X\n"
+        "  Device Type:             GPU\n"
+        "EOF\n",
+        encoding="utf-8",
+    )
+    rep_ok = services.doctor(site_config_path=str(site_local))
+    gpu_chk_ok = next(c for c in rep_ok["checks"] if c["name"] == "gpu")
+    assert gpu_chk_ok["ok"] is True
+    assert "AMD Instinct MI250X (gfx90a)" in gpu_chk_ok["detail"]
+    assert (
+        _probe_local_gpu_name(SiteConfig.from_dict(json.loads(site_local.read_text(encoding="utf-8"))))
+        == "AMD Instinct MI250X (gfx90a)"
+    )
+

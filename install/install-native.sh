@@ -1,7 +1,7 @@
 #!/bin/bash
 # aimip-claima native installer (no container). Creates virtual environments, writes the site profile and the `aimip` command.
-#   ./install/install-native.sh --prefix DIR [--site levante|generic-slurm|local|mn5|lumi] [--torch cuda|rocm]
-#       [--partition P] [--account A|none] [--gres G|none] [--mem M|none] [--qos Q] [--constraint C] [--hint nomultithread|none] [--run-root R] [--ro-bind DIR] [--allow-group-parents]
+#   ./install/install-native.sh --prefix DIR [--site levante|jupiter|generic-slurm|local|mn5|lumi] [--torch cuda|rocm]
+#       [--partition P] [--account A|none] [--gres G|none] [--gpus-per-node N|none] [--gpus N|none] [--mem M|none] [--qos Q] [--constraint C] [--hint nomultithread|none] [--run-root R] [--ro-bind DIR] [--allow-group-parents]
 #       [--with-emu] [--with-camulator] [--with-sdyff] [--python python3.12] [--reconfigure] [--dry-run] [--wheelhouse DIR]
 # Afterwards:  export PATH="DIR/bin:$PATH" && aimip doctor
 set -u
@@ -9,7 +9,7 @@ umask 022
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 VERSION=$(tr -d '[:space:]' < "$REPO/container/VERSION")
-PREFIX=""; SITE=generic-slurm; USER_SET_SITE=0; PART=""; ACC=""; GRES=""; MEM=""; QOS=""; CONS=""; HINT=""; RUNROOT=""; ALLOW_GP=0; RO_BINDS=()
+PREFIX=""; SITE=generic-slurm; USER_SET_SITE=0; PART=""; ACC=""; GRES=""; GPUS_PER_NODE=""; GPUS_TOT=""; MEM=""; QOS=""; CONS=""; HINT=""; RUNROOT=""; ALLOW_GP=0; RO_BINDS=()
 WITH_EMU=0; WITH_CAMULATOR=0; WITH_SDYFF=0; PY_REQ=""; RECONFIGURE=0; DRY_RUN=0; TORCH_BACKEND=""; WHEELHOUSE=""
 die() { echo "install-native: $*" >&2; exit 2; }
 need_val() { [ "$1" -ge 2 ] && [ -n "${2:-}" ] || die "option $3 requires a value"; }
@@ -22,6 +22,8 @@ while [ $# -gt 0 ]; do
     --partition) need_val $# "${2:-}" "$1"; PART=$2; shift 2;;
     --account) need_val $# "${2:-}" "$1"; ACC=$2; shift 2;;
     --gres) need_val $# "${2:-}" "$1"; GRES=$2; shift 2;;
+    --gpus-per-node) need_val $# "${2:-}" "$1"; GPUS_PER_NODE=$2; shift 2;;
+    --gpus) need_val $# "${2:-}" "$1"; GPUS_TOT=$2; shift 2;;
     --mem) need_val $# "${2:-}" "$1"; MEM=$2; shift 2;;
     --qos) need_val $# "${2:-}" "$1"; QOS=$2; shift 2;;
     --constraint) need_val $# "${2:-}" "$1"; CONS=$2; shift 2;;
@@ -167,19 +169,34 @@ if [ "$RECONFIGURE" = 1 ] && [ -f "$PREFIX/site.json" ] && { [ "$USER_SET_SITE" 
   SITE_BASE="$PREFIX/site.json"
   PRESERVE_AGP=1
 fi
-"$PY_BIN" - "$SITE_BASE" "$PREFIX/site.json" "$PART" "$ACC" "$GRES" "$MEM" "$QOS" "$CONS" "$HINT" "$RUNROOT" "$ALLOW_GP" "$PRESERVE_AGP" ${RO_BINDS[@]+"${RO_BINDS[@]}"} <<'PY' || die "site.json failed"
+"$PY_BIN" - "$SITE_BASE" "$PREFIX/site.json" "$PART" "$ACC" "$GRES" "$GPUS_PER_NODE" "$GPUS_TOT" "$MEM" "$QOS" "$CONS" "$HINT" "$RUNROOT" "$ALLOW_GP" "$PRESERVE_AGP" ${RO_BINDS[@]+"${RO_BINDS[@]}"} <<'PY' || die "site.json failed"
 import json, re, sys
-p = json.load(open(sys.argv[1])); part, acc, gres, mem, qos, cons, hint, rr, agp, preserve_agp = sys.argv[3:13]; ro_binds = sys.argv[13:]
-tok_re = re.compile(r"^[A-Za-z0-9_.+:-]+$"); mem_re = re.compile(r"^[1-9]\d{0,7}[KMGTP]?$"); safe_re = re.compile(r"^/[A-Za-z0-9._/+-]+$")
+p = json.load(open(sys.argv[1])); part, acc, gres, gpn, gtot, mem, qos, cons, hint, rr, agp, preserve_agp = sys.argv[3:15]; ro_binds = sys.argv[15:]
+tok_re = re.compile(r"^[A-Za-z0-9_.+:-]+$"); mem_re = re.compile(r"^(?:0|[1-9]\d{0,7}[KMGTP]?)$"); safe_re = re.compile(r"^/[A-Za-z0-9._/+-]+$")
 sb = p.setdefault("sbatch", {})
 if part: sb["partition"] = part
 if acc.lower() == "none": sb["account"] = ""
 elif acc: sb["account"] = acc
 if gres.lower() == "none": sb["gres"] = ""
-elif gres: sb["gres"] = gres
+elif gres:
+    sb["gres"] = gres
+    if not gpn: sb.pop("gpus_per_node", None)
+    if not gtot: sb.pop("gpus", None)
+if gpn.lower() == "none": sb.pop("gpus_per_node", None)
+elif gpn:
+    if not tok_re.match(gpn): sys.exit(f"invalid --gpus-per-node {gpn!r}")
+    sb["gpus_per_node"] = gpn
+    if not gres: sb["gres"] = ""
+    if not gtot: sb.pop("gpus", None)
+if gtot.lower() == "none": sb.pop("gpus", None)
+elif gtot:
+    if not tok_re.match(gtot): sys.exit(f"invalid --gpus {gtot!r}")
+    sb["gpus"] = gtot
+    if not gres: sb["gres"] = ""
+    if not gpn: sb.pop("gpus_per_node", None)
 if mem.lower() == "none": sb["mem"] = ""
 elif mem:
-    if not mem_re.match(mem): sys.exit(f"invalid --mem {mem!r}: expected e.g. 64G, 65536M, or none")
+    if not mem_re.match(mem): sys.exit(f"invalid --mem {mem!r}: expected e.g. 64G, 65536M, 0, or none")
     sb["mem"] = mem
 if qos.lower() == "none": sb.pop("qos", None)
 elif qos:
@@ -283,7 +300,9 @@ export AIMIP_EXTRA_RO_BINDS="$EXTRA_RO"
 export AIMIP_DATA_MODE="$DATA_MODE"
 export AIMIP_CHAT_LOG_DIR="${AIMIP_CHAT_LOG_DIR:-$RUN_ROOT/chat-logs}"
 export AIMIP_IMAGE_SHA="native"
-export AIMIP_FME_2026_10_OVERLAY="$PREFIX/overlay-fme-2026.10.0"
+if [ -z "${AIMIP_FME_2026_10_OVERLAY:-}" ] && [ -d "$PREFIX/overlay-fme-2026.10.0" ]; then
+  export AIMIP_FME_2026_10_OVERLAY="$PREFIX/overlay-fme-2026.10.0"
+fi
 if [ -z "${AIMIP_EMU_PYTHON:-}" ] && [ -x "$PREFIX/venv-emu/bin/python" ]; then
   export AIMIP_EMU_PYTHON="$PREFIX/venv-emu/bin/python"
 fi
@@ -649,18 +668,22 @@ expand_run_root() {  # expand_run_root <template>; same substitutions as contain
 }
 SELFTEST_RUN_ROOT=$(expand_run_root "$RROOT")
 PTDIR=""
+PTEST_ALLOW_GP=0
 for c in "$PREFIX/build" "$SELFTEST_RUN_ROOT" "${TMPDIR:-}" /tmp; do
   [ -n "$c" ] && [ -d "$c" ] && selftest_dir_ok "$c" strict && { PTDIR=$(cd "$c" && pwd -P); break; }
 done
 if [ -z "$PTDIR" ] && [ "$ALLOW_GP" = 1 ]; then
   for c in "$PREFIX/build" "$SELFTEST_RUN_ROOT" "${TMPDIR:-}"; do
-    [ -n "$c" ] && [ -d "$c" ] && selftest_dir_ok "$c" setgid && { PTDIR=$(cd "$c" && pwd -P); break; }
+    [ -n "$c" ] && [ -d "$c" ] && selftest_dir_ok "$c" setgid && { PTDIR=$(cd "$c" && pwd -P); PTEST_ALLOW_GP=1; break; }
   done
 fi
 [ -n "$PTDIR" ] || die "no safe directory for self-test pytest: $PREFIX/build, $SELFTEST_RUN_ROOT, \$TMPDIR and /tmp each have a group- or world-writable parent, characters the gate refuses, or forbid execution; rerun with TMPDIR=<a directory of your own> (or pass --allow-group-parents if using a trusted setgid project directory)"
 PYTEST_TMP=$(mktemp -d "$PTDIR/aimip-pytest.XXXXXX") || die "cannot create temporary pytest directory"
+chmod a-s,u=rwx,go= "$PYTEST_TMP" 2>/dev/null || true
 trap 'rm -rf "$PYTEST_TMP"' EXIT
-( cd "$REPO" && umask 022 && TMPDIR="$PTDIR" HF_HUB_OFFLINE=1 "$PREFIX/venv/bin/python" -B -m pytest -q -p no:cacheprovider --basetemp="$PYTEST_TMP/run" tests ) || die "pytest failed"
+PTEST_ENV=(TMPDIR="$PYTEST_TMP" HF_HUB_OFFLINE=1)
+[ "$PTEST_ALLOW_GP" = 1 ] && PTEST_ENV+=(AIMIP_PYTEST_SETGID_TMP_ROOT="$PYTEST_TMP")
+( cd "$REPO" && umask 022 && env "${PTEST_ENV[@]}" "$PREFIX/venv/bin/python" -B -m pytest -q -p no:cacheprovider --basetemp="$PYTEST_TMP/run" tests ) || die "pytest failed"
 rm -rf "$PYTEST_TMP"; trap - EXIT
 
 write_launcher_and_version

@@ -48,7 +48,10 @@ for each one and pass them all as a comma-separated list to `aimip bundle -m ace
 
 **On a MareNostrum 5 login node:**
 
-Load Apptainer or Singularity if your environment provides it through `module`, point `APPTAINER_TMPDIR` at a local disk,
+Load Apptainer or Singularity if your environment provides it through `module`, point `APPTAINER_TMPDIR` at a local disk
+with at least **20.0 GiB** free (when `APPTAINER_TMPDIR` is unset and the image must be unpacked, the installer and
+`aimip` check local temp space and stop before unpacking if less than 20.0 GiB is available; set
+`export APPTAINER_TMPDIR=/path/to/local-scratch` to use another local directory),
 and run the container installer **without** `--build` so it reuses the bundled image without network access:
 
 ```bash
@@ -103,7 +106,9 @@ project directory with Miniforge or `uv python install 3.12`) and a C++ compiler
 `torch-harmonics` build (the default is GCC 7.5; for example `module load PrgEnv-gnu`). The wheel build stops at once
 with a message if the compiler is too old. If `python3.12` is not the first Python 3.12 on your `PATH`, pass
 `--python /path/to/python3.12` to `install/install-native.sh`. `aimip fetch -m ace2-era5` downloads and checksum-verifies the `ace2-era5` files on the
-login node so compute jobs need no internet access.
+login node so compute jobs need no internet access. The `lumi` preset sets `gpus_per_node="1"` (no `--gres`) by
+default in `site.json`; passing `--gpus N` (or `--gres G` / `--gpus-per-node N`) at install replaces that default
+rather than keeping both Slurm GPU lines.
 
 ## 2. Write and check the training site profile
 
@@ -118,8 +123,8 @@ aimip train site check
 ```
 
 The `mn5` preset sets `--partition=acc` and `--qos=acc_ehpc`. If your project uses another QoS (`bsc_queues` lists the
-queues open to your account, such as `acc_debug` or `acc_bsces`), pass `--qos <your-qos>` (and `--overwrite` if
-`train-site.json` already exists):
+queues open to your account, such as `acc_debug` or `acc_bsces`), pass `--qos <your-qos>` (add `--mem-per-gpu none` if
+that QoS rejects explicit `#SBATCH --mem=` lines, and `--overwrite` if `train-site.json` already exists):
 
 ```bash
 aimip train site init --preset mn5 --account <project> --qos <your-qos> --overwrite
@@ -165,6 +170,13 @@ aimip train status smoke-lora
 aimip train smoke verify smoke-lora
 ```
 
+On MareNostrum 5 (when `archesweather` is included in the bundle), you can also smoke-test multi-GPU ArchesWeather
+with `aimip train smoke new archesweather --gpus 2 --out smoke-aw2`. If `aimip train submit` hits an ambiguous
+`sbatch` timeout or transport failure, it keeps `train-job.id` set to `pending` and asks you to check `squeue` /
+`sacct` before retrying; definite Slurm rejections clear `train-job.id` so you can fix the profile and re-submit.
+After training, `aimip train export <dir>` defaults to `--which best` (lowest validation metric across segments, or
+`latest` when a run records no validation metric).
+
 ### What the smoke test costs
 
 | | MareNostrum 5 ACC | LUMI-G |
@@ -209,8 +221,8 @@ MareNostrum 5:
 - **GPU driver.** The container image ships PyTorch 2.14.0 built for CUDA 13.0, which requires an NVIDIA driver of
   version **580 or newer** on the GPU nodes (`nvidia-smi` shows the version). With an older driver, the first segment
   stops with a clear driver-version message.
-- **Memory request.** `train.sbatch` requests `#SBATCH --mem=96G` per GPU. If Slurm on your MareNostrum 5 partition
-  rejects explicit `--mem` requests, `sbatch` will refuse the job.
+- **Memory request.** `train.sbatch` requests `#SBATCH --mem=96G` per GPU by default. If Slurm on your MareNostrum 5
+  partition or QoS rejects explicit `--mem` requests, re-run `aimip train site init --preset mn5 --account <project> --mem-per-gpu none --overwrite` to omit `#SBATCH --mem=`.
 
 LUMI-G:
 

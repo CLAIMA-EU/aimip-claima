@@ -578,3 +578,23 @@ def test_per_test_allowed_roots_isolate_outside_paths_even_under_scratch_basetem
         validate_run_path(str(outside_dir / "exp_bad"))
     with pytest.raises(ValidationError, match="will not be visible"):
         validate_visible_input_path(str(outside_file), label="--ic")
+
+
+def test_validate_slurm_mem_accepts_literal_zero_and_rejects_malformed_zero(
+    allow_tmp_run_root: pathlib.Path,
+) -> None:
+    from aimip.runner import SlurmOptions, render_sbatch_script
+
+    assert validate_slurm_mem("0") == "0"
+    for bad in ("00", "0G", "-1G"):
+        with pytest.raises(ValidationError):
+            validate_slurm_mem(bad)
+    script = render_sbatch_script(
+        model_name="ace2-era5",
+        out_dir=str(allow_tmp_run_root / "aimip-mem0-test"),
+        playground_dir="/opt/aimip",
+        slurm_opts=SlurmOptions(partition="booster", account="proj", gres="gpu:1", mem="0"),
+        default_walltime="01:00:00",
+    )
+    assert "#SBATCH --mem=0\n" in script
+

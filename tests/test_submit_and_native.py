@@ -558,7 +558,7 @@ def test_install_native_dry_run_launcher_env_and_emu_discovery(
     assert exported1["AIMIP_SITE_CONFIG"] == str(prefix / "site.json")
     assert exported1["AIMIP_DEFAULT_OUT_ROOT"] == str(runs_root)
     assert exported1["AIMIP_SCHEDULER"] == "slurm"
-    assert exported1["AIMIP_FME_2026_10_OVERLAY"] == str(prefix / "overlay-fme-2026.10.0")
+    assert exported1["AIMIP_FME_2026_10_OVERLAY"] is None
     assert exported1["AIMIP_EMU_PYTHON"] is None
     assert exported1["AIMIP_CAMULATOR_PYTHON"] is None
     assert exported1["AIMIP_SDYFF_PYTHON"] is None
@@ -567,7 +567,8 @@ def test_install_native_dry_run_launcher_env_and_emu_discovery(
     assert exported1["PYTHONNOUSERSITE"] == "1"
     assert exported1["GEMINI_API_KEY"] is None
 
-    # Create venv-emu, venv-camulator, venv-sdyff -> launcher exports all three and `chat` forwards GEMINI_API_KEY.
+    # Create overlay-fme-2026.10.0, venv-emu, venv-camulator, venv-sdyff -> launcher exports all and `chat` forwards GEMINI_API_KEY.
+    (prefix / "overlay-fme-2026.10.0").mkdir(parents=True, exist_ok=True)
     emu_py = prefix / "venv-emu" / "bin" / "python"
     cam_py = prefix / "venv-camulator" / "bin" / "python"
     sdyff_py = prefix / "venv-sdyff" / "bin" / "python"
@@ -585,6 +586,7 @@ def test_install_native_dry_run_launcher_env_and_emu_discovery(
     )
     assert r2.returncode == 0, r2.stderr
     exported2 = json.loads(env_dump.read_text(encoding="utf-8"))
+    assert exported2["AIMIP_FME_2026_10_OVERLAY"] == str(prefix / "overlay-fme-2026.10.0")
     assert exported2["AIMIP_EMU_PYTHON"] == str(emu_py)
     assert exported2["AIMIP_CAMULATOR_PYTHON"] == str(cam_py)
     assert exported2["AIMIP_SDYFF_PYTHON"] == str(sdyff_py)
@@ -716,7 +718,7 @@ def test_installers_honour_gres_none_and_account_none_through_sbatch_rendering(
     )
     fake_docker.chmod(0o755)
     fake_uname = fakebin / "uname"
-    fake_uname.write_text("#!/bin/sh\necho x86_64\n", encoding="utf-8")
+    fake_uname.write_text("#!/bin/sh\ncase \"${1:-}\" in -s) echo Linux;; *) echo x86_64;; esac\n", encoding="utf-8")
     fake_uname.chmod(0o755)
 
     cnt_prefix = safe_gate_root / "cnt_gres_none"
@@ -763,6 +765,90 @@ def test_installers_honour_gres_none_and_account_none_through_sbatch_rendering(
     )
     assert "--gres" not in sbatch_cnt
     assert "--account" not in sbatch_cnt
+
+    # 3. LUMI install with `--gpus 2` clears preset `gpus_per_node=1` in both installers so Slurm gets `--gpus=2`.
+    lumi_nat_pfx = safe_gate_root / "lumi_nat_gpus2"
+    lumi_nat_res = subprocess.run(
+        [
+            "/bin/bash",
+            str(INSTALL_NATIVE_PATH),
+            "--prefix",
+            str(lumi_nat_pfx),
+            "--site",
+            "lumi",
+            "--torch",
+            "rocm",
+            "--account",
+            "project_465000001",
+            "--gpus",
+            "2",
+            "--run-root",
+            str(runs_root),
+            "--python",
+            py312,
+            "--dry-run",
+        ],
+        env=env_cnt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lumi_nat_res.returncode == 0, lumi_nat_res.stderr + lumi_nat_res.stdout
+    lumi_nat_site = load_site_config(str(lumi_nat_pfx / "site.json"))
+    assert lumi_nat_site.gpus == "2"
+    assert lumi_nat_site.gpus_per_node == ""
+    assert lumi_nat_site.gres == ""
+    sbatch_lumi_nat = render_sbatch_script(
+        model_name="ace2-era5",
+        out_dir=str(run_dir),
+        playground_dir=str(lumi_nat_pfx),
+        slurm_opts=SlurmOptions.from_site(lumi_nat_site),
+        default_walltime="00:20:00",
+    )
+    assert "#SBATCH --gpus=2\n" in sbatch_lumi_nat
+    assert "--gpus-per-node" not in sbatch_lumi_nat
+    assert "--gres" not in sbatch_lumi_nat
+
+    lumi_cnt_pfx = safe_gate_root / "lumi_cnt_gpus2"
+    lumi_cnt_res = subprocess.run(
+        [
+            "/bin/bash",
+            str(INSTALL_CONTAINER_PATH),
+            "--prefix",
+            str(lumi_cnt_pfx),
+            "--site",
+            "lumi",
+            "--runtime",
+            "docker",
+            "--image",
+            f"ghcr.io/claima-eu/aimip-claima:{version}",
+            "--account",
+            "project_465000001",
+            "--gpus",
+            "2",
+            "--run-root",
+            str(runs_root),
+        ],
+        env=env_cnt,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert lumi_cnt_res.returncode == 0, lumi_cnt_res.stderr + lumi_cnt_res.stdout
+    lumi_cnt_site = load_site_config(str(lumi_cnt_pfx / "site.json"))
+    assert lumi_cnt_site.gpus == "2"
+    assert lumi_cnt_site.gpus_per_node == ""
+    assert lumi_cnt_site.gres == ""
+    sbatch_lumi_cnt = render_sbatch_script(
+        model_name="ace2-era5",
+        out_dir=str(run_dir),
+        playground_dir=str(lumi_cnt_pfx),
+        slurm_opts=SlurmOptions.from_site(lumi_cnt_site),
+        default_walltime="00:20:00",
+    )
+    assert "#SBATCH --gpus=2\n" in sbatch_lumi_cnt
+    assert "--gpus-per-node" not in sbatch_lumi_cnt
+    assert "--gres" not in sbatch_lumi_cnt
 
 
 def _build_fake_miles_credit_archive(
@@ -1507,6 +1593,7 @@ def test_install_container_version_checks_aarch64_autobuild_image_ref_and_error_
         env = dict(os.environ)
         env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
         env["TMPDIR"] = str(safe_gate_root)
+        env["AIMIP_MIN_TMP_KIB"] = "1024"
         for k in ("FAKE_PULL_FAIL", "FAKE_IMAGE_VER", "FAKE_UNAME_ARCH", "FAKE_REPO_DIGEST", "FAKE_NO_TRAIN", "FAKE_SIF_CONTENT"):
             env.pop(k, None)
         env.update(env_ov)
@@ -1641,6 +1728,7 @@ def test_install_container_version_checks_aarch64_autobuild_image_ref_and_error_
     rt_log.write_text("", encoding="utf-8")
     gpu_env = dict(os.environ)
     gpu_env["PATH"] = f"{fakebin}:{gpu_env.get('PATH', '')}"
+    gpu_env["AIMIP_MIN_TMP_KIB"] = "1024"
     r_arm_gpu = subprocess.run([str(pfx_arm_app / "bin" / "aimip"), "exec-fme", str(runs_root)], env=gpu_env, capture_output=True, text=True, check=False)
     assert r_arm_gpu.returncode == 0, r_arm_gpu.stderr
     assert "APPTAINER -s exec --unsquash" in rt_log.read_text(encoding="utf-8")
@@ -2018,7 +2106,7 @@ def test_install_container_option_validation_precedes_version_and_state_guards(
     fakebin = safe_gate_root / "opt_order_bin"
     fakebin.mkdir()
     fake_uname = fakebin / "uname"
-    fake_uname.write_text("#!/bin/sh\necho x86_64\n", encoding="utf-8")
+    fake_uname.write_text("#!/bin/sh\ncase \"${1:-}\" in -s) echo Linux;; *) echo x86_64;; esac\n", encoding="utf-8")
     fake_uname.chmod(0o755)
     for rt_name in ("apptainer", "docker", "podman"):
         rt_stub = fakebin / rt_name
@@ -2179,7 +2267,7 @@ def test_install_container_all_or_nothing_rollback_and_offline_reuse(
     runs_v2.mkdir()
 
     fake_uname = fakebin / "uname"
-    fake_uname.write_text("#!/bin/sh\necho x86_64\n", encoding="utf-8")
+    fake_uname.write_text("#!/bin/sh\ncase \"${1:-}\" in -s) echo Linux;; *) echo x86_64;; esac\n", encoding="utf-8")
     fake_uname.chmod(0o755)
 
     real_sed = shutil.which("sed") or "/usr/bin/sed"
@@ -2241,6 +2329,7 @@ def test_install_container_all_or_nothing_rollback_and_offline_reuse(
         env = dict(os.environ)
         env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
         env["TMPDIR"] = str(safe_gate_root)
+        env["AIMIP_MIN_TMP_KIB"] = "1024"
         for k in ("FAKE_SIF_CONTENT", "FAKE_FAIL_LAUNCHER_SED", "FAKE_FAIL_SELFTEST"):
             env.pop(k, None)
         if overrides:
@@ -2429,6 +2518,7 @@ def test_install_container_recovers_interrupted_prev_files_before_anything_else(
         env = dict(os.environ)
         env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
         env["TMPDIR"] = str(safe_gate_root)
+        env["AIMIP_MIN_TMP_KIB"] = "1024"
         env.pop("FAKE_BUILD_FAIL", None)
         env.pop("FAKE_SIF_CONTENT", None)
         if overrides:
@@ -2723,6 +2813,7 @@ def test_install_container_bundle_sidecar_src_digest_verify_and_refuse(
     env = dict(os.environ)
     env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
     env["TMPDIR"] = str(safe_gate_root)
+    env["AIMIP_MIN_TMP_KIB"] = "1024"
 
     # Stage a compact source checkout so `make_bundle` + `--build` run in milliseconds.
     mini_src = safe_gate_root / "mini_checkout"
@@ -2873,3 +2964,109 @@ def test_install_container_bundle_sidecar_src_digest_verify_and_refuse(
     assert r_recv_egg.returncode == 0, r_recv_egg.stderr + r_recv_egg.stdout
     assert "APPTAINER build" not in rt_log.read_text(encoding="utf-8")
     assert (bundle_egg / "image.src.sha256").read_text(encoding="utf-8").strip() == built_src_sha
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="install-container.sh requires Linux")
+def test_install_container_probes_mksquashfs_args_support(tmp_path: pathlib.Path) -> None:
+    """SingularityCE without --mksquashfs-args builds cleanly without the flag; Apptainer with the flag keeps it."""
+    ver = (REPO_ROOT / "container" / "VERSION").read_text(encoding="utf-8").strip()
+    for has_flag, prefix_name in ((False, "sing_no_mksq"), (True, "app_with_mksq")):
+        fbin = tmp_path / f"bin_{prefix_name}"
+        fbin.mkdir()
+        log_file = tmp_path / f"{prefix_name}.log"
+        help_line = "--mksquashfs-args string" if has_flag else "--sandbox"
+        rt = fbin / "singularity"
+        rt.write_text(
+            f"#!{sys.executable}\n"
+            "import pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            f"log = pathlib.Path({str(log_file)!r})\n"
+            "with log.open('a', encoding='utf-8') as fh:\n"
+            "    fh.write(' '.join(args) + '\\n')\n"
+            "if args == ['build', '--help']:\n"
+            f"    print({help_line!r})\n"
+            "    sys.exit(0)\n"
+            "if args and args[0] == 'build':\n"
+            f"    if (not {has_flag!r}) and '--mksquashfs-args' in args:\n"
+            "        sys.stderr.write('unknown flag: --mksquashfs-args\\n')\n"
+            "        sys.exit(2)\n"
+            "    pathlib.Path(args[-2]).write_bytes(b'FAKE_SIF_IMAGE')\n"
+            "    sys.exit(0)\n"
+            "if '--version' in args:\n"
+            f"    print('aimip-claima {ver}')\n"
+            "    sys.exit(0)\n"
+            "if 'train' in args and '--help' in args:\n"
+            "    print('usage: aimip train')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        rt.chmod(0o755)
+        (fbin / "python3").symlink_to(sys.executable)
+        prefix = tmp_path / prefix_name
+        runs = tmp_path / f"{prefix_name}_runs"
+        proc = subprocess.run(
+            [
+                "bash",
+                str(REPO_ROOT / "install" / "install-container.sh"),
+                "--prefix",
+                str(prefix),
+                "--run-root",
+                str(runs),
+                "--site",
+                "local",
+                "--runtime",
+                "singularity",
+                "--image",
+                "ghcr.io/claima-eu/aimip-claima:test",
+            ],
+            env={**os.environ, "PATH": f"{fbin}:/usr/bin:/bin", "TMPDIR": str(tmp_path), "AIMIP_MIN_TMP_KIB": "1024"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        logged = log_file.read_text(encoding="utf-8")
+        if has_flag:
+            assert "--mksquashfs-args -processors" in logged
+        else:
+            assert "--mksquashfs-args" not in logged
+
+
+def test_pytest_setgid_tmp_root_allows_ambient_setgid_parent_but_refuses_inner_setgid(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ambient setgid parent above aimip-pytest.* is trusted during self-test while inner 2775 dirs still fail."""
+    from aimip.submit import check_trusted_run_dir
+
+    proj = tmp_path / "gpfs_proj"
+    proj.mkdir()
+    try:
+        os.chown(proj, -1, os.getegid())
+    except OSError:
+        pass
+    os.chmod(proj, 0o2775)
+    if not (os.stat(proj).st_mode & stat.S_ISGID):
+        pytest.skip("filesystem did not preserve S_ISGID")
+
+    pytest_root = proj / "aimip-pytest.abc123"
+    pytest_root.mkdir()
+    os.chmod(pytest_root, 0o700)
+    run_dir = pytest_root / "run" / "test_case" / "r1"
+    run_dir.mkdir(parents=True)
+    os.chmod(pytest_root / "run", 0o755)
+    os.chmod(pytest_root / "run" / "test_case", 0o755)
+    os.chmod(run_dir, 0o755)
+
+    monkeypatch.setenv("AIMIP_PYTEST_SETGID_TMP_ROOT", str(pytest_root))
+    assert check_trusted_run_dir(str(run_dir)) == str(run_dir)
+
+    inner_sgid = pytest_root / "run" / "inner_2775"
+    inner_sgid.mkdir()
+    os.chmod(inner_sgid, 0o2775)
+    bad_run = inner_sgid / "r2"
+    bad_run.mkdir()
+    os.chmod(bad_run, 0o755)
+    with pytest.raises(ValidationError, match="writable by others without sticky bit"):
+        check_trusted_run_dir(str(bad_run))
+

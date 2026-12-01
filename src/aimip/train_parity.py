@@ -6405,7 +6405,6 @@ def _build_samudra_live_runner(
 
     site_path, site_doc = load_train_site(train_site)
     ours_base = out_path / "ours"
-    aimip_src_root = str(Path(__file__).resolve().parents[1])
 
     def _make_plan(run_dir: Path) -> dict[str, Any]:
         plan = build_train_plan(
@@ -6441,7 +6440,7 @@ def _build_samudra_live_runner(
 
     base_plan = _make_plan(ours_base)
     write_train_run(base_plan)
-    (ours_base / "train-state").mkdir(parents=True, exist_ok=True)
+    aimip_src_root = samudra._isolated_aimip_pythonpath(ours_base)
 
     prep_env = dict(os.environ)
     prep_env["PYTHONDONTWRITEBYTECODE"] = "1"

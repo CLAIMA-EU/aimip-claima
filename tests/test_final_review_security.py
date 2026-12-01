@@ -874,7 +874,7 @@ def test_local_submit_cancels_process_group_descendants_and_refuses_reused_pid(
         with monkeypatch.context() as mp_race:
             mp_race.setattr(
                 "aimip.services.core.get_run_status",
-                lambda _d: {"state": "running", "local_pid": bystander.pid},
+                lambda _d, **_kw: {"state": "running", "local_pid": bystander.pid},
             )
             with pytest.raises(ExecutionError, match="reused"):
                 svc.cancel(str(stale_run))

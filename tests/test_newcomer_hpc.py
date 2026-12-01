@@ -603,6 +603,7 @@ def test_f03_install_container_build_rebuilds_existing_sif_and_tracks_source_dig
         env = dict(os.environ)
         env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
         env["TMPDIR"] = str(safe_gate_root)
+        env["AIMIP_MIN_TMP_KIB"] = "1024"
         for k in ("FAKE_SIF_PAYLOAD", "FAKE_UNAME_ARCH", "FAKE_FORBID_BUILD"):
             env.pop(k, None)
         env.update(env_ov)
@@ -1352,6 +1353,7 @@ def test_f07_prereq_checks_missing_venv_ensurepip_and_userns_mksquashfs_build_hi
 
     env_uns = dict(os.environ)
     env_uns["PATH"] = f"{fakebin}:{os.environ.get('PATH', '')}"
+    env_uns["AIMIP_MIN_TMP_KIB"] = "1024"
     env_uns["FAKE_BUILD_ERR"] = "userns"
     r_uns = subprocess.run(
         [
@@ -2264,6 +2266,7 @@ def test_dockerfile_copy_sources_staged_in_install_container_build_context(
     env = dict(os.environ)
     env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
     env["TMPDIR"] = str(safe_gate_root)
+    env["AIMIP_MIN_TMP_KIB"] = "1024"
     cnt_pfx = safe_gate_root / "ctx_cnt_pfx"
     r_build = subprocess.run(
         [
@@ -2329,6 +2332,7 @@ def test_f07_diagnose_apptainer_build_failure_no_false_userns_on_info_and_prints
         env = dict(os.environ)
         env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
         env["TMPDIR"] = str(safe_gate_root)
+        env["AIMIP_MIN_TMP_KIB"] = "1024"
         env["FAKE_BUILD_MODE"] = mode
         return subprocess.run(
             [
@@ -3060,7 +3064,7 @@ def test_f10b_apptainer_tmpdir_never_defaults_to_shared_fs_honors_preset_and_war
             lustre_real = os.path.realpath({str(lustre_dir)!r})
             fstype = "lustre" if (tgt == lustre_real or tgt.startswith(lustre_real + "/")) else "tmpfs"
             print("Filesystem Type 1024-blocks Used Available Capacity Mounted on")
-            print(f"dev {{fstype}} 1000000 100 999900 1% /mnt")
+            print(f"dev {{fstype}} 50000000 100 49999900 1% /mnt")
             """
         ),
         encoding="utf-8",
@@ -3129,7 +3133,7 @@ def test_f10b_apptainer_tmpdir_never_defaults_to_shared_fs_honors_preset_and_war
     def _clean_env(ov: dict[str, str]) -> dict[str, str]:
         env = dict(os.environ)
         env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
-        for k in ("APPTAINER_TMPDIR", "SINGULARITY_TMPDIR", "SLURM_TMPDIR", "TMPDIR", "APPTAINER_UNSQUASH"):
+        for k in ("APPTAINER_TMPDIR", "SINGULARITY_TMPDIR", "SLURM_TMPDIR", "TMPDIR", "APPTAINER_UNSQUASH", "AIMIP_MIN_TMP_KIB"):
             env.pop(k, None)
         env.update(ov)
         return env
@@ -3199,6 +3203,39 @@ def test_f10b_apptainer_tmpdir_never_defaults_to_shared_fs_honors_preset_and_war
     assert r_id2.returncode == 0, r_id2.stderr + r_id2.stdout
     assert "shared filesystem" in r_id2.stderr.lower()
     assert "lustre" in r_id2.stderr.lower()
+
+    # 4b. When every automatic local candidate is < 20 GiB (default threshold) and APPTAINER_TMPDIR is unset,
+    #     install-container.sh fails BEFORE calling `apptainer build`, naming required 20.0 GiB and available space,
+    #     while explicit APPTAINER_TMPDIR=<dir> still succeeds.
+    fake_df.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import os, sys
+            args = [a for a in sys.argv[1:] if not a.startswith("-")]
+            tgt = os.path.realpath(args[-1]) if args else "/"
+            lustre_real = os.path.realpath({str(lustre_dir)!r})
+            fstype = "lustre" if (tgt == lustre_real or tgt.startswith(lustre_real + "/")) else "tmpfs"
+            if "-T" in sys.argv[1:]:
+                print("Filesystem Type 1024-blocks Used Available Capacity Mounted on")
+                print(f"dev {{fstype}} 10485760 5242880 5242880 50% /mnt")
+            else:
+                print("Filesystem 1024-blocks Used Available Capacity Mounted on")
+                print("dev 10485760 5242880 5242880 50% /mnt")
+            """
+        ),
+        encoding="utf-8",
+    )
+    seen_build_tmp.unlink(missing_ok=True)
+    r_too_small = _run_cnt(safe_gate_root / "f10b_cnt_small", {"TMPDIR": str(lustre_dir)})
+    assert r_too_small.returncode == 2
+    assert not seen_build_tmp.exists()
+    assert "20.0 GiB" in r_too_small.stderr and "5.0 GiB" in r_too_small.stderr
+    r_explicit_small = _run_cnt(
+        safe_gate_root / "f10b_cnt_explicit_small",
+        {"APPTAINER_TMPDIR": str(local_nvme)},
+    )
+    assert r_explicit_small.returncode == 0, r_explicit_small.stderr + r_explicit_small.stdout
 
     # 5. Docs plainly require node-local disk (never Lustre/GPFS) and remove "fast /scratch".
     inst_txt = (REPO_ROOT / "docs" / "installation.md").read_text(encoding="utf-8")
@@ -3703,6 +3740,7 @@ def test_fable_p3_18_installers_support_repeatable_ro_bind_option(
     env = dict(os.environ)
     env["PATH"] = f"{fakebin}:{env.get('PATH', '')}"
     env["TMPDIR"] = str(safe_gate_root)
+    env["AIMIP_MIN_TMP_KIB"] = "1024"
 
     cnt_pfx = safe_gate_root / "p318_cnt"
     r_cnt = subprocess.run(
@@ -4010,5 +4048,276 @@ def test_f06_blackwell_and_arm_messages_align_with_readme_known_limits(
     nat_txt = INSTALL_NATIVE_PATH.read_text(encoding="utf-8")
     assert "A100 or H100 node" in nat_txt
     assert "Known limits" in nat_txt
+
+
+def test_explicit_site_config_threads_allow_group_parents_without_env_vars(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    playground_env: dict[str, Any],
+    allow_tmp_run_root: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Explicit site_config_path with allow_group_parents=True and an external run_root outside ALLOWED_RUN_ROOTS works end-to-end across prepare/verify/logs/ls/status."""
+    from aimip import services
+
+    monkeypatch.delenv("AIMIP_SITE_CONFIG", raising=False)
+    monkeypatch.delenv("AIMIP_DEFAULT_OUT_ROOT", raising=False)
+
+    # Place `proj` outside `allow_tmp_run_root` (`tmp_path / 'scratch'`) so `run_root` is allowed ONLY by `alt_site.json`.
+    proj = tmp_path / "ext_sgid_proj"
+    proj.mkdir()
+    assert not str(proj).startswith(str(allow_tmp_run_root))
+    try:
+        os.chown(proj, -1, os.getegid())
+    except OSError:
+        pass
+    os.chmod(proj, 0o2775)
+    if not (os.stat(proj).st_mode & stat.S_ISGID):
+        pytest.skip("filesystem did not preserve S_ISGID")
+
+    run_root = proj / "alice" / "runs"
+    run_root.mkdir(parents=True)
+    os.chmod(proj / "alice", 0o755)
+    os.chmod(run_root, 0o755)
+
+    ext_ro = tmp_path / "ext_ro_lora"
+    ext_ro.mkdir()
+    os.chmod(ext_ro, 0o755)
+    assert not str(ext_ro).startswith(str(allow_tmp_run_root))
+
+    alt_site = allow_tmp_run_root / "alt_site.json"
+    alt_site.write_text(
+        json.dumps(
+            {
+                "name": "mn5",
+                "scheduler": "slurm",
+                "runtime": "native",
+                "sbatch": {
+                    "partition": "acc",
+                    "account": "ehpc01",
+                    "qos": "acc_ehpc",
+                    "gres": "gpu:1",
+                    "cpus_per_task": 20,
+                    "mem": "96G",
+                    "max_time": "12:00:00",
+                },
+                "run_root": str(run_root),
+                "extra_ro_binds": [str(ext_ro)],
+                "allow_group_parents": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    prep = services.prepare(
+        RunSpec(model="ace2-era5", start="1979-01-01", steps=4, name="alt-site-run"),
+        site_config_path=str(alt_site),
+        playground_dir=str(playground_env["playground_dir"]),
+        data_dir=str(playground_env["playground_dir"]),
+        registry_path=str(playground_env["registry_path"]),
+    )
+    assert check_trusted_run_dir(prep.run_dir, site_config_path=str(alt_site)) == prep.run_dir
+    verified_dir, _, _ = services.verify_prepared_run_for_submit(
+        prep.run_dir,
+        require_plan=True,
+        site_config_path=str(alt_site),
+        playground_dir=str(playground_env["playground_dir"]),
+        data_dir=str(playground_env["playground_dir"]),
+        registry_path=str(playground_env["registry_path"]),
+    )
+    assert verified_dir == prep.run_dir
+
+    # `logs`, `ls`, and `status` honor both `run_root` and `allow_group_parents` from `--site-config`,
+    # while calls without `site_config_path` reject the external/2775 root or omit the run.
+    log_path = pathlib.Path(prep.run_dir) / "slurm-4242.out"
+    log_path.write_text("HELLO_FROM_ALT_SITE_LOG\n", encoding="utf-8")
+    log_path.chmod(0o644)
+
+    with pytest.raises(ValidationError):
+        services.logs(prep.run_dir)
+    assert services.ls(str(run_root)) == []
+    assert services.ls() == []
+
+    log_res = services.logs("alt-site-run", site_config_path=str(alt_site))
+    assert "HELLO_FROM_ALT_SITE_LOG" in log_res["content"]
+    ls_res = services.ls(site_config_path=str(alt_site))
+    assert [item["name"] for item in ls_res] == ["alt-site-run"]
+    st_res = services.status("alt-site-run", site_config_path=str(alt_site))
+    assert st_res["out_dir"] == prep.run_dir
+    assert st_res["run_name"] == "alt-site-run"
+
+    # LoRA file visible ONLY through `alt_site.json` (`extra_ro_binds`) passes BOTH `plan` and `prepare`
+    # (including the second `adapter.validate` inside `prepare`), and fails under the ambient site.
+    from aimip.cli import main as cli_main
+    from conftest import write_fake_fme_checkpoint, write_fake_ic_netcdf
+
+    lora_ckpt = write_fake_fme_checkpoint(ext_ro / "adapter.tar", lora_rank=4, lora_alpha=8.0)
+    lora_ckpt.chmod(0o644)
+    lora_spec = RunSpec(model="ace2-era5", start="1979-01-01", steps=4, name="lora-alt", lora=str(lora_ckpt))
+    with pytest.raises(ValidationError):
+        services.plan(
+            lora_spec,
+            playground_dir=str(playground_env["playground_dir"]),
+            data_dir=str(playground_env["playground_dir"]),
+            registry_path=str(playground_env["registry_path"]),
+        )
+    with pytest.raises(ValidationError):
+        services.prepare(
+            lora_spec,
+            playground_dir=str(playground_env["playground_dir"]),
+            data_dir=str(playground_env["playground_dir"]),
+            registry_path=str(playground_env["registry_path"]),
+        )
+
+    lora_plan = services.plan(
+        lora_spec,
+        site_config_path=str(alt_site),
+        playground_dir=str(playground_env["playground_dir"]),
+        data_dir=str(playground_env["playground_dir"]),
+        registry_path=str(playground_env["registry_path"]),
+    )
+    lora_prep = services.prepare(
+        lora_spec,
+        site_config_path=str(alt_site),
+        playground_dir=str(playground_env["playground_dir"]),
+        data_dir=str(playground_env["playground_dir"]),
+        registry_path=str(playground_env["registry_path"]),
+    )
+    assert lora_prep.plan.digest == lora_plan.digest
+
+    # `aimip ic spin` and `aimip ic spin --collect` honor `--site-config` for explicit-only run_root & LoRA.
+    spin_ic_out = run_root / "spun_19790103.nc"
+    spin_dir = pathlib.Path(f"{spin_ic_out}.spin")
+    common_cli = [
+        "--playground",
+        str(playground_env["playground_dir"]),
+        "--data",
+        str(playground_env["playground_dir"]),
+        "--registry",
+        str(playground_env["registry_path"]),
+    ]
+    assert (
+        cli_main(
+            [
+                "ic",
+                "spin",
+                "-m",
+                "ace2-era5",
+                "--from",
+                "1979-01-01T00:00:00,1979-01-02T00:00:00",
+                "--to",
+                "1979-01-03T00:00:00",
+                "--lora",
+                str(lora_ckpt),
+                "--out",
+                str(spin_ic_out),
+                "--dry-run",
+                "--site-config",
+                str(alt_site),
+                *common_cli,
+            ]
+        )
+        == 0
+    )
+    for idx in (0, 1):
+        rst = write_fake_ic_netcdf(
+            spin_dir / str(idx) / "restart.nc",
+            ["1979-01-03T00:00:00"],
+            calendar="proleptic_gregorian",
+            sample_dim="sample",
+            spatial_dims=("lat", "lon"),
+            seed=50 + idx,
+        )
+        rst.chmod(0o644)
+
+    assert (
+        cli_main(
+            [
+                "ic",
+                "spin",
+                "--collect",
+                "--out",
+                str(spin_ic_out),
+                *common_cli,
+            ]
+        )
+        != 0
+    )
+    assert not spin_ic_out.exists()
+    assert (
+        cli_main(
+            [
+                "ic",
+                "spin",
+                "--collect",
+                "--out",
+                str(spin_ic_out),
+                "--site-config",
+                str(alt_site),
+                *common_cli,
+            ]
+        )
+        == 0
+    )
+    assert spin_ic_out.is_file()
+
+    # Omitted `--out` with `AIMIP_DEFAULT_OUT_ROOT` unset resolves the ambient `$AIMIP_PLAYGROUND/site.json`
+    # `run_root` (`playground_env["default_out_root"]`) by default, and switches to `alt_site.json`'s `run_root`
+    # when `--site-config` is passed.
+    from conftest import parse_cli_json
+
+    default_out_root = playground_env["default_out_root"]
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "ic",
+                "spin",
+                "-m",
+                "ace2-era5",
+                "--from",
+                "1979-01-01T00:00:00,1979-01-02T00:00:00",
+                "--to",
+                "1979-01-03T00:00:00",
+                "--dry-run",
+                "--json",
+                *common_cli,
+            ]
+        )
+        == 0
+    )
+    ambient_spin = parse_cli_json(capsys.readouterr().out)
+    assert str(ambient_spin["spin_dir"]).startswith(f"{default_out_root}/ace2-era5-spin-1979-01-03T000000-")
+    assert (pathlib.Path(ambient_spin["spin_dir"]) / "spin-manifest.json").is_file()
+
+    capsys.readouterr()
+    assert (
+        cli_main(
+            [
+                "ic",
+                "spin",
+                "-m",
+                "ace2-era5",
+                "--from",
+                "1979-01-01T00:00:00,1979-01-02T00:00:00",
+                "--to",
+                "1979-01-03T00:00:00",
+                "--lora",
+                str(lora_ckpt),
+                "--dry-run",
+                "--site-config",
+                str(alt_site),
+                "--json",
+                *common_cli,
+            ]
+        )
+        == 0
+    )
+    captured_no_out = capsys.readouterr()
+    assert "aimip note:" in captured_no_out.err and "wall-time estimate multiplied by" in captured_no_out.err
+    no_out_spin = parse_cli_json(captured_no_out.out)
+    assert str(no_out_spin["spin_dir"]).startswith(f"{run_root}/ace2-era5-spin-1979-01-03T000000-")
+    assert (pathlib.Path(no_out_spin["spin_dir"]) / "spin-manifest.json").is_file()
+
 
 

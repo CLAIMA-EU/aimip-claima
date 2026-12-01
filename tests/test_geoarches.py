@@ -395,3 +395,39 @@ def test_geoarches_pins_agree_across_catalog_lock_and_recipes():
         assert "axial-attention fasteners" in text
     assert "axial-attention==0.6.1" in constraints and "fasteners==0.19" in constraints
     assert g.GEOARCHES_ARCHIVE_URL.endswith(f"/{g.GEOARCHES_COMMIT}.tar.gz") and len(g.GEOARCHES_COMMIT) == 40
+
+
+def test_lora_card_base_model_mismatch_refused_and_aw_authors_seed_scheme(
+    playground_env: dict,
+) -> None:
+    import inspect
+
+    from aimip import emu_job, services
+    from aimip.plan_types import RunSpec
+    from aimip.registry import load_registry
+    from aimip.runner import prepare_run
+    from conftest import write_fake_fme_checkpoint
+
+    lora_ckpt = write_fake_fme_checkpoint(playground_env["runs_dir"] / "shield_lora.tar")
+    pathlib.Path(f"{lora_ckpt}.card.json").write_text(
+        json.dumps({"file": lora_ckpt.name, "base_model": "ace2s-shield-plus"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="ace2s-shield-plus"):
+        services.plan(RunSpec(model="ace2-era5", start="1979-01-01T00:00:00", steps=4, lora=str(lora_ckpt)))
+    era5_spec = load_registry()["ace2-era5"]
+    with pytest.raises(ConfigError, match="ace2s-shield-plus"):
+        prepare_run(
+            model=era5_spec,
+            start_iso="1979-01-01T00:00:00",
+            steps=4,
+            out_dir=str(playground_env["runs_dir"] / "bad_lora_run"),
+            lora_path=str(lora_ckpt),
+        )
+
+    assert not hasattr(emu_job, "_aw_step_seed")
+    assert not hasattr(emu_job, "_aw_member_seed")
+    src = inspect.getsource(emu_job.run_geoarches)
+    assert 'member_seed = int(job["seed"]) + member' in src
+    assert "seed=member_seed + 1000 * i" in src
+

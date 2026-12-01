@@ -30,9 +30,9 @@ set -euo pipefail
 `#SBATCH` options, `exec-fme` lines only for this install and this run directory; a spin job has one per member) and refuses anything else. To change
 a setting, prepare the run again with the options below instead of editing the script.
 
-Per-run options: `--partition`, `--account`, `--gres`, `--cpus-per-task`, `--mem`, `--qos`, `--constraint`, `--hint`, `--time`, `--job-name`. Defaults
-come from `<prefix>/site.json`; `aimip site show` prints them. `--hint=nomultithread` makes `--cpus-per-task` count
-physical cores (`--hint none` omits it, and `--mem none` omits `#SBATCH --mem` on clusters whose GPU queues forbid explicit memory requests). `--constraint` takes one feature name (no `&` or `|`); for a constraint expression (such as `a100&80gb` or `a|b`) or any other Slurm flag (such as a reservation), export `SBATCH_CONSTRAINT` or `SBATCH_RESERVATION` before `aimip submit`.
+Per-run options: `--partition`, `--account`, `--gres`, `--gpus-per-node`, `--gpus`, `--cpus-per-task`, `--mem`, `--qos`, `--constraint`, `--hint`, `--time`, `--job-name`. Defaults
+come from `<prefix>/site.json`; `aimip site show` prints them (for example `lumi` sets `gpus_per_node="1"`, and passing `--gpus`, `--gpus-per-node`, or `--gres` replaces the preset's GPU directive). `--hint=nomultithread` makes `--cpus-per-task` count
+physical cores (`--hint none` omits it; `--mem 0` requests whole-node memory as on `jupiter`, and `--mem none` omits `#SBATCH --mem` on clusters whose GPU queues forbid explicit memory requests). `--constraint` takes one feature name (no `&` or `|`); for a constraint expression (such as `a100&80gb` or `a|b`) or any other Slurm flag (such as a reservation), export `SBATCH_CONSTRAINT` or `SBATCH_RESERVATION` before `aimip submit`.
 
 With the `local` preset there are no `#SBATCH` lines and `aimip submit` starts the script in the background on the
 current machine.
@@ -59,7 +59,7 @@ Short runs are dominated by start-up: an 8-step `ace2-era5` run finishes in unde
 estimate exceeds the site limit, aimip-claima warns and uses the limit; for the fme models with a 12-hour limit that is
 above about 60 member-years in one job. Split such runs into segments, or set `--time` yourself. DLESyM, Samudra-OM4,
 CAMulator, cBottle-3d and Spherical DYffusion runs do not support `--ic` continuation (one run must fit in one job);
-ArchesWeather and MD-1.5 runs continue from `restart.nc`
+ArchesWeather and MD-1.5 runs continue from `restart.nc` (for MD-1.5, pass `--start <next-month> --ic <prev_run>/restart.nc` to advance from the saved latent state without repeating the boundary month)
 ([user-guide.md](user-guide.md#continuing-a-run)); a 12-hour job holds about 26 member-years of `archesweathergen`,
 but the three-fold estimate reaches the 12-hour limit at about 8 member-years, so aimip-claima caps and warns above that.
 Segments of up to about 20 member-years leave a margin.

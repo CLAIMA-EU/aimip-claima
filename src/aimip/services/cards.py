@@ -41,6 +41,8 @@ ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "partition",
         "account",
         "gres",
+        "gpus_per_node",
+        "gpus",
         "cpus_per_task",
         "mem",
         "qos",
@@ -52,7 +54,20 @@ ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
 )
 
 ALLOWED_RESOURCE_KEYS: frozenset[str] = frozenset(
-    {"partition", "account", "gres", "cpus_per_task", "mem", "qos", "constraint", "hint", "time", "job_name"}
+    {
+        "partition",
+        "account",
+        "gres",
+        "gpus_per_node",
+        "gpus",
+        "cpus_per_task",
+        "mem",
+        "qos",
+        "constraint",
+        "hint",
+        "time",
+        "job_name",
+    }
 )
 
 
@@ -117,7 +132,8 @@ def load_experiment_yaml(path: str) -> dict[str, Any]:
             f"Experiment config {validated_path} must be a YAML mapping.",
             field="config",
         )
-    unknown = sorted(set(raw.keys()) - ALLOWED_CONFIG_KEYS)
+    provenance_only_keys = frozenset({"config_file", "cli_overrides"})
+    unknown = sorted(set(raw.keys()) - ALLOWED_CONFIG_KEYS - provenance_only_keys)
     if unknown:
         raise ValidationError(
             f"Unknown key(s) in {validated_path}: {', '.join(unknown)}.",
@@ -138,7 +154,11 @@ def load_experiment_yaml(path: str) -> dict[str, Any]:
                 field=f"resources.{bad_res[0]}",
                 allowed=sorted(ALLOWED_RESOURCE_KEYS),
             )
-    return {k: _normalize_yaml_temporal(k, v) for k, v in raw.items()}
+    return {
+        k: _normalize_yaml_temporal(k, v)
+        for k, v in raw.items()
+        if k not in provenance_only_keys
+    }
 
 
 def merge_config_and_cli(
@@ -294,9 +314,15 @@ def render_plan_card(plan: ResolvedPlan, *, is_tty: bool = False) -> str:
     basis = res.get("estimate_basis") or "1x A100-80GB baseline"
     sched = plan.runtime_identity.get("scheduler", "slurm")
     if sched == "slurm" and plan.spec.mode != "local":
+        if res.get("gpus_per_node"):
+            gpu_clause = f"gpus-per-node={res['gpus_per_node']}"
+        elif res.get("gpus"):
+            gpu_clause = f"gpus={res['gpus']}"
+        else:
+            gpu_clause = f"gres={res.get('gres') or '<none>'}"
         res_line = (
             f"slurm partition={res.get('partition')} account={res.get('account') or '<none>'} "
-            f"gres={res.get('gres') or '<none>'} wall={res.get('time')} "
+            f"{gpu_clause} wall={res.get('time')} "
             f"(~{res.get('gpu_hours_estimate', 0):.3f} GPU-h; basis: {basis})"
         )
         over = float(res.get("gpu_hours_estimate") or 0) * 3600 > _hms_seconds(str(res.get("time") or ""))
@@ -386,12 +412,23 @@ def render_plan_card(plan: ResolvedPlan, *, is_tty: bool = False) -> str:
         outputs_line = "full step predictions only (--prediction: large output; monthly means disabled)"
     elif plan.spec.monthly and plan.family == "geoarches":
         outputs_line = "monthly means (monthly_mean_predictions.nc; pressure levels in monthly_levels.nc) + restart.nc"
+    elif plan.spec.monthly and plan.family == "samudra":
+        from ..samudra import samudra_complete_months_for_span
+
+        if samudra_complete_months_for_span(plan.start_time, int(plan.steps)):
+            outputs_line = "monthly means (ocean/monthly_mean_predictions.nc)"
+        else:
+            outputs_line = (
+                "none (0 complete calendar months produced at this horizon; "
+                "increase --steps to span a full Julian month)"
+            )
     elif plan.spec.monthly:
         outputs_line = "monthly means (monthly_mean_predictions.nc)"
     else:
         outputs_line = "restart state only (restart.nc)"
     extra_outputs = list((plan.canonical_payload or {}).get("outputs") or [])
     if extra_outputs:
+        from ..model_variables import output_names
         from ..outputs import describe_outputs, output_grid
         from .metadata import MODEL_CARDS
 
@@ -399,8 +436,14 @@ def render_plan_card(plan: ResolvedPlan, *, is_tty: bool = False) -> str:
         if grid_cells is None:
             grid_m = re.match(r"\s*(\d+)\s*x\s*(\d+)", str((MODEL_CARDS.get(plan.model) or {}).get("grid") or ""))
             grid_cells = int(grid_m.group(1)) * int(grid_m.group(2)) if grid_m else None
-        extra_lines = describe_outputs(extra_outputs, members=int(plan.members or 1), grid_cells=grid_cells,
-                                       level_names=level_names, n_levels=n_levels)
+        extra_lines = describe_outputs(
+            extra_outputs,
+            members=int(plan.members or 1),
+            grid_cells=grid_cells,
+            level_names=level_names,
+            n_levels=n_levels,
+            all_names=output_names(plan.model, plan.family),
+        )
         outputs_line = outputs_line + "".join(f"\n               + {line}" for line in extra_lines)
     digest_line = (
         f"  digest:      {plan.short_digest}  (approval prefix: {plan.approval_prefix}; "

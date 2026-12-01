@@ -4,10 +4,11 @@
   "sbatch": {
     "partition": "small-g",
     "account": "CHANGE_ME",
-    "gres": "gpu:1",
+    "gres": "",
+    "gpus_per_node": "1",
     "cpus_per_task": 7,
     "mem": "56G",
-    "max_time": "00:30:00"
+    "max_time": "72:00:00"
   },
   "run_root": "${HOME}/aimip-runs",
   "extra_ro_binds": [],

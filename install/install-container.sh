@@ -1,16 +1,16 @@
 #!/bin/bash
 # aimip-claima container installer. Fetches the published image (or builds it with --build), writes the site profile and
 # the `aimip` command.
-#   ./install/install-container.sh --prefix DIR [--site levante|generic-slurm|local]
+#   ./install/install-container.sh --prefix DIR [--site levante|jupiter|mn5|lumi|generic-slurm|local]
 #       [--runtime auto|apptainer|singularity|docker|podman] [--image REF | --build]
-#       [--partition P] [--account A|none] [--gres G|none] [--mem M|none] [--qos Q] [--constraint C] [--hint nomultithread|none] [--run-root R] [--ro-bind DIR] [--allow-group-parents] [--unsquash auto|yes|no]
+#       [--partition P] [--account A|none] [--gres G|none] [--gpus-per-node N|none] [--gpus N|none] [--mem M|none] [--qos Q] [--constraint C] [--hint nomultithread|none] [--run-root R] [--ro-bind DIR] [--allow-group-parents] [--unsquash auto|yes|no]
 # Afterwards:  export PATH="DIR/bin:$PATH" && aimip doctor
 set -u
 umask 022
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
 VERSION=$(tr -d '[:space:]' < "$REPO/container/VERSION")
-PREFIX=""; SITE=generic-slurm; RT=auto; PART=""; ACC=""; GRES=""; MEM=""; QOS=""; CONS=""; HINT=""; RUNROOT=""; ALLOW_GP=0; RO_BINDS=()
+PREFIX=""; SITE=generic-slurm; RT=auto; PART=""; ACC=""; GRES=""; GPUS_PER_NODE=""; GPUS_TOT=""; MEM=""; QOS=""; CONS=""; HINT=""; RUNROOT=""; ALLOW_GP=0; RO_BINDS=()
 IMAGE_REF="ghcr.io/claima-eu/aimip-claima:$VERSION"; BUILD=0; USER_BUILD=0; USER_SET_IMAGE=0; UNSQ_OPT=auto
 die() { echo "install-container: $*" >&2; exit 2; }
 need_val() { [ "$1" -ge 2 ] && [ -n "${2:-}" ] || die "option $3 requires a value"; }
@@ -22,6 +22,8 @@ while [ $# -gt 0 ]; do
     --partition) need_val $# "${2:-}" "$1"; PART=$2; shift 2;;
     --account) need_val $# "${2:-}" "$1"; ACC=$2; shift 2;;
     --gres) need_val $# "${2:-}" "$1"; GRES=$2; shift 2;;
+    --gpus-per-node) need_val $# "${2:-}" "$1"; GPUS_PER_NODE=$2; shift 2;;
+    --gpus) need_val $# "${2:-}" "$1"; GPUS_TOT=$2; shift 2;;
     --mem) need_val $# "${2:-}" "$1"; MEM=$2; shift 2;;
     --qos) need_val $# "${2:-}" "$1"; QOS=$2; shift 2;;
     --constraint) need_val $# "${2:-}" "$1"; CONS=$2; shift 2;;
@@ -95,19 +97,34 @@ if [ "$UNSQ_OPT" = yes ]; then
 fi
 
 # ---- site profile (validated before VERSION/state guards or mkdir so bad options fail first without touching disk)
-SITE_JSON=$(python3 - "$HERE/presets/$SITE.json" "$PART" "$ACC" "$GRES" "$MEM" "$QOS" "$CONS" "$HINT" "$RUNROOT" "$RT" "$ALLOW_GP" ${RO_BINDS[@]+"${RO_BINDS[@]}"} <<'PY'
+SITE_JSON=$(python3 - "$HERE/presets/$SITE.json" "$PART" "$ACC" "$GRES" "$GPUS_PER_NODE" "$GPUS_TOT" "$MEM" "$QOS" "$CONS" "$HINT" "$RUNROOT" "$RT" "$ALLOW_GP" ${RO_BINDS[@]+"${RO_BINDS[@]}"} <<'PY'
 import json, re, sys
-p = json.load(open(sys.argv[1])); part, acc, gres, mem, qos, cons, hint, rr, rt, agp = sys.argv[2:12]; ro_binds = sys.argv[12:]
-tok_re = re.compile(r"^[A-Za-z0-9_.+:-]+$"); mem_re = re.compile(r"^[1-9]\d{0,7}[KMGTP]?$"); safe_re = re.compile(r"^/[A-Za-z0-9._/+-]+$")
+p = json.load(open(sys.argv[1])); part, acc, gres, gpn, gtot, mem, qos, cons, hint, rr, rt, agp = sys.argv[2:14]; ro_binds = sys.argv[14:]
+tok_re = re.compile(r"^[A-Za-z0-9_.+:-]+$"); mem_re = re.compile(r"^(?:0|[1-9]\d{0,7}[KMGTP]?)$"); safe_re = re.compile(r"^/[A-Za-z0-9._/+-]+$")
 sb = p.setdefault("sbatch", {})
 if part: sb["partition"] = part
 if acc.lower() == "none": sb["account"] = ""
 elif acc: sb["account"] = acc
 if gres.lower() == "none": sb["gres"] = ""
-elif gres: sb["gres"] = gres
+elif gres:
+    sb["gres"] = gres
+    if not gpn: sb.pop("gpus_per_node", None)
+    if not gtot: sb.pop("gpus", None)
+if gpn.lower() == "none": sb.pop("gpus_per_node", None)
+elif gpn:
+    if not tok_re.match(gpn): sys.exit(f"invalid --gpus-per-node {gpn!r}")
+    sb["gpus_per_node"] = gpn
+    if not gres: sb["gres"] = ""
+    if not gtot: sb.pop("gpus", None)
+if gtot.lower() == "none": sb.pop("gpus", None)
+elif gtot:
+    if not tok_re.match(gtot): sys.exit(f"invalid --gpus {gtot!r}")
+    sb["gpus"] = gtot
+    if not gres: sb["gres"] = ""
+    if not gpn: sb.pop("gpus_per_node", None)
 if mem.lower() == "none": sb["mem"] = ""
 elif mem:
-    if not mem_re.match(mem): sys.exit(f"invalid --mem {mem!r}: expected e.g. 64G, 65536M, or none")
+    if not mem_re.match(mem): sys.exit(f"invalid --mem {mem!r}: expected e.g. 64G, 65536M, 0, or none")
     sb["mem"] = mem
 if qos.lower() == "none": sb.pop("qos", None)
 elif qos:
@@ -361,19 +378,41 @@ case "$RT" in
   apptainer|singularity)
     SIF=$PREFIX/images/aimip-$VERSION.sif
     SIF_INCOMING=$SIF.incoming
+    avail_kib() {
+      local p=${1:-} kb=""
+      [ -n "$p" ] && [ -d "$p" ] || { printf '0\n'; return 0; }
+      if command -v df >/dev/null 2>&1; then
+        kb=$(df -P -k "$p" 2>/dev/null | awk 'NR==2 { for (i=2; i<=NF; i++) if ($i ~ /^[0-9]+%$/ && $(i-1) ~ /^[0-9]+$/) { print $(i-1); exit } }' || true)
+      fi
+      printf '%s\n' "${kb:-0}"
+    }
     BASE_APPTAINER_TMP=""
     if [ -n "${APPTAINER_TMPDIR:-}" ]; then
       BASE_APPTAINER_TMP=$APPTAINER_TMPDIR
     elif [ -n "${SINGULARITY_TMPDIR:-}" ]; then
       BASE_APPTAINER_TMP=$SINGULARITY_TMPDIR
     else
+      best_local=""; best_kb=-1; min_kb=${AIMIP_MIN_TMP_KIB:-20971520}
       for cand in "${SLURM_TMPDIR:-}" "${TMPDIR:-}" /tmp /dev/shm; do
         [ -n "$cand" ] && [ -d "$cand" ] && [ -w "$cand" ] || continue
         shared_fs_type "$cand" >/dev/null 2>&1 && continue
-        BASE_APPTAINER_TMP=$cand
-        break
+        kb=$(avail_kib "$cand")
+        if [ "$kb" -ge "$min_kb" ]; then BASE_APPTAINER_TMP=$cand; break; fi
+        if [ "$kb" -gt "$best_kb" ]; then best_kb=$kb; best_local=$cand; fi
       done
-      [ -n "$BASE_APPTAINER_TMP" ] || BASE_APPTAINER_TMP=${TMPDIR:-/tmp}
+      if [ -z "$BASE_APPTAINER_TMP" ]; then
+        if [ "$BUILD" = 1 ] || [ ! -e "$SIF" ]; then
+          req_gib=$(awk -v k="$min_kb" 'BEGIN {printf "%.1f GiB", k / 1048576}')
+          if [ -n "$best_local" ] && [ "$best_kb" -ge 0 ]; then
+            avail_gib=$(awk -v k="$best_kb" 'BEGIN {printf "%.1f GiB", k / 1048576}')
+            avail_desc="$avail_gib ($best_kb KiB) free on $best_local"
+          else
+            avail_desc="0.0 GiB (no writable node-local temp directory found)"
+          fi
+          die "insufficient node-local temporary space to unpack/build container image: need at least $req_gib ($min_kb KiB), available $avail_desc — export APPTAINER_TMPDIR=<dir> to select an explicit directory"
+        fi
+        BASE_APPTAINER_TMP=${best_local:-${TMPDIR:-/tmp}}
+      fi
     fi
     mkdir -p "$BASE_APPTAINER_TMP" 2>/dev/null || die "cannot create APPTAINER_TMPDIR directory: $BASE_APPTAINER_TMP"
     if fst=$(shared_fs_type "$BASE_APPTAINER_TMP"); then
@@ -383,6 +422,12 @@ case "$RT" in
     export APPTAINER_TMPDIR=$CLEAN_APPTAINER_TMP SINGULARITY_TMPDIR=$CLEAN_APPTAINER_TMP
     # Keep layer cache next to the build rather than under $HOME where HPC quotas are small.
     export APPTAINER_CACHEDIR=${APPTAINER_CACHEDIR:-$PREFIX/build/cache} SINGULARITY_CACHEDIR=${SINGULARITY_CACHEDIR:-$PREFIX/build/cache}
+    MKSQ_ARGS=()
+    if [ "$BUILD" = 1 ] || [ ! -e "$SIF" ]; then
+      if ( cd "$CLEAN_APPTAINER_TMP" && "$RTB" build --help 2>&1 ) | grep -q -- '--mksquashfs-args'; then
+        MKSQ_ARGS=(--mksquashfs-args "-processors ${AIMIP_BUILD_THREADS:-4}")
+      fi
+    fi
     if [ "$BUILD" = 1 ]; then
       python3 "$REPO/container/gen_apptainer_def.py" "$REPO/container/Dockerfile" "$PREFIX/build/apptainer.def" "$BASE_ARG" || die "def generation failed"
       rm -rf "$PREFIX/build/ctx" && mkdir -p "$PREFIX/build/ctx" || die "cannot stage build context"
@@ -390,9 +435,9 @@ case "$RT" in
       find "$PREFIX/build/ctx" \( -name "__pycache__" -o -name "*.pyc" -o -name ".pytest_cache" \) -exec rm -rf {} + 2>/dev/null || true
       cd "$PREFIX/build/ctx" || exit 2
       echo "install-container: building $SIF (20-40 minutes; log $LOG)"
-      # Bound mksquashfs worker threads so shared login nodes do not hit per-user thread limits.
+      # Bound mksquashfs worker threads when supported so shared login nodes do not hit per-user thread limits.
       rm -f "$SIF.incoming"
-      nice "$RTB" build --mksquashfs-args "-processors ${AIMIP_BUILD_THREADS:-4}" "$SIF.incoming" "$PREFIX/build/apptainer.def" > "$LOG" 2>&1 \
+      nice "$RTB" build ${MKSQ_ARGS[@]+"${MKSQ_ARGS[@]}"} "$SIF.incoming" "$PREFIX/build/apptainer.def" > "$LOG" 2>&1 \
         || { rm -f "$SIF.incoming"; diagnose_apptainer_build_failure "$LOG" "image build failed (see $LOG)"; }
       check_sif_version "$SIF.incoming" \
         || { rm -f "$SIF.incoming"; die "built image does not hold aimip-claima $VERSION"; }
@@ -407,7 +452,7 @@ case "$RT" in
       # The published image: converted to a SIF here, no root and no compiler needed.
       echo "install-container: fetching docker://$IMAGE_REF into $SIF (log $LOG)"
       rm -f "$SIF.incoming"
-      nice "$RTB" build --mksquashfs-args "-processors ${AIMIP_BUILD_THREADS:-4}" "$SIF.incoming" "docker://$IMAGE_REF" > "$LOG" 2>&1 \
+      nice "$RTB" build ${MKSQ_ARGS[@]+"${MKSQ_ARGS[@]}"} "$SIF.incoming" "docker://$IMAGE_REF" > "$LOG" 2>&1 \
         || { rm -f "$SIF.incoming"; diagnose_apptainer_build_failure "$LOG" "could not fetch $IMAGE_REF (a private image needs '$RTB registry login docker://$REG_HOST'; or build it here with --build)"; }
       check_sif_version "$SIF.incoming" \
         || { rm -f "$SIF.incoming"; die "the image $IMAGE_REF does not hold aimip-claima $VERSION (check out the matching release of this repository)"; }
@@ -557,16 +602,17 @@ expand_run_root() {  # expand_run_root <template>; same substitutions as contain
 }
 SELFTEST_RUN_ROOT=$(expand_run_root "$RROOT")
 WTDIR=""
+WTEST_ALLOW_GP=0
 for c in "$PREFIX/build" "$SELFTEST_RUN_ROOT" "${TMPDIR:-}" /tmp; do
   [ -n "$c" ] && [ -d "$c" ] && selftest_dir_ok "$c" strict && { WTDIR=$(cd "$c" && pwd -P); break; }
 done
 if [ -z "$WTDIR" ] && [ "$ALLOW_GP" = 1 ]; then
   for c in "$PREFIX/build" "$SELFTEST_RUN_ROOT" "${TMPDIR:-}"; do
-    [ -n "$c" ] && [ -d "$c" ] && selftest_dir_ok "$c" setgid && { WTDIR=$(cd "$c" && pwd -P); break; }
+    [ -n "$c" ] && [ -d "$c" ] && selftest_dir_ok "$c" setgid && { WTDIR=$(cd "$c" && pwd -P); WTEST_ALLOW_GP=1; break; }
   done
 fi
 [ -n "$WTDIR" ] || die "no directory for the wrapper self-test: $PREFIX/build, $SELFTEST_RUN_ROOT, \$TMPDIR and /tmp each have a group- or world-writable parent, characters the wrapper refuses, or forbid execution; rerun with TMPDIR=<a directory of your own> (or pass --allow-group-parents if using a trusted setgid project directory)"
-WT=$(TMPDIR=$WTDIR bash "$REPO/tests/wrapper/test_wrapper.sh" 2>&1) || { echo "$WT" | grep -E "FAIL|WRAPPER"; die "wrapper self-test failed (in $WTDIR)"; }
+WT=$(TMPDIR=$WTDIR AIMIP_WTEST_ALLOW_GROUP_PARENTS=$WTEST_ALLOW_GP bash "$REPO/tests/wrapper/test_wrapper.sh" 2>&1) || { echo "$WT" | grep -E "FAIL|WRAPPER"; die "wrapper self-test failed (in $WTDIR)"; }
 echo "$WT" | tail -1
 "$PREFIX/bin/aimip" --version || die "self-test failed"
 ROLLBACK_ARMED=0

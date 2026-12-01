@@ -77,6 +77,30 @@
     ]
   },
   {
+    "name": "valid_mn5_omitted_mem_directive",
+    "accept": true,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-train-generated v1",
+      "#SBATCH --job-name=aimip-train-ace2-era5",
+      "#SBATCH --partition=acc",
+      "#SBATCH --account=ehpc01",
+      "#SBATCH --qos=acc_ehpc",
+      "#SBATCH --nodes=1",
+      "#SBATCH --ntasks-per-node=1",
+      "#SBATCH --gres=gpu:4",
+      "#SBATCH --cpus-per-task=80",
+      "#SBATCH --time=12:00:00",
+      "#SBATCH --array=1-2%1",
+      "#SBATCH --signal=B:TERM@120",
+      "#SBATCH --output={RUN_DIR}/slurm-%A_%a.out",
+      "#SBATCH --error={RUN_DIR}/slurm-%A_%a.err",
+      "",
+      "set -euo pipefail",
+      "exec \"{PREFIX}/bin/aimip\" exec-train \"{RUN_DIR}\""
+    ]
+  },
+  {
     "name": "refuse_inference_script_in_train_gate",
     "accept": false,
     "lines": [

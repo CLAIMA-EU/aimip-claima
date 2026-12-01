@@ -4,8 +4,10 @@
 set -u
 H=$(cd "$(dirname "$0")/../.." && pwd)
 umask 022   # before any mkdir so trial run directories are never created group-writable
+WTEST_AGP=${AIMIP_WTEST_ALLOW_GROUP_PARENTS:-0}
 W=$(mktemp -d "${TMPDIR:-/tmp}/aimip-wtest.XXXXXX") || exit 2
 case "$W" in */aimip-wtest.*) ;; *) echo "bad tmp dir $W"; exit 2;; esac
+chmod u=rwx,go=rx "$W" 2>/dev/null || true
 trap 'case "$W" in */aimip-wtest.*) rm -rf "$W";; esac' EXIT
 P=$W/pre.v1; mkdir -p "$P/bin" "$W/fakebin" "$W/runs" "$W/home"
 cat > "$W/fakebin/sbatch" <<'S'
@@ -20,8 +22,8 @@ chmod +x "$W/fakebin/sbatch" "$W/fakebin/fakert"
 printf 'INITIAL_SIF_IMAGE' > "$P/img.sif"
 if command -v sha256sum >/dev/null 2>&1; then sha256sum "$P/img.sif" | awk '{print $1}' > "$P/image.sha256"; else shasum -a 256 "$P/img.sif" | awk '{print $1}' > "$P/image.sha256"; fi
 sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
-    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" "$H/container/aimip-wrapper.in" > "$P/bin/aimip"; chmod +x "$P/bin/aimip"
-export PATH=$W/fakebin:$PATH FAKE_LOG=$W/log HOME=$W/home
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#$WTEST_AGP#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip"; chmod +x "$P/bin/aimip"
+export PATH=$W/fakebin:$PATH FAKE_LOG=$W/log HOME=$W/home AIMIP_MIN_TMP_KIB=${AIMIP_MIN_TMP_KIB:-1024}
 pass=0; fail=0
 ok()  { pass=$((pass+1)); echo "ok   $1"; }
 bad() { fail=$((fail+1)); echo "FAIL $1"; }
@@ -91,10 +93,11 @@ AIMIP_GEMINI_VERTEX_TOKEN_FILE=$W/notoken "$P/bin/aimip" chat >/dev/null 2>&1 &&
 grep -q "^umask g-w,o-w" "$P/bin/aimip" && ok "wrapper sets umask g-w,o-w" || bad "no umask in wrapper"
 mkjob "$W/runs/r18" '#!/bin/bash' '# aimip-generated v1' "$(ex r18)"; echo "x: 1" > "$W/runs/r18/config.yaml"; chmod 0666 "$W/runs/r18/config.yaml"
 expect_submit "0755 run dir with a 0666 config.yaml refused" 1 "$W/runs/r18"
-mkdir -p "$W/open/sub"; chmod 0777 "$W/open"; mkjob "$W/open/sub/r19" '#!/bin/bash' '# aimip-generated v1' "\"$P/bin/aimip\" exec-fme \"$W/open/sub/r19\""
-expect_submit "world-writable parent without sticky bit refused" 1 "$W/open/sub/r19"
-chmod 1777 "$W/open"
-expect_submit "world-writable parent WITH sticky bit accepted" 0 "$W/open/sub/r19"
+mkdir -p "$W/runs/open/sub"; chmod 0777 "$W/runs/open"; mkjob "$W/runs/open/sub/r19" '#!/bin/bash' '# aimip-generated v1' "\"$P/bin/aimip\" exec-fme \"$W/runs/open/sub/r19\""
+expect_submit "world-writable parent without sticky bit refused" 1 "$W/runs/open/sub/r19"
+chmod 1777 "$W/runs/open"
+expect_submit "world-writable parent WITH sticky bit accepted" 0 "$W/runs/open/sub/r19"
+rm -rf "$W/runs/open"
 mkdir -p "$W/shared/sub"; chmod 0777 "$W/shared"; ln -s "$W/shared/sub" "$W/runs/alias"
 mkjob "$W/runs/alias/r20" '#!/bin/bash' '# aimip-generated v1' "\"$P/bin/aimip\" exec-fme \"$W/runs/alias/r20\""
 expect_submit "caller-owned alias into a 0777 parent refused (physical ancestry)" 1 "$W/runs/alias/r20"
@@ -116,7 +119,7 @@ grep -q "^APPTAINERENV_GEMINI_API_KEY=SYNTHETIC_SECRET_123" "$FAKE_LOG.env" && o
 "$P/bin/aimip" models >/dev/null 2>&1
 grep -qx -- "--unsquash" "$FAKE_LOG.argv" && bad "--unsquash passed without UNSQUASH=1" || ok "no --unsquash unless UNSQUASH=1"
 sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
-    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#1#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-unsq"
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#1#" -e "s#@ALLOW_GROUP_PARENTS@#$WTEST_AGP#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-unsq"
 chmod +x "$P/bin/aimip-unsq"; rm -f "$FAKE_LOG.argv"
 "$P/bin/aimip-unsq" models >/dev/null 2>&1
 grep -qx -- "--unsquash" "$FAKE_LOG.argv" && bad "UNSQUASH=1 passed --unsquash on CPU models call" || ok "UNSQUASH=1 skips --unsquash on CPU metadata calls"
@@ -167,7 +170,13 @@ if [ -f "$H/install/install-container.sh" ]; then
   sed -n -e '/^selftest_dir_ok() {/,/^}/p' -e '/^expand_run_root() {/,/^}/p' "$H/install/install-container.sh" > "$W/selftest_fns.sh"
   . "$W/selftest_fns.sh"
   mkdir -p "$W/sel/plain" "$W/sel/with space" "$W/sel/gw/child"; chmod 777 "$W/sel/gw"
-  selftest_dir_ok "$W/sel/plain" && ok "self-test dir: plain private dir accepted" || bad "self-test dir: plain dir refused"
+  if [ "$WTEST_AGP" = 1 ]; then
+    ! selftest_dir_ok "$W/sel/plain" strict && selftest_dir_ok "$W/sel/plain" setgid \
+      && ok "self-test dir: setgid parent refused in strict mode and accepted in setgid mode" \
+      || bad "self-test dir: plain dir refused"
+  else
+    selftest_dir_ok "$W/sel/plain" && ok "self-test dir: plain private dir accepted" || bad "self-test dir: plain dir refused"
+  fi
   selftest_dir_ok "$W/sel/with space" && bad "self-test dir: path with a space accepted" || ok "self-test dir: path the wrapper refuses is skipped"
   selftest_dir_ok "$W/sel/gw/child" && bad "self-test dir: world-writable parent accepted" || ok "self-test dir: world-writable parent without sticky refused"
   chmod 755 "$W/sel/gw"
@@ -178,7 +187,7 @@ fi
 # Wrapper `ui` and `ls` refresh `sacct.txt` in one batched `sacct` call for active runs and skip finished/terminal runs
 mkdir -p "$W/uiruns/ui_1_to" "$W/uiruns/ui_2_can" "$W/uiruns/ui_3_done"
 sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
-    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/uiruns#" -e "s#@EXTRA_RO@##" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-ui"
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/uiruns#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#$WTEST_AGP#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-ui"
 chmod +x "$P/bin/aimip-ui"
 echo 9101 > "$W/uiruns/ui_1_to/slurm.jobid"; echo "9101|RUNNING|00:01:00|0:0" > "$W/uiruns/ui_1_to/sacct.txt"
 echo 9102 > "$W/uiruns/ui_2_can/slurm.jobid"
@@ -232,7 +241,7 @@ rm -f "$P/image.sha256" "$FAKE_LOG.argv"
 # Local detached submit fails closed when neither setsid nor python3 is available
 if command -v sha256sum >/dev/null 2>&1; then sha256sum "$P/img.sif" | awk '{print $1}' > "$P/image.sha256"; else shasum -a 256 "$P/img.sif" | awk '{print $1}' > "$P/image.sha256"; fi
 sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
-    -e "s#@SCHEDULER@#none#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-local"
+    -e "s#@SCHEDULER@#none#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#$WTEST_AGP#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-local"
 chmod +x "$P/bin/aimip-local"
 mkdir -p "$W/nosesbin"
 for ucmd in bash id mkdir head tr cut dirname ls awk sed sha256sum shasum mktemp cat chmod mv rm rmdir basename sleep; do
@@ -310,7 +319,7 @@ S
 chmod +x "$W/fakebin/fakedocker"
 DK_SHA=$(awk 'NF{print $1; exit}' "$P/image.sha256")
 sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#docker#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakedocker#" -e "s#@IMAGE@#sha256:$DK_SHA#" \
-    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-docker"
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#$WTEST_AGP#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-docker"
 chmod +x "$P/bin/aimip-docker"
 rm -f "$FAKE_LOG.argv"
 FAKE_DOCKER_SHA="$P/image.sha256" "$P/bin/aimip-docker" exec-train "$W/runs/r_train_tmp" >/dev/null 2>&1
@@ -322,6 +331,23 @@ awk -v want="AIMIP_HOME=$P" 'BEGIN {rc=1} prev=="-e" && $0==want {rc=0} {prev=$0
   && ok "exec-train (docker) sets -e AIMIP_HOME=<prefix>" || bad "exec-train (docker) missing -e AIMIP_HOME=$P"
 awk -v want="AIMIP_IMAGE_SHA=$EXP_IMG_SHA" 'BEGIN {rc=1} prev=="-e" && $0==want {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
   && ok "exec-train (docker) sets -e AIMIP_IMAGE_SHA=<64 hex> matching image.sha256" || bad "exec-train (docker) missing -e AIMIP_IMAGE_SHA=$EXP_IMG_SHA"
+rm -f "$FAKE_LOG.argv"
+( unset CUDA_VISIBLE_DEVICES APPTAINERENV_CUDA_VISIBLE_DEVICES SINGULARITYENV_CUDA_VISIBLE_DEVICES; "$P/bin/aimip" exec-train "$W/runs/r_train_tmp" >/dev/null 2>&1 )
+if grep -q '^AIMIP_HOST_CUDA_VISIBLE_DEVICES=' "$FAKE_LOG.argv"; then
+  bad "exec-train set AIMIP_HOST_CUDA_VISIBLE_DEVICES when CUDA_VISIBLE_DEVICES was unset"
+else
+  ok "exec-train omits AIMIP_HOST_CUDA_VISIBLE_DEVICES when CUDA_VISIBLE_DEVICES is unset"
+fi
+rm -f "$FAKE_LOG.argv"
+CUDA_VISIBLE_DEVICES="" "$P/bin/aimip" exec-train "$W/runs/r_train_tmp" >/dev/null 2>&1
+grep -qx 'AIMIP_HOST_CUDA_VISIBLE_DEVICES=' "$FAKE_LOG.argv" \
+  && ok "exec-train preserves empty CUDA_VISIBLE_DEVICES across apptainer wrapper" \
+  || bad "exec-train dropped empty CUDA_VISIBLE_DEVICES in apptainer wrapper"
+rm -f "$FAKE_LOG.argv"
+CUDA_VISIBLE_DEVICES="" FAKE_DOCKER_SHA="$P/image.sha256" "$P/bin/aimip-docker" exec-train "$W/runs/r_train_tmp" >/dev/null 2>&1
+awk 'BEGIN {rc=1} prev=="-e" && $0=="AIMIP_HOST_CUDA_VISIBLE_DEVICES=" {rc=0} {prev=$0} END {exit rc}' "$FAKE_LOG.argv" \
+  && ok "exec-train preserves empty CUDA_VISIBLE_DEVICES across docker wrapper" \
+  || bad "exec-train dropped empty CUDA_VISIBLE_DEVICES in docker wrapper"
 for nt_label in exec-fme models train-status; do
   rm -f "$FAKE_LOG.argv"
   case "$nt_label" in
@@ -360,11 +386,27 @@ for ro_train in "parity cbottle-3d" "parity --list" "parity cbottle-3d --plan-on
     bad "train $ro_train mounted data :rw"
   fi
 done
+rm -f "$FAKE_LOG.argv"
+par_conflict_err=$("$P/bin/aimip" train parity cbottle-3d --fetch-reference --plan-only 2>&1); par_conflict_rc=$?
+if [ "$par_conflict_rc" = 2 ] && [ ! -e "$FAKE_LOG.argv" ] && case "$par_conflict_err" in *"--fetch-reference and --plan-only cannot be combined"*"aimip train parity cbottle-3d --fetch-reference"*) true;; *) false;; esac; then
+  ok "train parity <model> --fetch-reference --plan-only rejected with clear message before container mount"
+else
+  bad "train parity --fetch-reference --plan-only not cleanly rejected: rc=$par_conflict_rc err=$par_conflict_err"
+fi
+par_conflict_json=$("$P/bin/aimip" train parity cbottle-3d --plan-only --fetch-reference --json 2>/dev/null); par_conflict_jrc=$?
+if [ "$par_conflict_jrc" = 2 ] && case "$par_conflict_json" in *'"ok":false'*'--fetch-reference and --plan-only cannot be combined'*'"field":"plan_only"'*) true;; *) false;; esac; then
+  ok "train parity <model> --plan-only --fetch-reference --json emits structured error"
+else
+  bad "train parity --plan-only --fetch-reference --json unexpected output: rc=$par_conflict_jrc out=$par_conflict_json"
+fi
+"$P/bin/aimip" train parity cbottle-3d --fetch-reference --plan-only --help >/dev/null 2>&1 \
+  && ok "train parity --fetch-reference --plan-only --help still passes through" \
+  || bad "train parity --fetch-reference --plan-only --help blocked"
 # setgid 2775 HPC project parent above $RUN_ROOT is refused by default, accepted only with ALLOW_GROUP_PARENTS=1, while 2775 inside $RUN_ROOT and plain 0775 parent stay refused
 mkdir -p "$W/gpfs_proj/alice/runs" "$W/plain_0775/alice/runs"
 chgrp "$(id -gn)" "$W/gpfs_proj" 2>/dev/null || true
 chmod 2775 "$W/gpfs_proj"; chmod 0755 "$W/gpfs_proj/alice" "$W/gpfs_proj/alice/runs"
-chmod 0775 "$W/plain_0775"; chmod 0755 "$W/plain_0775/alice" "$W/plain_0775/alice/runs"
+chmod a-s,u=rwx,g=rwx,o=rx "$W/plain_0775"; chmod a-s,u=rwx,go=rx "$W/plain_0775/alice" "$W/plain_0775/alice/runs"
 sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
     -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/gpfs_proj/alice/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#0#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-mn5-def"
 chmod +x "$P/bin/aimip-mn5-def"
@@ -432,6 +474,29 @@ EOF
 chmod +x "$W/lustrebin/df"
 ( unset APPTAINER_TMPDIR SINGULARITY_TMPDIR SLURM_TMPDIR; PATH="$W/lustrebin:$PATH" TMPDIR="$W/lustre_tmp" "$P/bin/aimip" models >/dev/null 2>&1 )
 grep -qx "APPTAINER_TMPDIR=/tmp" "$FAKE_LOG.env" && ok "wrapper skips Lustre TMPDIR and defaults APPTAINER_TMPDIR to /tmp" || bad "wrapper did not skip Lustre TMPDIR"
+mkdir -p "$W/spacebin" "$W/small_tmp" "$W/big_local"
+small_phys=$(cd "$W/small_tmp" && pwd -P); big_phys=$(cd "$W/big_local" && pwd -P)
+cat > "$W/spacebin/df" <<EOF
+#!/bin/bash
+has_T=0; tgt=""
+for a in "\$@"; do [ "\$a" = "-T" ] && has_T=1; tgt=\$a; done
+if [ "\$has_T" = 1 ]; then
+  printf 'Filesystem Type 1024-blocks Used Available Capacity Mounted on\n'
+  printf 'tmpfs tmpfs 1000 10 990 1%% /tmp\n'
+else
+  printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+  case "\$tgt" in
+    "$W/small_tmp"*|"$small_phys"*) printf 'tmpfs 2097152 1048576 1048576 50%% /small\n';;
+    "$W/big_local"*|"$big_phys"*)   printf 'tmpfs 67108864 1048576 66060288 2%% /big\n';;
+    *)                              printf 'tmpfs 2097152 1048576 1048576 50%% /tmp\n';;
+  esac
+fi
+EOF
+chmod +x "$W/spacebin/df"
+( unset AIMIP_MIN_TMP_KIB APPTAINER_TMPDIR SINGULARITY_TMPDIR; PATH="$W/spacebin:$PATH" SLURM_TMPDIR="$W/small_tmp" TMPDIR="$W/big_local" "$P/bin/aimip" models >/dev/null 2>&1 )
+grep -qx "APPTAINER_TMPDIR=$W/big_local" "$FAKE_LOG.env" \
+  && ok "wrapper skips small 1 GiB SLURM_TMPDIR in favor of 63 GiB local TMPDIR" \
+  || bad "wrapper picked small SLURM_TMPDIR over spacious local TMPDIR"
 lustre_warn=$(PATH="$W/lustrebin:$PATH" APPTAINER_TMPDIR="$W/lustre_tmp" "$P/bin/aimip" models 2>&1 >/dev/null)
 case "$lustre_warn" in *warning*APPTAINER_TMPDIR*shared\ filesystem*lustre*) ok "wrapper warns when APPTAINER_TMPDIR is on Lustre";; *) bad "wrapper missing Lustre warning: $lustre_warn";; esac
 # federated $HOME containing '@' names allowed characters and suggests --run-root
@@ -496,6 +561,353 @@ printf '{"state":"submitted_local","local_host":"remote-login-node-99","local_pi
 chmod 0600 "$W/runs/r_otherhost/local.pid" "$W/runs/r_otherhost/submit-intent.json"
 "$P/bin/aimip" status r_otherhost >/dev/null 2>&1
 [ ! -e "$W/runs/r_otherhost/local-exited.txt" ] && ok "local.pid from another launch host does not write local-exited.txt" || bad "cross-host local.pid wrote local-exited.txt"
+# Clean-container inference forwards CUDA_VISIBLE_DEVICES (including comma lists without --env splitting) and SLURM_JOB_ID
+mkdir -p "$W/runs/r_sif_ok"; chmod 0700 "$W/runs/r_sif_ok"
+rm -f "$FAKE_LOG.argv" "$FAKE_LOG.env"
+CUDA_VISIBLE_DEVICES="0,2" SLURM_JOB_ID="987654" "$P/bin/aimip" exec-fme "$W/runs/r_sif_ok" >/dev/null 2>&1
+grep -qx "APPTAINERENV_CUDA_VISIBLE_DEVICES=0,2" "$FAKE_LOG.env" \
+  && grep -qx "SINGULARITYENV_CUDA_VISIBLE_DEVICES=0,2" "$FAKE_LOG.env" \
+  && awk 'BEGIN{rc=1} prev=="--env" && $0=="SLURM_JOB_ID=987654" {rc=0} {prev=$0} END{exit rc}' "$FAKE_LOG.argv" \
+  && awk 'prev=="--env" && index($0,",")>0 {found=1} {prev=$0} END{exit found}' "$FAKE_LOG.argv" \
+  && ok "exec-fme (apptainer) forwards CUDA_VISIBLE_DEVICES=0,2 via APPTAINERENV_ without --env comma and passes SLURM_JOB_ID" \
+  || bad "exec-fme (apptainer) failed to forward CUDA_VISIBLE_DEVICES=0,2 or SLURM_JOB_ID"
+rm -f "$FAKE_LOG.argv"
+FAKE_DOCKER_SHA="$P/image.sha256" CUDA_VISIBLE_DEVICES="0,2" SLURM_JOB_ID="987654" "$P/bin/aimip-docker" exec-fme "$W/runs/r_sif_ok" >/dev/null 2>&1
+awk 'BEGIN{rc=1} prev=="-e" && $0=="CUDA_VISIBLE_DEVICES=0,2" {c=1} prev=="-e" && $0=="SLURM_JOB_ID=987654" {s=1} {prev=$0} END{if(c&&s) rc=0; exit rc}' "$FAKE_LOG.argv" \
+  && ok "exec-fme (docker) forwards -e CUDA_VISIBLE_DEVICES=0,2 and -e SLURM_JOB_ID=987654" \
+  || bad "exec-fme (docker) missing -e CUDA_VISIBLE_DEVICES=0,2 or SLURM_JOB_ID"
+cc_cvd=$(CUDA_VISIBLE_DEVICES="0,2" SLURM_JOB_ID="987654" "$P/bin/aimip" container-cmd run ace2-era5 --local 2>&1)
+case "$cc_cvd" in
+  *"APPTAINERENV_CUDA_VISIBLE_DEVICES=0,2"*"SLURM_JOB_ID=987654"*) ok "container-cmd displays comma CUDA_VISIBLE_DEVICES and SLURM_JOB_ID";;
+  *) bad "container-cmd missing CUDA_VISIBLE_DEVICES=0,2 or SLURM_JOB_ID: $cc_cvd";;
+esac
+# train-plan.json container settings: extra_binds mounted :ro, --rocm gpu_flag honored, unpack_once_per_node builds sandbox once and reuses it without --unsquash
+mkdir -p "$W/ext_train_ro" "$W/unpk_tmp" "$W/runs/r_train_jup" "$W/rocmbin"
+chmod 0700 "$W/runs/r_train_jup"
+cat > "$W/rocmbin/rocminfo" <<'S'
+#!/bin/bash
+printf 'Agent 1\n  Name: gfx90a\n  Device Type: GPU\n'
+S
+cat > "$W/rocmbin/fakert_sbox" <<'S'
+#!/bin/bash
+echo "$@" >> "$FAKE_LOG.sbox_calls"
+if [ "${1:-}" = "build" ] && [ "${2:-}" = "--sandbox" ]; then
+  mkdir -p "$3"; exit 0
+fi
+printf '%s\n' "$@" > "$FAKE_LOG.argv"; env > "$FAKE_LOG.env"; echo FAKERT_OK
+S
+chmod +x "$W/rocmbin/rocminfo" "$W/rocmbin/fakert_sbox"
+sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/rocmbin/fakert_sbox#" -e "s#@IMAGE@#$P/img.sif#" \
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#1#" -e "s#@ALLOW_GROUP_PARENTS@#$WTEST_AGP#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-sbox"
+chmod +x "$P/bin/aimip-sbox"
+cat > "$W/runs/r_train_jup/train-plan.json" <<EOF
+{"resources":{"container":{"gpu_flag":"--rocm","unpack_once_per_node":true,"extra_binds":["$W/ext_train_ro"]}}}
+EOF
+chmod 0600 "$W/runs/r_train_jup/train-plan.json"
+rm -f "$FAKE_LOG.sbox_calls" "$FAKE_LOG.argv"
+PATH="$W/rocmbin:$PATH" APPTAINER_TMPDIR="$W/unpk_tmp" "$P/bin/aimip-sbox" exec-train "$W/runs/r_train_jup" >/dev/null 2>&1
+PATH="$W/rocmbin:$PATH" APPTAINER_TMPDIR="$W/unpk_tmp" "$P/bin/aimip-sbox" exec-train "$W/runs/r_train_jup" >/dev/null 2>&1
+[ "$(grep -c '^build --sandbox ' "$FAKE_LOG.sbox_calls" 2>/dev/null || echo 0)" = "1" ] \
+  && ! grep -qx -- "--unsquash" "$FAKE_LOG.argv" \
+  && grep -qx -- "--rocm" "$FAKE_LOG.argv" \
+  && grep -qx "$W/ext_train_ro:$W/ext_train_ro:ro" "$FAKE_LOG.argv" \
+  && ok "exec-train unpacks sandbox once per node, skips --unsquash, passes --rocm, and mounts container.extra_binds :ro" \
+  || bad "exec-train container settings failed"
+# exec-train forwards SLURM_JOB_END_TIME; train commands forward/mount AIMIP_TRAIN_SITE_CONFIG :ro and rebase relative --out
+mkdir -p "$W/runs/r_end_time"; chmod 0700 "$W/runs/r_end_time"
+rm -f "$FAKE_LOG.argv"
+SLURM_JOB_END_TIME="1798761600" "$P/bin/aimip" exec-train "$W/runs/r_end_time" >/dev/null 2>&1
+awk 'BEGIN{rc=1} prev=="--env" && $0=="AIMIP_HOST_SLURM_JOB_END_TIME=1798761600" {rc=0} {prev=$0} END{exit rc}' "$FAKE_LOG.argv" \
+  && ok "exec-train forwards AIMIP_HOST_SLURM_JOB_END_TIME" \
+  || bad "exec-train missing AIMIP_HOST_SLURM_JOB_END_TIME"
+mkdir -p "$W/ts_cwd"; ts_cwd_phys=$(cd "$W/ts_cwd" && pwd -P)
+printf '{"schema":"aimip-train-site v1"}\n' > "$W/ts_cwd/custom-ts.json"
+rm -f "$FAKE_LOG.argv"
+( cd "$W/ts_cwd" && AIMIP_TRAIN_SITE_CONFIG="$ts_cwd_phys/custom-ts.json" "$P/bin/aimip" train parity cbottle-3d --plan-only --out ./par-out >/dev/null 2>&1 )
+grep -qx "$ts_cwd_phys/custom-ts.json:$ts_cwd_phys/custom-ts.json:ro" "$FAKE_LOG.argv" \
+  && awk -v w="AIMIP_TRAIN_SITE_CONFIG=$ts_cwd_phys/custom-ts.json" 'BEGIN{rc=1} prev=="--env" && $0==w {rc=0} {prev=$0} END{exit rc}' "$FAKE_LOG.argv" \
+  && grep -qx "$ts_cwd_phys/par-out" "$FAKE_LOG.argv" \
+  && ok "train parity mounts AIMIP_TRAIN_SITE_CONFIG :ro and rebases relative --out to caller PWD" \
+  || bad "train parity failed AIMIP_TRAIN_SITE_CONFIG mount or relative --out rebase"
+# cancel supports train-job.id on training run directories and refuses terminal training runs
+cat > "$W/fakebin/scancel" <<'S'
+#!/bin/bash
+printf '%s\n' "$@" > "$FAKE_LOG.scancel"
+exit 0
+S
+chmod +x "$W/fakebin/scancel"
+mkdir -p "$W/runs/r_train_cancel/train-state"; chmod 0700 "$W/runs/r_train_cancel" "$W/runs/r_train_cancel/train-state"
+printf '{"schema":"aimip-train-plan v1"}\n' > "$W/runs/r_train_cancel/train-plan.json"
+printf '76543\n' > "$W/runs/r_train_cancel/train-job.id"
+chmod 0600 "$W/runs/r_train_cancel/train-plan.json" "$W/runs/r_train_cancel/train-job.id"
+rm -f "$FAKE_LOG.scancel"
+"$P/bin/aimip" cancel "$W/runs/r_train_cancel" >/dev/null 2>&1 \
+  && grep -qx "76543" "$FAKE_LOG.scancel" \
+  && [ -f "$W/runs/r_train_cancel/cancel-requested.txt" ] \
+  && ok "aimip cancel cancels active training run via train-job.id" \
+  || bad "aimip cancel failed on train-job.id"
+printf '{"epoch":1}\n' > "$W/runs/r_train_cancel/train-state/COMPLETE"
+"$P/bin/aimip" cancel "$W/runs/r_train_cancel" >/dev/null 2>&1 \
+  && bad "aimip cancel accepted completed training run" \
+  || ok "aimip cancel refuses completed training run"
+# Child-environment simulator for BOTH apptainer (--cleanenv + APPTAINERENV_* + no-comma --env) and docker (-e),
+# testing CUDA_VISIBLE_DEVICES, ROCR_VISIBLE_DEVICES, HIP_VISIBLE_DEVICES (empty "", comma "0,2"/"4,5", --rocm exec-train, explicit APPTAINERENV_*)
+mkdir -p "$W/simbin" "$W/runs/r_sim_fme" "$W/runs/r_sim_rocm"; chmod 0700 "$W/runs/r_sim_fme" "$W/runs/r_sim_rocm"
+cat > "$W/runs/r_sim_rocm/train-plan.json" <<EOF
+{"resources":{"container":{"gpu_flag":"--rocm","unpack_once_per_node":false,"extra_binds":[]}}}
+EOF
+chmod 0600 "$W/runs/r_sim_rocm/train-plan.json"
+cat > "$W/simbin/sim_apptainer" <<'S'
+#!/bin/bash
+set -u
+declare -a cenv=()
+for gvar in CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES; do
+  sv="SINGULARITYENV_$gvar"; av="APPTAINERENV_$gvar"
+  [ "${!sv+x}" = x ] && cenv+=("$gvar=${!sv}")
+  [ "${!av+x}" = x ] && cenv+=("$gvar=${!av}")
+done
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -s|exec|--containall|--cleanenv|--no-home|--nv|--rocm|--unsquash) shift;;
+    -B|--pwd) shift 2;;
+    --env)
+      case "$2" in *,*) echo "COMMA_IN_APPTAINER_ENV:$2" > "$SIM_CHILD_ENV"; exit 99;; esac
+      cenv+=("$2"); shift 2;;
+    *) break;;
+  esac
+done
+shift  # image
+env -i ${cenv[@]+"${cenv[@]}"} /bin/bash -c '
+  for v in CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES AIMIP_HOST_CUDA_VISIBLE_DEVICES AIMIP_HOST_ROCR_VISIBLE_DEVICES AIMIP_HOST_HIP_VISIBLE_DEVICES; do
+    if [ "${!v+x}" = x ]; then printf "%s=<%s>\n" "$v" "${!v}"; else printf "%s=<UNSET>\n" "$v"; fi
+  done
+' > "$SIM_CHILD_ENV"
+S
+cat > "$W/simbin/sim_docker" <<'S'
+#!/bin/bash
+set -u
+if [ "${1:-}" = "image" ] && [ "${2:-}" = "inspect" ]; then cat "$FAKE_DOCKER_SHA"; exit 0; fi
+declare -a cenv=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    run|--rm|-i|-it) shift;;
+    --user|--network|-w|--gpus|--entrypoint|-v) shift 2;;
+    --userns=*|--device=*) shift;;
+    -e)
+      case "$2" in *=*) cenv+=("$2");; *) [ "${!2+x}" = x ] && cenv+=("$2=${!2}");; esac
+      shift 2;;
+    *) break;;
+  esac
+done
+env -i ${cenv[@]+"${cenv[@]}"} /bin/bash -c '
+  for v in CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES AIMIP_HOST_CUDA_VISIBLE_DEVICES AIMIP_HOST_ROCR_VISIBLE_DEVICES AIMIP_HOST_HIP_VISIBLE_DEVICES; do
+    if [ "${!v+x}" = x ]; then printf "%s=<%s>\n" "$v" "${!v}"; else printf "%s=<UNSET>\n" "$v"; fi
+  done
+' > "$SIM_CHILD_ENV"
+S
+chmod +x "$W/simbin/sim_apptainer" "$W/simbin/sim_docker"
+sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/simbin/sim_apptainer#" -e "s#@IMAGE@#$P/img.sif#" \
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#$WTEST_AGP#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-sim-app"
+sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#docker#" -e "s#@RUNTIME_BIN@#$W/simbin/sim_docker#" -e "s#@IMAGE@#sha256:$DK_SHA#" \
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#$WTEST_AGP#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-sim-dk"
+chmod +x "$P/bin/aimip-sim-app" "$P/bin/aimip-sim-dk"
+export SIM_CHILD_ENV="$W/sim_child.env" FAKE_DOCKER_SHA="$P/image.sha256"
+( unset CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES; APPTAINERENV_CUDA_VISIBLE_DEVICES="0,2" "$P/bin/aimip-sim-app" exec-fme "$W/runs/r_sim_fme" >/dev/null 2>&1 )
+grep -qx "CUDA_VISIBLE_DEVICES=<0,2>" "$SIM_CHILD_ENV" \
+  && ok "apptainer child preserves explicit APPTAINERENV_CUDA_VISIBLE_DEVICES=0,2 when host CUDA_VISIBLE_DEVICES is unset" \
+  || bad "apptainer child lost APPTAINERENV_CUDA_VISIBLE_DEVICES: $(tr '\n' ' ' < "$SIM_CHILD_ENV" 2>/dev/null)"
+( unset CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES HIP_VISIBLE_DEVICES; APPTAINERENV_CUDA_VISIBLE_DEVICES="0,2" "$P/bin/aimip-sim-dk" exec-fme "$W/runs/r_sim_fme" >/dev/null 2>&1 )
+grep -qx "CUDA_VISIBLE_DEVICES=<0,2>" "$SIM_CHILD_ENV" \
+  && ok "docker child preserves explicit APPTAINERENV_CUDA_VISIBLE_DEVICES=0,2 when host CUDA_VISIBLE_DEVICES is unset" \
+  || bad "docker child lost APPTAINERENV_CUDA_VISIBLE_DEVICES"
+for sim_w in "$P/bin/aimip-sim-app" "$P/bin/aimip-sim-dk"; do
+  CUDA_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="4,5" HIP_VISIBLE_DEVICES="0,1" "$sim_w" exec-fme "$W/runs/r_sim_fme" >/dev/null 2>&1
+  if grep -qx "CUDA_VISIBLE_DEVICES=<>" "$SIM_CHILD_ENV" && grep -qx "ROCR_VISIBLE_DEVICES=<4,5>" "$SIM_CHILD_ENV" && grep -qx "HIP_VISIBLE_DEVICES=<0,1>" "$SIM_CHILD_ENV"; then
+    ok "$(basename "$sim_w") exec-fme preserves empty CUDA and comma ROCR/HIP masks in child env"
+  else
+    bad "$(basename "$sim_w") exec-fme child env wrong: $(tr '\n' ' ' < "$SIM_CHILD_ENV" 2>/dev/null)"
+  fi
+  PATH="$W/rocmbin:$PATH" ROCR_VISIBLE_DEVICES="5" HIP_VISIBLE_DEVICES="" "$sim_w" exec-train "$W/runs/r_sim_rocm" >/dev/null 2>&1
+  if grep -qx "ROCR_VISIBLE_DEVICES=<5>" "$SIM_CHILD_ENV" && grep -qx "HIP_VISIBLE_DEVICES=<>" "$SIM_CHILD_ENV" && grep -qx "AIMIP_HOST_ROCR_VISIBLE_DEVICES=<5>" "$SIM_CHILD_ENV" && grep -qx "AIMIP_HOST_HIP_VISIBLE_DEVICES=<>" "$SIM_CHILD_ENV"; then
+    ok "$(basename "$sim_w") --rocm exec-train preserves ROCR=5 and empty HIP masks in child env"
+  else
+    bad "$(basename "$sim_w") --rocm exec-train child env wrong: $(tr '\n' ' ' < "$SIM_CHILD_ENV" 2>/dev/null)"
+  fi
+done
+cc_rocm=$(ROCR_VISIBLE_DEVICES="4,5" HIP_VISIBLE_DEVICES="" "$P/bin/aimip" container-cmd exec-fme "$W/runs/r_sim_fme" 2>&1)
+case "$cc_rocm" in
+  *"APPTAINERENV_ROCR_VISIBLE_DEVICES=4,5"*"APPTAINERENV_HIP_VISIBLE_DEVICES=''"*)
+    ok "container-cmd prints comma ROCR and empty HIP env prefixes";;
+  *) bad "container-cmd missing ROCR/HIP prefixes: $cc_rocm";;
+esac
+# Host train submit keeps train-job.id=pending on empty stderr, signal death, or Connection reset by peer; clears only on definite rejection
+mkdir -p "$W/tsub_bin" "$W/runs/r_tsub"; chmod 0700 "$W/runs/r_tsub"
+printf '#!/bin/bash\n# aimip-train-generated v1\nexec "%s/bin/aimip" exec-train "%s/runs/r_tsub"\n' "$P" "$W" > "$W/runs/r_tsub/train.sbatch"
+printf '{"schema":"aimip-train-plan v1"}\n' > "$W/runs/r_tsub/train-plan.json"
+chmod 0600 "$W/runs/r_tsub/train.sbatch" "$W/runs/r_tsub/train-plan.json"
+cat > "$W/tsub_bin/fakert_ver" <<'S'
+#!/bin/bash
+echo "TRAIN_VERIFIED aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+S
+chmod +x "$W/tsub_bin/fakert_ver"
+sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/tsub_bin/fakert_ver#" -e "s#@IMAGE@#$P/img.sif#" \
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#0#" -e "s#@ALLOW_GROUP_PARENTS@#$WTEST_AGP#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-tsub"
+chmod +x "$P/bin/aimip-tsub"
+printf '#!/bin/sh\necho "sbatch: error: Batch job submission failed: Invalid account or account/partition combination specified" >&2\nexit 1\n' > "$W/tsub_bin/sbatch"
+chmod +x "$W/tsub_bin/sbatch"
+PATH="$W/tsub_bin:$PATH" "$P/bin/aimip-tsub" train submit "$W/runs/r_tsub" >/dev/null 2>&1
+[ ! -e "$W/runs/r_tsub/train-job.id" ] && ok "train submit clears train-job.id on definite Invalid account rejection" || bad "train submit kept train-job.id on definite rejection"
+for amb_case in "empty" "reset" "sigkill"; do
+  rm -f "$W/runs/r_tsub/train-job.id"
+  case "$amb_case" in
+    empty) printf '#!/bin/sh\nexit 1\n' > "$W/tsub_bin/sbatch";;
+    reset) printf '#!/bin/sh\necho "sbatch: error: Batch job submission failed: Connection reset by peer" >&2\nexit 1\n' > "$W/tsub_bin/sbatch";;
+    sigkill) printf '#!/bin/sh\nkill -9 $$\n' > "$W/tsub_bin/sbatch";;
+  esac
+  chmod +x "$W/tsub_bin/sbatch"
+  amb_out=$(PATH="$W/tsub_bin:$PATH" "$P/bin/aimip-tsub" train submit "$W/runs/r_tsub" 2>&1); amb_rc=$?
+  if [ "$amb_rc" = 1 ] && [ "$(cat "$W/runs/r_tsub/train-job.id" 2>/dev/null)" = "pending" ] && case "$amb_out" in *squeue*) true;; *) false;; esac; then
+    ok "train submit keeps train-job.id=pending and advises squeue on ambiguous $amb_case exit"
+  else
+    bad "train submit failed $amb_case safety: rc=$amb_rc jobid=$(cat "$W/runs/r_tsub/train-job.id" 2>/dev/null) out=$amb_out"
+  fi
+done
+# Wrapper rebases relative --data, --valid-data, and --checkpoint against HOST_PWD without adding ad-hoc RO_FILES mounts
+mkdir -p "$W/rel_train_cwd/era5" "$W/rel_train_cwd/era5_val"
+rel_tc_phys=$(cd "$W/rel_train_cwd" && pwd -P)
+printf 'CKPT\n' > "$W/rel_train_cwd/start.ckpt"
+rm -f "$FAKE_LOG.argv"
+( cd "$W/rel_train_cwd" && "$P/bin/aimip" train new ace2-era5 --out "$W/runs/r_rel_tnew" --data ./era5 --valid-data=./era5_val --checkpoint ./start.ckpt --epochs 1 --lr 1e-4 >/dev/null 2>&1 )
+grep -qx "$rel_tc_phys/era5" "$FAKE_LOG.argv" \
+  && grep -qx -- "--valid-data=$rel_tc_phys/era5_val" "$FAKE_LOG.argv" \
+  && grep -qx "$rel_tc_phys/start.ckpt" "$FAKE_LOG.argv" \
+  && ! grep -q "$rel_tc_phys/era5:" "$FAKE_LOG.argv" \
+  && ok "train new rebases --data, --valid-data=, and --checkpoint against HOST_PWD without bypassing visibility mounts" \
+  || bad "train new failed to rebase --data/--valid-data/--checkpoint: $(tr '\n' ' ' < "$FAKE_LOG.argv" 2>/dev/null)"
+# train status refreshes host sacct.txt for array job; cancel cancels remaining array tasks when only task 1 is CANCELLED
+mkdir -p "$W/runs/r_arr_reconcile/train-state/segments"; chmod 0700 "$W/runs/r_arr_reconcile" "$W/runs/r_arr_reconcile/train-state" "$W/runs/r_arr_reconcile/train-state/segments"
+printf '{"schema":"aimip-train-plan v1","resources":{"segments":3}}\n' > "$W/runs/r_arr_reconcile/train-plan.json"
+printf '88440\n' > "$W/runs/r_arr_reconcile/train-job.id"
+printf '{"job_id":"88440","task_id":"1","seq":1,"status":"running"}\n' > "$W/runs/r_arr_reconcile/train-state/segments/88440_1.json"
+chmod 0600 "$W/runs/r_arr_reconcile/train-plan.json" "$W/runs/r_arr_reconcile/train-job.id" "$W/runs/r_arr_reconcile/train-state/segments/88440_1.json"
+cat > "$W/fakebin/sacct" <<'S'
+#!/bin/bash
+printf '88440_1|CANCELLED by 1000|00:05:00|0:15\n88440_[2-3]|PENDING|00:00:00|0:0\n'
+S
+chmod +x "$W/fakebin/sacct"
+"$P/bin/aimip" train status r_arr_reconcile >/dev/null 2>&1
+grep -q '^88440_1|CANCELLED' "$W/runs/r_arr_reconcile/sacct.txt" && grep -q '^88440_\[2-3\]|PENDING' "$W/runs/r_arr_reconcile/sacct.txt" \
+  && ok "train status writes whole-array host sacct.txt" || bad "train status did not write array sacct.txt"
+rm -f "$FAKE_LOG.scancel"
+"$P/bin/aimip" cancel r_arr_reconcile >/dev/null 2>&1 && grep -qx "88440" "$FAKE_LOG.scancel" \
+  && ok "aimip cancel cancels remaining queued array tasks when task 1 is CANCELLED and [2-3] are PENDING" \
+  || bad "aimip cancel refused active array with pending remainder"
+cat > "$W/fakebin/sacct" <<'S'
+#!/bin/bash
+printf '88440_1|CANCELLED by 1000|00:05:00|0:15\n88440_[2-3]|CANCELLED by 1000|00:00:00|0:0\n'
+S
+chmod +x "$W/fakebin/sacct"
+"$P/bin/aimip" cancel r_arr_reconcile >/dev/null 2>&1 \
+  && bad "aimip cancel accepted wholly cancelled training array" \
+  || ok "aimip cancel refuses once all array tasks [1-3] are terminal"
+cat > "$W/fakebin/sacct" <<'S'
+#!/bin/bash
+printf '88440_1|OUT_OF_MEMORY|00:05:00|0:125\n'
+S
+cat > "$W/fakebin/squeue" <<'S'
+#!/bin/bash
+exit 0
+S
+chmod +x "$W/fakebin/sacct" "$W/fakebin/squeue"
+"$P/bin/aimip" train status r_arr_reconcile >/dev/null 2>&1
+grep -qx '# confirmed:88440' "$W/runs/r_arr_reconcile/squeue.txt" \
+  && ok "train status writes # confirmed:<job> squeue.txt when squeue confirms empty queue" \
+  || bad "train status did not write # confirmed:88440 squeue.txt"
+cat > "$W/fakebin/squeue" <<'S'
+#!/bin/bash
+echo "slurm_load_jobs error: Socket timed out" >&2
+exit 1
+S
+chmod +x "$W/fakebin/squeue"
+"$P/bin/aimip" train status r_arr_reconcile >/dev/null 2>&1
+[ ! -e "$W/runs/r_arr_reconcile/squeue.txt" ] \
+  && ok "train status invalidates stale squeue.txt when squeue refresh fails" \
+  || bad "train status left stale squeue.txt on failed squeue refresh"
+cat > "$W/fakebin/squeue" <<'S'
+#!/bin/bash
+echo "slurm_load_jobs error: Invalid job id specified" >&2
+exit 1
+S
+chmod +x "$W/fakebin/squeue"
+"$P/bin/aimip" train status r_arr_reconcile >/dev/null 2>&1
+grep -qx '# confirmed:88440' "$W/runs/r_arr_reconcile/squeue.txt" \
+  && ok "train status writes # confirmed:<job> on Slurm Invalid job id" \
+  || bad "train status did not write # confirmed:88440 on Invalid job id"
+mkdir -p "$W/nosqbin"
+for ucmd in id mkdir rm mv cp cat head tail tr cut dirname basename readlink ls awk sed grep pwd uname df stat mktemp chmod sha256sum shasum; do
+  upath=$(command -v "$ucmd" 2>/dev/null || true)
+  [ -n "$upath" ] && ln -s "$upath" "$W/nosqbin/$ucmd"
+done
+ln -s "$W/fakebin/sacct" "$W/nosqbin/sacct"
+ln -s "$W/fakebin/fakert" "$W/nosqbin/fakert"
+PATH="$W/nosqbin" "$P/bin/aimip" train status r_arr_reconcile >/dev/null 2>&1
+[ ! -e "$W/runs/r_arr_reconcile/squeue.txt" ] \
+  && ok "train status invalidates stale squeue.txt when squeue is unavailable" \
+  || bad "train status left stale squeue.txt when squeue was unavailable"
+rm -f "$W/fakebin/sacct" "$W/fakebin/squeue"
+# Default 20 GiB threshold fails BEFORE unpacking with required & available space when all local candidates are undersized; explicit APPTAINER_TMPDIR retained
+mkdir -p "$W/undersizebin" "$W/under_tmp"
+under_phys=$(cd "$W/under_tmp" && pwd -P)
+cat > "$W/undersizebin/df" <<EOF
+#!/bin/bash
+has_T=0; tgt=""
+for a in "\$@"; do [ "\$a" = "-T" ] && has_T=1; tgt=\$a; done
+if [ "\$has_T" = 1 ]; then
+  printf 'Filesystem Type 1024-blocks Used Available Capacity Mounted on\n'
+  printf 'tmpfs tmpfs 10485760 5242880 5242880 50%% /tmp\n'
+else
+  printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+  case "\$tgt" in
+    "$W/under_tmp"*|"$under_phys"*) printf 'tmpfs 10485760 5242880 5242880 50%% /under\n';;
+    *)                              printf 'tmpfs 2097152 1048576 1048576 50%% /tmp\n';;
+  esac
+fi
+EOF
+chmod +x "$W/undersizebin/df"
+rm -f "$FAKE_LOG.argv"
+under_err=$(unset AIMIP_MIN_TMP_KIB APPTAINER_TMPDIR SINGULARITY_TMPDIR SLURM_TMPDIR; PATH="$W/undersizebin:$PATH" TMPDIR="$W/under_tmp" "$P/bin/aimip-unsq" exec-fme "$W/runs/r1" 2>&1); under_rc=$?
+if [ "$under_rc" = 2 ] && [ ! -e "$FAKE_LOG.argv" ] && case "$under_err" in *"20.0 GiB"*"5.0 GiB"*) true;; *) false;; esac; then
+  ok "undersized local tmp candidates (<20 GiB) fail before --unsquash naming required 20.0 GiB and available 5.0 GiB"
+else
+  bad "undersized local tmp did not fail before unpack: rc=$under_rc err=$under_err"
+fi
+( unset AIMIP_MIN_TMP_KIB SINGULARITY_TMPDIR; PATH="$W/undersizebin:$PATH" APPTAINER_TMPDIR="$W/under_tmp" "$P/bin/aimip-unsq" exec-fme "$W/runs/r1" >/dev/null 2>&1 ) \
+  && ok "explicit APPTAINER_TMPDIR is retained even below 20 GiB" \
+  || bad "explicit APPTAINER_TMPDIR rejected below 20 GiB"
+rm -f "$FAKE_LOG.argv"
+sh_under_err=$(unset AIMIP_MIN_TMP_KIB APPTAINER_TMPDIR SINGULARITY_TMPDIR SLURM_TMPDIR; PATH="$W/undersizebin:$PATH" TMPDIR="$W/under_tmp" "$P/bin/aimip-unsq" container-shell </dev/null 2>&1); sh_under_rc=$?
+if [ "$sh_under_rc" = 2 ] && [ ! -e "$FAKE_LOG.argv" ] && case "$sh_under_err" in *"20.0 GiB"*"5.0 GiB"*) true;; *) false;; esac; then
+  ok "container-shell with --unsquash fails before unpacking on undersized local tmp (<20 GiB)"
+else
+  bad "container-shell with --unsquash did not fail before unpack: rc=$sh_under_rc err=$sh_under_err"
+fi
+( unset AIMIP_MIN_TMP_KIB APPTAINER_TMPDIR SINGULARITY_TMPDIR SLURM_TMPDIR; PATH="$W/undersizebin:$PATH" TMPDIR="$W/under_tmp" "$P/bin/aimip-unsq" container-cmd models >/dev/null 2>&1 ) \
+  && ok "container-cmd prints without triggering unpack space failure" \
+  || bad "container-cmd failed on undersized local tmp"
+if [ "${WTEST_SUB_GUARD:-0}" = 0 ]; then
+  mkdir -p "$W/sgid_wtest_tmp"
+  chgrp "$(id -gn)" "$W/sgid_wtest_tmp" 2>/dev/null || true
+  chmod 2775 "$W/sgid_wtest_tmp" 2>/dev/null || true
+  case "$(ls -ld "$W/sgid_wtest_tmp" | cut -c1-10)" in
+    drwxrws*)
+      sub_wt=$(WTEST_SUB_GUARD=1 TMPDIR="$W/sgid_wtest_tmp" AIMIP_WTEST_ALLOW_GROUP_PARENTS=1 bash "$H/tests/wrapper/test_wrapper.sh" 2>&1)
+      if [ $? = 0 ]; then
+        ok "test_wrapper.sh passes inside 2775 setgid TMPDIR with AIMIP_WTEST_ALLOW_GROUP_PARENTS=1"
+      else
+        bad "test_wrapper.sh failed inside 2775 setgid TMPDIR: $(printf '%s\n' "$sub_wt" | grep -E 'FAIL|WRAPPER' | tr '\n' ' ')"
+      fi;;
+  esac
+fi
 echo "WRAPPER_TESTS pass=$pass fail=$fail bash=$BASH_VERSION"
 case "$W" in */aimip-wtest.*) rm -rf "$W";; esac
 [ $fail = 0 ]

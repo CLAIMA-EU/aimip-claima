@@ -562,3 +562,115 @@ def test_partner_run_me_script_rejects_bad_args_account_scratch_and_non_lora_mod
         assert "Build a LoRA kit" in p4.stderr
         assert not sbatch_marker.exists()
         assert list(scratch.iterdir()) == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="install-native.sh requires Linux")
+def test_partner_kit_run_me_allows_setgid_scratch_parent(
+    kit_env: dict[str, Any],
+    tmp_path: pathlib.Path,
+) -> None:
+    """Extracted RUN-ME.sh passes --allow-group-parents so smoke preparation succeeds under a 2775 setgid scratch parent."""
+    out_dir = tmp_path / "kit_sgid"
+    res = train_kit.make_kit(
+        "mn5",
+        str(out_dir),
+        source=str(REPO_ROOT),
+        model="ace2-era5",
+        wheelhouse=str(kit_env["wheelhouse"]),
+    )
+    extracted = tmp_path / "kit_sgid_extracted"
+    extracted.mkdir()
+    with tarfile.open(res["archive"], "r:gz") as tar:
+        for m in tar.getmembers():
+            fh = tar.extractfile(m)
+            assert fh is not None
+            dst = extracted / m.name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(fh.read())
+            if m.name.endswith(".sh"):
+                dst.chmod(0o755)
+
+    scratch = tmp_path / "gpfs_scratch_proj"
+    scratch.mkdir()
+    try:
+        os.chown(scratch, -1, os.getegid())
+    except OSError:
+        pass
+    os.chmod(scratch, 0o2775)
+    if not (os.stat(scratch).st_mode & 0o2000):
+        pytest.skip("filesystem stripped S_ISGID on scratch test directory")
+
+    fbin = tmp_path / "fakebin"
+    fbin.mkdir()
+    src_dir = str(REPO_ROOT / "src")
+    vpy_body = (
+        f"#!{sys.executable}\n"
+        "import platform, sys\n"
+        "platform.machine = lambda: 'x86_64'\n"
+        f"sys.path.insert(0, {src_dir!r})\n"
+        "a = sys.argv[1:]\n"
+        "while a and a[0] in ('-I', '-B'):\n"
+        "    a = a[1:]\n"
+        "if a[:2] == ['-m', 'pip']:\n"
+        "    sys.exit(0)\n"
+        "if a and a[0] == '-':\n"
+        "    print(f'{a[1]}-x86_64')\n"
+        "    sys.exit(0)\n"
+        "if a[:2] == ['-m', 'aimip']:\n"
+        "    from aimip.cli import main\n"
+        "    sys.exit(main(a[2:]))\n"
+        "if a[:1] == ['-c']:\n"
+        "    exec(compile(a[1], '<c>', 'exec'))\n"
+        "sys.exit(0)\n"
+    )
+    stub_py = fbin / "python3.12"
+    stub_py.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "while args and args[0] in ('-I', '-B'):\n"
+        "    args = args[1:]\n"
+        "if args[:2] == ['-m', 'venv']:\n"
+        "    vdir = pathlib.Path(args[2])\n"
+        "    (vdir / 'bin').mkdir(parents=True, exist_ok=True)\n"
+        "    vpy = vdir / 'bin' / 'python'\n"
+        f"    vpy.write_text({vpy_body!r}, encoding='utf-8')\n"
+        "    vpy.chmod(0o755)\n"
+        "    sys.exit(0)\n"
+        "if args[:1] == ['-c']:\n"
+        "    import platform\n"
+        "    platform.machine = lambda: 'x86_64'\n"
+        "    sys.version_info = (3, 12, 0, 'final', 0)\n"
+        "    exec(compile(args[1], '<c>', 'exec'))\n"
+        "    sys.exit(0)\n"
+        f"sys.path.insert(0, {src_dir!r})\n"
+        "if args and args[0] == '-':\n"
+        "    code = sys.stdin.read()\n"
+        "    sys.argv = ['-', *args[1:]]\n"
+        "    exec(compile(code, '<stdin>', 'exec'))\n"
+        "    sys.exit(0)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    stub_py.chmod(0o755)
+    (fbin / "sbatch").write_text("#!/bin/bash\necho 4242\n", encoding="utf-8")
+    (fbin / "squeue").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    (fbin / "sleep").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+    (fbin / "sbatch").chmod(0o755)
+    (fbin / "squeue").chmod(0o755)
+    (fbin / "sleep").chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{fbin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "AIMIP_PYTHON": str(stub_py),
+    }
+    proc = subprocess.run(
+        ["bash", "RUN-ME.sh", "ehpc01", str(scratch)],
+        cwd=str(extracted),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "Submitted Slurm array 4242" in proc.stdout, f"stdout={proc.stdout}\nstderr={proc.stderr}"
