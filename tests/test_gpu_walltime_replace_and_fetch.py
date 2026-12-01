@@ -962,7 +962,11 @@ def test_cbottle_incremental_monthly_output_and_timeout_status(
             assert vn.shape == vo.shape
             assert vn.ncattrs() == vo.ncattrs()
             for vk in vo.ncattrs():
-                assert vn.getncattr(vk) == vo.getncattr(vk)
+                a_new, a_old = vn.getncattr(vk), vo.getncattr(vk)
+                if isinstance(a_old, (float, np.floating)) and np.isnan(a_old):
+                    assert np.isnan(a_new)
+                else:
+                    assert a_new == a_old
             np.testing.assert_array_equal(vn[:], vo[:])
 
 
@@ -1715,3 +1719,60 @@ def test_fetch_and_autofetch_print_download_size_summary_before_downloading(
             progress_stream=unk_buf,
         )
     assert "will download 1 files, 0.00 GiB, size unknown for 1 file(s)" in unk_buf.getvalue()
+
+
+def test_mn5_lumi_max_time_and_gpus_per_node_inference_submission_gate(
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    playground_env: dict[str, Any],
+) -> None:
+    """mn5/lumi presets allow multi-hour jobs (>30m) and --gpus-per-node / --gpus pass prepare + check_job_script."""
+    from aimip.submit import check_job_script
+
+    for preset_file in ("mn5.json", "lumi.json"):
+        raw = json.loads((REPO_ROOT / "install" / "presets" / preset_file).read_text(encoding="utf-8"))
+        assert raw["sbatch"]["max_time"] == "72:00:00"
+
+    lumi_raw = json.loads((REPO_ROOT / "install" / "presets" / "lumi.json").read_text(encoding="utf-8"))
+    lumi_raw["sbatch"]["account"] = "project_465000001"
+    lumi_raw["run_root"] = str(playground_env["runs_dir"])
+    sf = tmp_path / "lumi_gpn.json"
+    sf.write_text(json.dumps(lumi_raw), encoding="utf-8")
+
+    out_dir = playground_env["runs_dir"] / "lumi_gpn_run"
+    assert (
+        main(
+            [
+                "run",
+                "-m",
+                "ace2-era5",
+                "--start",
+                "1979-01-01",
+                "--steps",
+                "4000",
+                "--site-config",
+                str(sf),
+                "--out",
+                str(out_dir),
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    sbatch_text = (out_dir / "job.sbatch").read_text(encoding="utf-8")
+    assert "#SBATCH --gpus-per-node=1\n" in sbatch_text
+    assert "#SBATCH --gres=" not in sbatch_text
+    assert "#SBATCH --time=00:30:00" not in sbatch_text
+    check_job_script(str(out_dir / "job.sbatch"), str(out_dir), str(playground_env["playground_dir"]))
+
+    assert main(["plan", "-m", "ace2-era5", "--start", "1979-01-01", "--steps", "4", "--site-config", str(sf)]) == 0
+    lumi_card = capsys.readouterr().out
+    assert "gpus-per-node=1" in lumi_card
+    assert "gres=<none>" not in lumi_card
+
+    assert main(["plan", "-m", "ace2-era5", "--start", "1979-01-01", "--steps", "4", "--gpus-per-node", "2"]) == 0
+    gpn_card = capsys.readouterr().out
+    assert "gpus-per-node=2" in gpn_card
+    assert "gres=<none>" not in gpn_card
+

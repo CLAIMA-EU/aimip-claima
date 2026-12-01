@@ -239,8 +239,9 @@ How the times work:
   `--steps` would fit.
 
 The files are called `output_<frequency>.nc` (`output_daily.nc`, `output_6h.nc`; a second daily file is
-`output_daily_2.nc`). aimip-claima checks the variable names when it plans the run and suggests the closest ones
-for a typing error. For the ACE models it also accepts the quantities `fme` derives (`total_water_path`,
+`output_daily_2.nc`). Unknown variable names are rejected when planning or preparing the run: the error names the
+model, the unknown variable (with close matches for a typing error) and `aimip show <model> --variables`. For the ACE
+models `--output` also accepts the quantities `fme` derives (`total_water_path`,
 `windspeed_at_10m`, …), which are written when the model has their inputs; if one is not, aimip-claima warns at the
 end of the job (`output file output_daily.nc without X`) and records it in `aimip-manifest.json` (`outputs_check`).
 In a settings file, list the outputs under `outputs:`:
@@ -382,6 +383,9 @@ aimip run ace2-era5 --start 1979-01-01 --steps 8 --name first-local --local
 
 The model runs at once in your terminal; `aimip summary first-local` works as before. With the `local` site preset,
 `aimip submit` starts a prepared run in the background instead (its log is `local-run.log` in the run directory).
+By default `fme` runs require a usable GPU and refuse silent CPU fallback: for local CPU checks, set
+`FME_FORCE_CPU=1` to run on CPU unconditionally, or `AIMIP_ALLOW_CPU_FALLBACK=1` to use a GPU when available and fall
+back to CPU only when no usable GPU or compatible CUDA driver is present.
 
 ### Running on a cluster
 
@@ -392,7 +396,8 @@ aimip run ace2-era5 --start 1979-01-01 --length 5y --name era5-5y \
     --partition gpu-long --account otherproject --time 06:00:00 --gres gpu:a100:1
 ```
 
-Also `--cpus-per-task`, `--mem` and `--job-name`. aimip-claima writes the job script itself and `aimip submit` sends only
+Also `--gpus`, `--gpus-per-node` (each GPU flag replaces the preset's GPU directive, such as `lumi`'s default
+`gpus_per_node="1"`), `--cpus-per-task`, `--mem` and `--job-name`. aimip-claima writes the job script itself and `aimip submit` sends only
 scripts that aimip-claima wrote: to change a setting, prepare the run again instead of editing `job.sbatch`. More on job
 scripts, wall time and paths: [slurm-and-paths.md](slurm-and-paths.md).
 

@@ -406,7 +406,8 @@
         "stats/module/norm_file",
         "limit_val_batches",
         "log",
-        "load_ckpt"
+        "load_ckpt",
+        "module/module/lr"
       ],
       "status": "not-yet",
       "notes": "Runs authors' geoarches.main_hydra directly; authors' arm is plain `python -m geoarches.main_hydra experiment=aimip_archesweather` with exact leaf user_keys only."
@@ -443,7 +444,8 @@
         "stats/module/norm_file",
         "limit_val_batches",
         "log",
-        "load_ckpt"
+        "load_ckpt",
+        "module/module/lr"
       ],
       "status": "not-yet",
       "notes": "Runs authors' geoarches.main_hydra directly; dataloader.dataset.pred_path=null (on-the-fly 4-seed Mx4 under 16-mixed, permitted by archesweathergen-aimip.yaml:18) is audited explicitly as a named difference, not hidden in user_keys."

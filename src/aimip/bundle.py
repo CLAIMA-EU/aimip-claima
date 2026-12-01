@@ -63,6 +63,28 @@ def bundle_contents(models: Sequence[str], data_dir: str) -> dict[str, Any]:
     for a in on_demand_artifacts():                  # extra files fetched earlier for other start dates
         if wanted & set(a["models"]) and os.path.isfile(os.path.join(data_dir, a["rel_path"])):
             files[a["rel_path"]] = 0
+    for m in models:
+        if registry[m]["family"] == "md":
+            md_ic_dir = os.path.join(data_dir, "inputs", m, "ic")
+            if os.path.isdir(md_ic_dir) and not os.path.islink(md_ic_dir):
+                for fname in sorted(os.listdir(md_ic_dir)):
+                    if fname.endswith(".nc"):
+                        cand_ic = os.path.join(md_ic_dir, fname)
+                        if os.path.isfile(cand_ic) and not os.path.islink(cand_ic):
+                            files[f"inputs/{m}/ic/{fname}"] = 0
+    ovr_src = os.path.join(data_dir, "derived-overrides.json")
+    if os.path.isfile(ovr_src) and not os.path.islink(ovr_src):
+        try:
+            with open(ovr_src, encoding="utf-8") as ovr_fh:
+                ovr_doc = json.load(ovr_fh)
+            ovr_list = ovr_doc.get("overrides") if isinstance(ovr_doc, dict) else None
+            if isinstance(ovr_list, list) and any(
+                isinstance(it, dict) and (wanted & {str(x) for x in (it.get("models") or ())})
+                for it in ovr_list
+            ):
+                files["derived-overrides.json"] = 0
+        except (OSError, json.JSONDecodeError):
+            pass
     missing = []
     for rel in sorted(files):
         p = os.path.join(data_dir, rel)
@@ -189,26 +211,15 @@ def make_bundle(models: Sequence[str], out: str, *, source: str | None = None, p
             os.path.join(data_dir, "train-references", "cbottle-3d", "source", "scripts", "train_coarse.py"),
             os.path.join(data_dir, "code", "cBottle", "scripts", "train_coarse.py"),
         )
-        cb_ok = False
         for cand in cb_cands:
             if os.path.islink(cand):
                 raise ConfigError(f"Refusing symlinked cBottle scripts/train_coarse.py: {cand}", field="models")
-            if os.path.isfile(cand):
-                if sha256_file(cand) != CBOTTLE_TRAIN_COARSE_SHA256:
-                    raise ConfigError(
-                        f"cBottle scripts/train_coarse.py SHA-256 mismatch at {cand}; "
-                        "re-run `aimip train parity cbottle-3d --fetch-reference`.",
-                        field="models",
-                    )
-                cb_ok = True
-                break
-        if not cb_ok:
-            raise ConfigError(
-                "cbottle-3d needs the authors' training code: run "
-                "`aimip train parity cbottle-3d --fetch-reference` first",
-                field="models",
-                next_command="aimip train parity cbottle-3d --fetch-reference",
-            )
+            if os.path.isfile(cand) and sha256_file(cand) != CBOTTLE_TRAIN_COARSE_SHA256:
+                raise ConfigError(
+                    f"cBottle scripts/train_coarse.py SHA-256 mismatch at {cand}; "
+                    "re-run `aimip train parity cbottle-3d --fetch-reference`.",
+                    field="models",
+                )
 
     extra_data_dirs: list[str] = []
     seen_dirs = set(contents["code_dirs"])
@@ -243,10 +254,32 @@ def make_bundle(models: Sequence[str], out: str, *, source: str | None = None, p
         if src_sha:
             with open(os.path.join(out, "images", f"aimip-{__version__}.src.sha256"), "w", encoding="utf-8") as sfh:
                 sfh.write(src_sha + "\n")
+    overridden_models: set[str] = set()
     for i, (rel, _) in enumerate(sorted(contents["files"].items()), 1):
-        _copy_file(os.path.join(data_dir, rel), os.path.join(out, "data", rel))
+        dst_data_file = os.path.join(out, "data", rel)
+        if rel == "derived-overrides.json":
+            os.makedirs(os.path.dirname(dst_data_file), exist_ok=True)
+            with open(os.path.join(data_dir, rel), encoding="utf-8") as ovr_in:
+                ovr_doc = json.load(ovr_in)
+            wanted_set = set(models)
+            kept_ovr = []
+            for item in ovr_doc.get("overrides", ()):
+                if not isinstance(item, dict):
+                    continue
+                kept_m = [str(x) for x in (item.get("models") or ()) if str(x) in wanted_set]
+                if kept_m:
+                    overridden_models.update(kept_m)
+                    kept_ovr.append({**item, "models": kept_m})
+            portable_ovr = {**ovr_doc, "lock_path": None, "overrides": kept_ovr}
+            with open(dst_data_file, "w", encoding="utf-8") as ofh:
+                json.dump(portable_ovr, ofh, indent=2)
+                ofh.write("\n")
+            contents["files"][rel] = os.path.getsize(dst_data_file)
+        else:
+            _copy_file(os.path.join(data_dir, rel), dst_data_file)
         if i % 50 == 0:
             progress(f"  {i}/{len(contents['files'])} files")
+    total = os.path.getsize(image) + sum(contents["files"].values())
     for rel in all_code_dirs:
         shutil.copytree(os.path.join(data_dir, rel), os.path.join(out, "data", rel), symlinks=True)
     shutil.copytree(src_tree, os.path.join(out, "aimip-claima"), symlinks=False,
@@ -264,7 +297,7 @@ def make_bundle(models: Sequence[str], out: str, *, source: str | None = None, p
         json.dump(manifest, fh, indent=1)
         fh.write("\n")
     with open(os.path.join(out, "BUNDLE.md"), "w", encoding="utf-8") as fh:
-        fh.write(_instructions(models))
+        fh.write(_instructions(models, overridden_models=overridden_models))
     for dirpath, _dirnames, filenames in os.walk(out, followlinks=False):
         dst_st = os.lstat(dirpath)
         if not stat.S_ISLNK(dst_st.st_mode) and (dst_st.st_mode & 0o022):
@@ -278,8 +311,15 @@ def make_bundle(models: Sequence[str], out: str, *, source: str | None = None, p
     return manifest
 
 
-def _instructions(models: Sequence[str]) -> str:
-    fetch = "\n".join(f"aimip fetch -m {m}" for m in models)
+def _instructions(
+    models: Sequence[str],
+    *,
+    overridden_models: set[str] | frozenset[str] = frozenset(),
+) -> str:
+    fetch = "\n".join(
+        f"aimip fetch -m {m}" + (" --accept-derived" if m in overridden_models else "")
+        for m in models
+    )
     return f"""# aimip-claima {__version__} bundle: {', '.join(models)}
 
 This directory holds the container image, the files of these models and the aimip-claima source of the same version.

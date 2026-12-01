@@ -538,10 +538,10 @@ class CVAE(nn.Module):
     stats_path.write_text(json.dumps(stats), encoding="utf-8")
     stats_sha = sha256_path(stats_path)
 
-    # 1.5 deg forcing NetCDF covering `1985-01`, `2014-12`, `2015-01`, `2015-02`, `2015-03`
+    # 1.5 deg forcing NetCDF covering `1985-01`, `2014-12`, `2015-01` .. `2015-05`
     lat_1p5 = np.linspace(-90.0, 90.0, 121, dtype=np.float32)
     lon_1p5 = np.arange(0.0, 360.0, 1.5, dtype=np.float32)
-    f_dates = ["1985-01-01", "2014-12-01", "2015-01-01", "2015-02-01", "2015-03-01"]
+    f_dates = ["1985-01-01", "2014-12-01", "2015-01-01", "2015-02-01", "2015-03-01", "2015-04-01", "2015-05-01"]
     epo = datetime.date(1970, 1, 1)
     f_days = np.asarray([(datetime.date(int(d[:4]), int(d[5:7]), 1) - epo).days for d in f_dates], dtype=np.int64)
     forcing_nc = tmp_path / "forcing_1p5.nc"
@@ -941,6 +941,40 @@ class CVAE(nn.Module):
     )
     assert res2["ic_samples_loaded"] == 2
     assert res2["first_month"] == "2015-03"
+
+    # Seamless latent continuation at the NEXT month (`2015-04-01`, `steps=2`) matches an uninterrupted
+    # 5-month rollout (`2015-01 .. 2015-05`) bit-for-bit without repeating `2015-03`!
+    full5_dir = allow_tmp_run_root / "md15_full5"
+    full5_dir.mkdir()
+    run_md15(str(full5_dir), {**job1, "out_dir": str(full5_dir), "steps": 5})
+
+    seg2_next_dir = allow_tmp_run_root / "md15_seg2_next"
+    seg2_next_dir.mkdir()
+    res_seg2 = run_md15(
+        str(seg2_next_dir),
+        {
+            **job1,
+            "out_dir": str(seg2_next_dir),
+            "ic_file": str(restart_nc),
+            "ic_sha256": sha256_path(restart_nc),
+            "start": "2015-04-01T00:00:00",
+            "steps": 2,
+        },
+    )
+    assert res_seg2["first_month"] == "2015-04"
+    assert res_seg2["last_month"] == "2015-05"
+    assert res_seg2["continuation_from"] == "2015-03-01"
+
+    with (
+        netCDF4.Dataset(str(full5_dir / "monthly_mean_predictions.nc"), "r") as ds_full,
+        netCDF4.Dataset(str(monthly_nc), "r") as ds_s1,
+        netCDF4.Dataset(str(seg2_next_dir / "monthly_mean_predictions.nc"), "r") as ds_s2,
+    ):
+        joined_t2m = np.concatenate(
+            [np.asarray(ds_s1.variables["TMP2m"][:]), np.asarray(ds_s2.variables["TMP2m"][:])],
+            axis=1,
+        )
+        assert np.array_equal(joined_t2m, np.asarray(ds_full.variables["TMP2m"][:]))
 
     # 4. Out-of-band `TMP2m` (~450 K) exits with `EXIT_UNSTABLE == 5`!
     with torch.no_grad():

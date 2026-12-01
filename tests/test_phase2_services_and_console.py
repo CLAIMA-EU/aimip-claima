@@ -370,6 +370,12 @@ def test_every_cli_verb_tty_and_json_plus_config_overrides_and_run_names(
     assert f"Next:     aimip submit {expected_demo_dir}" in run_txt
     assert (expected_demo_dir / "plan.json").is_file()
     assert (expected_demo_dir / "experiment.yaml").is_file()
+    saved_exp = expected_demo_dir / "experiment.yaml"
+    saved_raw = yaml.safe_load(saved_exp.read_text(encoding="utf-8"))
+    assert "config_file" not in saved_raw and "cli_overrides" not in saved_raw
+    assert main(["plan", "--config", str(saved_exp), "--name", "demo-replay", "--json"]) == 0
+    replay_json = parse_cli_json(capsys.readouterr().out)
+    assert replay_json["model"] == "ace2-era5" and replay_json["steps"] == 120
 
     # 6. `submit demo` (by bare run name!), `watch demo`, `logs demo`, `ls`, `summary demo`, `cancel`
     assert main(["submit", "demo", "--json"]) == 0

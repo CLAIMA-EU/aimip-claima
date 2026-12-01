@@ -477,3 +477,38 @@ def test_coupled_collect_spin_missing_or_bad_ocean_restart_leaves_no_partial_out
     assert info.n_samples == 2
     assert out_atmos.is_file()
     assert out_ocean.is_file()
+
+
+def test_local_spin_status_detects_crashed_and_cancelled_local_pid(
+    playground_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import aimip.submit as submit_mod
+    from aimip.status import get_run_status
+
+    spin_dir: pathlib.Path = playground_env["runs_dir"] / "spin_local_crash"
+    (spin_dir / "0").mkdir(parents=True)
+    (spin_dir / "1").mkdir(parents=True)
+    (spin_dir / "spin-manifest.json").write_text(
+        json.dumps(
+            {
+                "model": "ace2-era5",
+                "mode": "local",
+                "target_time": "1979-01-03T00:00:00",
+                "members": [
+                    {"experiment_dir": str(spin_dir / "0")},
+                    {"experiment_dir": str(spin_dir / "1")},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_fake_ic_netcdf(spin_dir / "0" / "restart.nc", ["1979-01-03T00:00:00"], sample_dim="sample")
+    (spin_dir / "local.pid").write_text("999999\n", encoding="utf-8")
+    monkeypatch.setenv("AIMIP_IMAGE_SHA", "native")
+    monkeypatch.setattr(submit_mod, "inspect_local_process", lambda _d, _p: (False, "exited", None))
+
+    assert get_run_status(str(spin_dir))["state"] == "failed"
+    (spin_dir / "cancel-requested.txt").write_text("cancelled\n", encoding="utf-8")
+    assert get_run_status(str(spin_dir))["state"] == "cancelled"
+

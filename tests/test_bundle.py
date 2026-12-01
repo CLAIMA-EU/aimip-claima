@@ -99,13 +99,11 @@ def test_make_bundle_requires_and_includes_cbottle_train_references(tmp_path, mo
     monkeypatch.setenv("AIMIP_PLAYGROUND", str(prefix))
     monkeypatch.setenv("AIMIP_DATA", str(data))
 
-    # Without `train-references/cbottle-3d` or `code/cBottle`, `make_bundle` stops with the same message as `train new`.
-    with pytest.raises(
-        ConfigError,
-        match=r"cbottle-3d needs the authors' training code: run `aimip train parity cbottle-3d --fetch-reference` first",
-    ):
-        make_bundle(["cbottle-3d"], str(tmp_path / "cb_missing_ref"), source=str(src), runtime="apptainer", progress=lambda _: None)
-    assert not (tmp_path / "cb_missing_ref").exists()
+    # Inference-only users without `train-references/cbottle-3d` or `code/cBottle` can still bundle `cbottle-3d`.
+    cb_infer_only = tmp_path / "cb_infer_only"
+    m_inf = make_bundle(["cbottle-3d"], str(cb_infer_only), source=str(src), runtime="apptainer", progress=lambda _: None)
+    assert m_inf["code_dirs"] == []
+    assert (cb_infer_only / "bundle.json").is_file()
 
     # Stage `train-references/cbottle-3d/source/scripts/train_coarse.py` (and `code/cBottle/extra.txt`) and bundle.
     tc_bytes = b"# fake pinned train_coarse.py\n"
@@ -179,3 +177,71 @@ def test_make_bundle_preserves_in_tree_symlinks_and_refuses_escaping_links(tmp_p
     with pytest.raises(ConfigError, match="absolute symlink"):
         make_bundle(["archesclimate-ssp"], str(tmp_path / "arches_bad_abs"), source=str(src), runtime="apptainer", progress=lambda _: None)
     assert not (tmp_path / "arches_bad_abs").exists()
+
+
+def test_bundle_carries_portable_derived_overrides_and_setup_names_fetch_command(tmp_path, monkeypatch):
+    from aimip.families import _load_derived_overrides
+    from aimip.runner import _model_has_recorded_derived_override
+
+    prefix, data, src = _fake_install(tmp_path, ["ace2-era5", "ace2-eamv3"])
+    monkeypatch.setenv("AIMIP_PLAYGROUND", str(prefix))
+    monkeypatch.setenv("AIMIP_DATA", str(data))
+
+    (data / "derived-overrides.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "lock_path": "/builder/only/aimip.lock",
+                "overrides": [
+                    {
+                        "rel_path": "inputs/ace2-era5/ic/ic_1979.nc",
+                        "models": ["ace2-era5"],
+                        "expected_sha256": "a" * 64,
+                        "actual_sha256": "b" * 64,
+                    },
+                    {
+                        "rel_path": "inputs/ace2-eamv3/ic/ic_1994.nc",
+                        "models": ["ace2-eamv3"],
+                        "expected_sha256": "c" * 64,
+                        "actual_sha256": "d" * 64,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "bundle_ovr"
+    manifest = make_bundle(["ace2-era5"], str(out), source=str(src), runtime="apptainer", progress=lambda _: None)
+    assert "derived-overrides.json" in manifest["files"]
+    bundled_ovr = json.loads((out / "data" / "derived-overrides.json").read_text(encoding="utf-8"))
+    assert bundled_ovr["lock_path"] is None
+    assert [it["models"] for it in bundled_ovr["overrides"]] == [["ace2-era5"]]
+    assert _load_derived_overrides(data_dir=str(out / "data")) == {"inputs/ace2-era5/ic/ic_1979.nc": "b" * 64}
+    assert _model_has_recorded_derived_override(str(out / "data"), "ace2-era5") is True
+    assert _model_has_recorded_derived_override(str(out / "data"), "ace2-eamv3") is False
+    assert "aimip fetch -m ace2-era5 --accept-derived" in (out / "BUNDLE.md").read_text(encoding="utf-8")
+
+
+def test_bundle_includes_staged_md15_ic_and_camulator_names_no_fetch_flag(tmp_path):
+    from aimip.setup_data import ensure_camulator_selected_assets
+
+    _, data, _ = _fake_install(tmp_path, ["md-1.5"])
+    (data / "code" / "monthly-diffusion").mkdir(parents=True, exist_ok=True)
+    assert bundle_contents(["md-1.5"], str(data))["missing"] == []
+    md_ic = data / "inputs" / "md-1.5" / "ic" / "ic_2015-01-01.nc"
+    md_ic.parent.mkdir(parents=True, exist_ok=True)
+    md_ic.write_bytes(b"CDF\x02md15ic")
+    c_md = bundle_contents(["md-1.5"], str(data))
+    assert "inputs/md-1.5/ic/ic_2015-01-01.nc" in c_md["files"]
+
+    empty_cam = tmp_path / "empty_cam_data"
+    empty_cam.mkdir()
+    with pytest.raises(ConfigError, match=r"--no-fetch") as exc_info:
+        ensure_camulator_selected_assets(
+            str(empty_cam),
+            start_iso="1981-01-01T00:00:00",
+            scenario="camulator-cyclic-1yr",
+            auto_fetch=False,
+        )
+    assert "--no-auto-fetch" not in str(exc_info.value)
+

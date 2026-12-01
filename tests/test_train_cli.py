@@ -216,6 +216,76 @@ def test_train_new_and_smoke_new_human_and_json(
     real_res = parse_cli_json(capsys.readouterr().out)
     assert real_res["plan"]["data"]["train"]["kind"] == "user"
 
+    # Exclusive whole-node site (JUPITER): accepts --gpus 1 (whole node allocated, 1 of 4 GPUs used),
+    # defaults _default_gpus to 1 for 1-GPU backends / non-fme smoke and 4 for fme, and refuses --gpus 5.
+    import aimip.train_cli as train_cli_mod
+    from aimip.train_site import load_preset
+
+    jup_site = cli_train_env["playground_dir"] / "jupiter-train-site.json"
+    assert (
+        main(
+            [
+                "train",
+                "site",
+                "init",
+                "--preset",
+                "jupiter",
+                "--account",
+                "jsc_proj",
+                "--out",
+                str(jup_site),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    jup_doc = load_preset("jupiter")
+    jup_doc["slurm"]["account"] = "jsc_proj"
+    assert train_cli_mod._default_gpus(SimpleNamespace(gpus=None, model="ace2-era5"), jup_doc, smoke=True) == 4
+    assert train_cli_mod._default_gpus(SimpleNamespace(gpus=None, model="dlesym-aimip"), jup_doc, smoke=True) == 1
+    assert train_cli_mod._default_gpus(SimpleNamespace(gpus=None, model="archesweather"), jup_doc, smoke=True) == 1
+    assert train_cli_mod._default_gpus(SimpleNamespace(gpus=None, model="archesweather"), jup_doc, smoke=False) == 4
+    assert train_cli_mod._default_gpus(SimpleNamespace(gpus=None, model="md-1.5"), jup_doc, smoke=False) == 1
+
+    jup_smoke_1gpu = cli_train_env["runs_dir"] / "cli_jup_smoke_1gpu"
+    rc_j1 = main(
+        [
+            "train",
+            "smoke",
+            "new",
+            "ace2-era5",
+            "--gpus",
+            "1",
+            "--train-site",
+            str(jup_site),
+            "--out",
+            str(jup_smoke_1gpu),
+        ]
+    )
+    assert rc_j1 == 0
+    j1_card = capsys.readouterr().out
+    assert "whole node allocated, 1 of 4 GPUs used" in j1_card
+    j1_sbatch = (jup_smoke_1gpu / SCRIPT_FILE).read_text(encoding="utf-8")
+    assert "#SBATCH --gres=gpu:4" in j1_sbatch
+    assert "#SBATCH --exclusive" in j1_sbatch
+
+    rc_j5 = main(
+        [
+            "train",
+            "smoke",
+            "new",
+            "ace2-era5",
+            "--gpus",
+            "5",
+            "--train-site",
+            str(jup_site),
+            "--out",
+            str(cli_train_env["runs_dir"] / "cli_jup_smoke_5gpu"),
+        ]
+    )
+    assert rc_j5 == 2
+    assert "[1, 4]" in capsys.readouterr().err
+
 
 def test_train_new_rejects_bad_lora_and_batch_size(
     cli_train_env: dict[str, Any],
@@ -676,3 +746,65 @@ def test_fetch_reference_failure_exits_nonzero_with_clean_message(
     assert "Traceback" not in captured_json.err
     err_doc = json.loads(captured_json.out)
     assert err_doc["ok"] is False
+
+
+def test_train_submit_clears_pending_on_definite_rejection_and_retains_on_rpc_timeout(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cli_train_env: dict[str, Any],
+) -> None:
+    """Definite sbatch rejection removes train-job.id allowing retry; ambiguous RPC timeout keeps pending."""
+    from aimip.errors import ConfigError, ExecutionError
+    from aimip.train_exec import submit_train
+
+    run_dir = cli_train_env["runs_dir"] / "retry_submit_run"
+    assert main(["train", "smoke", "new", "ace2-era5", "--out", str(run_dir), "--gpus", "1"]) == 0
+
+    fbin = tmp_path / "sb_bin"
+    fbin.mkdir()
+    sb = fbin / "sbatch"
+    monkeypatch.setenv("PATH", f"{fbin}:/usr/bin:/bin")
+
+    # 1. Definite scheduler rejection clears train-job.id so retry succeeds.
+    sb.write_text(
+        "#!/bin/sh\necho 'sbatch: error: Batch job submission failed: Invalid qos specification' >&2\nexit 1\n",
+        encoding="utf-8",
+    )
+    sb.chmod(0o755)
+    with pytest.raises(ConfigError, match="Invalid qos"):
+        submit_train(str(run_dir))
+    assert not (run_dir / JOBID_FILE).exists()
+
+    # Retry with working sbatch succeeds on the same run directory.
+    sb.write_text("#!/bin/sh\necho 556677\n", encoding="utf-8")
+    res = submit_train(str(run_dir))
+    assert res["job_id"] == "556677"
+    assert (run_dir / JOBID_FILE).read_text(encoding="utf-8").strip() == "556677"
+
+    # 2. Ambiguous exits (RPC timeout, empty stderr, Connection reset by peer, signal kill) ALL keep train-job.id=pending.
+    ambiguous_scripts = (
+        ("timeout_msg", "#!/bin/sh\necho 'sbatch: error: slurm_receive_msg: Socket timed out on send/recv operation' >&2\nexit 1\n"),
+        ("empty_stderr", "#!/bin/sh\nexit 1\n"),
+        ("conn_reset", "#!/bin/sh\necho 'sbatch: error: Batch job submission failed: Connection reset by peer' >&2\nexit 1\n"),
+        ("sigkill", "#!/bin/sh\nkill -9 $$\n"),
+    )
+    for tag, script_body in ambiguous_scripts:
+        run_amb = cli_train_env["runs_dir"] / f"uncertain_{tag}"
+        assert main(["train", "smoke", "new", "ace2-era5", "--out", str(run_amb), "--gpus", "1"]) == 0
+        sb.write_text(script_body, encoding="utf-8")
+        sb.chmod(0o755)
+        with pytest.raises(ExecutionError, match="squeue"):
+            submit_train(str(run_amb))
+        assert (run_amb / JOBID_FILE).read_text(encoding="utf-8").strip() == "pending"
+        with pytest.raises(ConfigError, match="train-job.id exists"):
+            submit_train(str(run_amb))
+
+    # 3. Client start failure (`OSError` before RPC) clears train-job.id so retry succeeds after fixing sbatch.
+    run_oserr = cli_train_env["runs_dir"] / "oserror_submit_run"
+    assert main(["train", "smoke", "new", "ace2-era5", "--out", str(run_oserr), "--gpus", "1"]) == 0
+    sb.write_text("not-a-valid-shebang-binary\n", encoding="utf-8")
+    sb.chmod(0o755)
+    with pytest.raises(ConfigError, match="sbatch failed"):
+        submit_train(str(run_oserr))
+    assert not (run_oserr / JOBID_FILE).exists()
+

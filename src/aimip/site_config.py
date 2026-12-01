@@ -11,13 +11,15 @@ Matches the installer contract (`install/install-container.sh`, `install/install
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import getpass
 import json
 import os
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from .errors import ConfigError, ValidationError
@@ -97,10 +99,12 @@ class SiteConfig:
     qos: str = ""
     constraint: str = ""
     hint: str = "nomultithread"
+    gpus_per_node: str = ""
+    gpus: str = ""
     allow_group_parents: bool = False
 
     def __post_init__(self) -> None:
-        for attr in ("account", "gres", "mem", "qos", "constraint", "hint", "gpu_model"):
+        for attr in ("account", "gres", "mem", "qos", "constraint", "hint", "gpu_model", "gpus_per_node", "gpus"):
             val = getattr(self, attr)
             if isinstance(val, str) and val.strip().lower() == "none":
                 object.__setattr__(self, attr, "")
@@ -139,6 +143,10 @@ class SiteConfig:
 
             if self.gres:
                 validate_slurm_token(self.gres, "site gres")
+            if self.gpus_per_node:
+                validate_slurm_token(self.gpus_per_node, "site gpus_per_node")
+            if self.gpus:
+                validate_slurm_token(self.gpus, "site gpus")
             if self.qos:
                 validate_slurm_token(self.qos, "site qos")
             if self.constraint:
@@ -161,6 +169,10 @@ class SiteConfig:
                 validate_slurm_token(self.account, "site account")
             if self.gres:
                 validate_slurm_token(self.gres, "site gres")
+            if self.gpus_per_node:
+                validate_slurm_token(self.gpus_per_node, "site gpus_per_node")
+            if self.gpus:
+                validate_slurm_token(self.gpus, "site gpus")
             if self.qos:
                 validate_slurm_token(self.qos, "site qos")
             if self.constraint:
@@ -203,6 +215,10 @@ class SiteConfig:
                 sbatch_block["qos"] = self.qos
             if self.constraint:
                 sbatch_block["constraint"] = self.constraint
+            if self.gpus_per_node:
+                sbatch_block["gpus_per_node"] = self.gpus_per_node
+            if self.gpus:
+                sbatch_block["gpus"] = self.gpus
             if self.hint != "nomultithread":
                 sbatch_block["hint"] = self.hint
         else:
@@ -227,7 +243,7 @@ class SiteConfig:
 
     @classmethod
     def preset(cls, preset_name: str) -> SiteConfig:
-        """Return a built-in `SiteConfig` preset (`levante`, `generic-slurm`, or `local`/`none`)."""
+        """Return a built-in `SiteConfig` preset (`levante`, `jupiter`, `mn5`, `lumi`, `generic-slurm`, or `local`/`none`)."""
         key = preset_name.strip().lower()
         if key == "levante":
             return cls(
@@ -243,6 +259,57 @@ class SiteConfig:
                 run_root="/scratch/${U1}/${USER}/aimip-runs",
                 extra_ro_binds=("/work",),
                 gpu_check="nvidia-smi",
+            )
+        if key == "jupiter":
+            return cls(
+                name="jupiter",
+                scheduler="slurm",
+                runtime="apptainer",
+                partition="booster",
+                account="CHANGE_ME",
+                gres="gpu:1",
+                cpus_per_task=72,
+                mem="0",
+                max_time="12:00:00",
+                run_root="${HOME}/aimip-runs",
+                extra_ro_binds=(),
+                gpu_check="nvidia-smi",
+                gpu_model="gh200",
+                hint="",
+            )
+        if key == "mn5":
+            return cls(
+                name="mn5",
+                scheduler="slurm",
+                runtime="apptainer",
+                partition="acc",
+                account="CHANGE_ME",
+                qos="acc_ehpc",
+                gres="gpu:1",
+                cpus_per_task=20,
+                mem="96G",
+                max_time="72:00:00",
+                run_root="${HOME}/aimip-runs",
+                extra_ro_binds=(),
+                gpu_check="nvidia-smi",
+                gpu_model="h100",
+            )
+        if key == "lumi":
+            return cls(
+                name="lumi",
+                scheduler="slurm",
+                runtime="apptainer",
+                partition="small-g",
+                account="CHANGE_ME",
+                gres="",
+                gpus_per_node="1",
+                cpus_per_task=7,
+                mem="56G",
+                max_time="72:00:00",
+                run_root="${HOME}/aimip-runs",
+                extra_ro_binds=(),
+                gpu_check="rocminfo",
+                gpu_model="mi250x",
             )
         if key == "generic-slurm":
             return cls(
@@ -275,7 +342,7 @@ class SiteConfig:
                 gpu_check="nvidia-smi",
             )
         raise ValidationError(
-            f"Unknown site preset {preset_name!r}: expected 'levante', 'generic-slurm', or 'local'."
+            f"Unknown site preset {preset_name!r}: expected 'levante', 'jupiter', 'mn5', 'lumi', 'generic-slurm', or 'local'."
         )
 
     @classmethod
@@ -319,6 +386,12 @@ class SiteConfig:
         account = "" if account_raw.strip().lower() == "none" else account_raw
         gres_raw = str(_pick("gres", "gres", default=def_gres))
         gres = "" if gres_raw.strip().lower() == "none" else gres_raw
+        gpus_per_node_raw = str(_pick("gpus_per_node", "gpus_per_node", default=""))
+        gpus_per_node = "" if gpus_per_node_raw.strip().lower() == "none" else gpus_per_node_raw.strip()
+        gpus_raw = str(_pick("gpus", "gpus", default=""))
+        gpus = "" if gpus_raw.strip().lower() == "none" else gpus_raw.strip()
+        if (gpus_per_node or gpus) and "gres" not in sb and "gres" not in raw:
+            gres = ""
         cpus_val = _pick(
             "cpus_per_task", "cpus_per_task", "cpus", default=def_cpus
         )
@@ -372,8 +445,28 @@ class SiteConfig:
             qos=qos,
             constraint=constraint,
             hint=hint,
+            gpus_per_node=gpus_per_node,
+            gpus=gpus,
             allow_group_parents=raw_agp,
         ).validate(allow_change_me=True)
+
+
+_ACTIVE_SITE_CONFIG_PATH: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "aimip_active_site_config_path", default=None
+)
+
+
+@contextlib.contextmanager
+def active_site_config_scope(site_config_path: str | None) -> Iterator[None]:
+    """Temporarily bind an explicit `--site-config` path for nested path/root validators."""
+    if not site_config_path:
+        yield
+        return
+    token = _ACTIVE_SITE_CONFIG_PATH.set(site_config_path)
+    try:
+        yield
+    finally:
+        _ACTIVE_SITE_CONFIG_PATH.reset(token)
 
 
 def resolve_site_config_path(
@@ -384,6 +477,10 @@ def resolve_site_config_path(
     """Resolve `(site_json_path, is_explicit)` from args or `$AIMIP_SITE_CONFIG` / `$AIMIP_HOME` / `$AIMIP_PLAYGROUND`."""
     if explicit_path:
         return validate_safe_path(explicit_path, label="--out site.json"), True
+
+    ctx_explicit = _ACTIVE_SITE_CONFIG_PATH.get()
+    if ctx_explicit:
+        return validate_safe_path(ctx_explicit, label="--site-config"), True
 
     env_explicit = os.environ.get("AIMIP_SITE_CONFIG")
     if env_explicit:
@@ -434,6 +531,8 @@ def init_site_config(
     partition: str | None = None,
     account: str | None = None,
     gres: str | None = None,
+    gpus_per_node: str | None = None,
+    gpus: str | None = None,
     cpus_per_task: int | None = None,
     mem: str | None = None,
     qos: str | None = None,
@@ -462,6 +561,25 @@ def init_site_config(
     norm_gres: str | None = None
     if gres is not None:
         norm_gres = "" if gres.strip().lower() == "none" else gres.strip()
+    norm_gpus_per_node: str | None = None
+    if gpus_per_node is not None:
+        norm_gpus_per_node = "" if gpus_per_node.strip().lower() == "none" else gpus_per_node.strip()
+    norm_gpus: str | None = None
+    if gpus is not None:
+        norm_gpus = "" if gpus.strip().lower() == "none" else gpus.strip()
+    eff_gpus_per_node = norm_gpus_per_node if norm_gpus_per_node is not None else base.gpus_per_node
+    eff_gpus = norm_gpus if norm_gpus is not None else base.gpus
+    eff_gres = norm_gres if norm_gres is not None else base.gres
+    if norm_gres and norm_gpus_per_node is None:
+        eff_gpus_per_node = ""
+    if norm_gres and norm_gpus is None:
+        eff_gpus = ""
+    if norm_gpus_per_node and norm_gpus is None:
+        eff_gpus = ""
+    if norm_gpus and norm_gpus_per_node is None:
+        eff_gpus_per_node = ""
+    if norm_gres is None and (eff_gpus_per_node or eff_gpus):
+        eff_gres = ""
 
     cfg = dataclasses.replace(
         base,
@@ -469,7 +587,9 @@ def init_site_config(
         runtime=runtime.strip().lower() if runtime is not None else base.runtime,
         partition=partition if partition is not None else base.partition,
         account=norm_account if norm_account is not None else base.account,
-        gres=norm_gres if norm_gres is not None else base.gres,
+        gres=eff_gres,
+        gpus_per_node=eff_gpus_per_node,
+        gpus=eff_gpus,
         cpus_per_task=cpus_per_task if cpus_per_task is not None else base.cpus_per_task,
         mem=mem.strip() if mem is not None else base.mem,
         qos=qos.strip() if qos is not None else base.qos,
@@ -493,13 +613,20 @@ def init_site_config(
     ).validate(allow_change_me=False)
 
     parent = os.path.dirname(target_path) or "/"
-    os.makedirs(parent, exist_ok=True)
     tmp_path = os.path.join(parent, f".site_{uuid.uuid4().hex}.json.tmp")
     try:
+        os.makedirs(parent, exist_ok=True)
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(cfg.to_dict(), fh, indent=2)
             fh.write("\n")
         os.replace(tmp_path, target_path)
+    except OSError as exc:
+        raise ConfigError(
+            f"Cannot write site config {target_path}: {exc} "
+            "(if the install prefix is mounted read-only inside the container, pass `--out <writable-path>/site.json` "
+            "and pass `--site-config <writable-path>/site.json` or re-run the host installer).",
+            field="out",
+        ) from exc
     finally:
         if os.path.exists(tmp_path):
             try:

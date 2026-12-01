@@ -803,3 +803,44 @@ esac
     done_manifest = exec_fme(prepared.run_dir)
     assert done_manifest["rc"] == 0
     assert done_manifest["result"] == {"months_written": {"ocean": 1}}
+
+
+def test_short_samudra_run_exposes_zero_complete_months_in_plan_and_summary(
+    allow_tmp_run_root: Path,
+    tmp_path: Path,
+) -> None:
+    from aimip.status import summarize_run
+
+    short_plan = services.plan(
+        RunSpec(
+            model="samudra-om4",
+            start="2014-10-10T12:00:00",
+            steps=4,
+            mode="local",
+            out=str(allow_tmp_run_root / "sam-short"),
+        ),
+        data_dir=str(tmp_path / "sam_empty_data"),
+    )
+    card_txt = services.render_plan_card(short_plan, is_tty=False)
+    assert "0 complete calendar months produced" in card_txt
+
+    short_dir = allow_tmp_run_root / "sam-short-done"
+    short_dir.mkdir()
+    (short_dir / "aimip-manifest.json").write_text(
+        json.dumps(
+            {
+                "registry_entry": {
+                    "name": "samudra-om4",
+                    "family": "samudra",
+                    "fme_module": "aimip.emu_job",
+                },
+                "rc": 0,
+                "finished": "2026-01-01T00:00:00Z",
+                "result": {"steps": 4, "months_written": {"ocean": 0}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="0 complete calendar months produced"):
+        summarize_run(str(short_dir))
+

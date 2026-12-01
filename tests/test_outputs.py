@@ -241,3 +241,36 @@ def test_extra_outputs_levels_only_where_needed(tmp_path: pathlib.Path) -> None:
         assert "level" not in ds.dimensions and ds["tas"][0, :, 0, 0].tolist() == [281.0, 282.0]
     with netCDF4.Dataset(tmp_path / "output_daily_2.nc") as ds:
         assert ds["ta"].dimensions == ("sample", "time", "level", "lat", "lon") and ds["level"][:].tolist() == [1000, 500]
+
+
+def test_all_variables_size_estimate_and_early_stop_extra_outputs(
+    playground_env: dict[str, Any],
+    tmp_path: pathlib.Path,
+) -> None:
+    import xarray as xr
+    from aimip import services
+    from aimip.emu_job import ExtraOutputs
+    from aimip.plan_types import RunSpec
+
+    p = services.plan(RunSpec(model="ace2-era5", start="2001-01-01T00:00:00", steps=1460, outputs=("5d",)))
+    card = services.render_plan_card(p, is_tty=False)
+    assert "output_5d.nc: 5-day means of all variables, whole run (73 per member, ~" in card
+
+    resolved = _resolve(
+        ["step:t2m"],
+        steps=8,
+        end="2001-01-03T00:00:00",
+        model_name="dlesym-v1.1",
+        family="e2s-dlesym",
+    )
+    w = ExtraOutputs(str(tmp_path), resolved, lat=np.array([-30.0, 30.0]), lon=np.array([0.0, 180.0]), n_members=2)
+    t0 = np.datetime64("2001-01-01T00:00:00")
+    for k in (1, 2):
+        w.add(0, k, t0 + np.timedelta64(6 * k, "h"), [(["t2m"], np.full((1, 2, 2), float(k), dtype=np.float32))])
+    w.end_member(0)
+    w.close()
+
+    with xr.open_dataset(tmp_path / "output_6h.nc", engine="netcdf4") as ds:
+        assert ds.sizes["time"] == 2
+        assert ds["counts"].values.tolist() == [[1, 1], [0, 0]]
+

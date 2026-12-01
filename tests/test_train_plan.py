@@ -483,7 +483,7 @@ def test_build_plan_and_fme_config_for_all_seven_phase1_models(
     assert cfg["train_loader"]["sample_with_replacement"] == (6 if model in {"ace2s", "hiro-ace"} else 10)
     if model in {"ace2s", "hiro-ace"}:
         assert cfg["train_loader"]["time_buffer"] == 1
-    assert cfg["validation_loader"]["num_data_workers"] == (4 if model in paper_models else 0)
+    assert cfg["validation_loader"]["num_data_workers"] == 4
 
     # Rendered YAML parses back cleanly and matches build_fme_train_config
     rendered = render_train_config(plan)
@@ -690,19 +690,94 @@ def test_plan_validation_rejects_bad_resources_data_and_models(
             nodes=2,
         )
 
-    # Exclusive site (JUPITER) refuses partial node (--gpus 1) and walltime > 12h
+    # Exclusive site (JUPITER) accepts --gpus 1..4 with a whole-node Slurm request & whole-node billing,
+    # refuses --gpus 0 / --gpus 5 (> per_node), refuses walltime > 12h, and leaves Levante unchanged.
     jupiter = load_preset("jupiter")
     jupiter["slurm"]["account"] = "jsc_proj"
-    with pytest.raises(ValidationError, match="whole nodes"):
-        build_train_plan(
-            model="ace2-era5",
-            run_dir=str(train_playground["runs_dir"] / "jup_1gpu"),
-            site=jupiter,
-            site_path=None,
-            data=td,
-            valid=vd,
-            gpus=1,
-        )
+    for bad_gpus in (0, 5):
+        with pytest.raises(ValidationError, match="gpus"):
+            build_train_plan(
+                model="ace2-era5",
+                run_dir=str(train_playground["runs_dir"] / f"jup_bad_{bad_gpus}gpu"),
+                site=jupiter,
+                site_path=None,
+                data=td,
+                valid=vd,
+                gpus=bad_gpus,
+            )
+    jup_1gpu = build_train_plan(
+        model="ace2-era5",
+        run_dir=str(train_playground["runs_dir"] / "jup_1gpu"),
+        site=jupiter,
+        site_path=None,
+        data=td,
+        valid=vd,
+        epochs=2,
+        segment_epochs=1,
+        batches_per_epoch=5,
+        gpus=1,
+        time="06:00:00",
+    )
+    assert jup_1gpu["resources"]["gpus_per_node"] == 1
+    assert jup_1gpu["resources"]["charged_devices_per_node"] == 4
+    assert jup_1gpu["resources"]["gres"] == "gpu:4"
+    assert jup_1gpu["resources"]["cpus_per_task"] == 288
+    assert jup_1gpu["resources"]["mem"] == "0"
+    assert jup_1gpu["resources"]["exclusive"] is True
+    assert jup_1gpu["allocation_bound_device_hours"] == 72.0  # 4 charged devices * 6h * 3 segments
+    jup_1gpu_sbatch = render_train_sbatch(jup_1gpu)
+    assert "#SBATCH --partition=booster" in jup_1gpu_sbatch
+    assert "#SBATCH --gres=gpu:4" in jup_1gpu_sbatch
+    assert "#SBATCH --cpus-per-task=288" in jup_1gpu_sbatch
+    assert "#SBATCH --mem=0" in jup_1gpu_sbatch
+    assert "#SBATCH --exclusive" in jup_1gpu_sbatch
+    jup_1gpu_card = render_plan_card(jup_1gpu)
+    assert "whole node allocated, 1 of 4 GPUs used" in jup_1gpu_card
+    assert "(4 charged device(s) x time x segments)" in jup_1gpu_card
+
+    # Compare against identical 1-GPU Levante plan: Levante requests/charges 1 GPU; JUPITER charges 4x whole node.
+    lev_1gpu = build_train_plan(
+        model="ace2-era5",
+        run_dir=str(train_playground["runs_dir"] / "lev_1gpu_cmp"),
+        site=train_playground["site"],
+        site_path=train_playground["site_path"],
+        data=td,
+        valid=vd,
+        epochs=2,
+        segment_epochs=1,
+        batches_per_epoch=5,
+        gpus=1,
+        time="06:00:00",
+    )
+    assert lev_1gpu["resources"]["gpus_per_node"] == 1
+    assert lev_1gpu["resources"]["charged_devices_per_node"] == 1
+    assert lev_1gpu["resources"]["gres"] == "gpu:a100_80:1"
+    assert lev_1gpu["resources"]["cpus_per_task"] == 32
+    assert lev_1gpu["resources"]["mem"] == "64G"
+    assert lev_1gpu["resources"]["exclusive"] is False
+    assert lev_1gpu["allocation_bound_device_hours"] == 18.0
+    assert "whole node allocated" not in render_plan_card(lev_1gpu)
+    assert jup_1gpu["estimate"]["gpu_hours_a100"] == round(lev_1gpu["estimate"]["gpu_hours_a100"] * 4, 4)
+
+    # Exclusive site with gpu_request="gpus_per_node" also requests all node GPUs in #SBATCH while using gpus_per_node=1.
+    jup_gpn = copy.deepcopy(jupiter)
+    jup_gpn["slurm"]["gpu_request"] = "gpus_per_node"
+    jup_gpn["slurm"]["gres_template"] = ""
+    jup_gpn_plan = build_train_plan(
+        model="ace2-era5",
+        run_dir=str(train_playground["runs_dir"] / "jup_gpn_1gpu"),
+        site=jup_gpn,
+        site_path=None,
+        data=td,
+        valid=vd,
+        gpus=1,
+        time="06:00:00",
+    )
+    jup_gpn_sbatch = render_train_sbatch(jup_gpn_plan)
+    assert "#SBATCH --gpus-per-node=4" in jup_gpn_sbatch
+    assert "#SBATCH --exclusive" in jup_gpn_sbatch
+    assert jup_gpn_plan["resources"]["gpus_per_node"] == 1
+
     with pytest.raises(ValidationError, match="max_time"):
         build_train_plan(
             model="ace2-era5",
@@ -729,7 +804,9 @@ def test_plan_validation_rejects_bad_resources_data_and_models(
     assert "#SBATCH --gres=gpu:4" in jup_sbatch
     assert "#SBATCH --exclusive" in jup_sbatch
     assert "#SBATCH --mem=0" in jup_sbatch
-    assert "not verified on the machine yet" in render_plan_card(jup_plan)
+    jup_card = render_plan_card(jup_plan)
+    assert "whole node allocated, 4 of 4 GPUs used" in jup_card
+    assert "not verified on the machine yet" in jup_card
 
     # Same directory and identical period for train/valid refused
     with pytest.raises(ConfigError, match="same files and period"):
@@ -1794,3 +1871,389 @@ def test_lora_live_runner_builds_real_plans_with_parsed_lora_and_shared_data(
     p2 = load_plan(str(out_path / "lora_run2"))
     assert p1["data"]["train"]["path"] == p2["data"]["train"]["path"]
     assert p1["data"]["valid"]["path"] == p2["data"]["valid"]["path"]
+
+
+def test_partner_wheel_builder_places_temp_venv_beside_out_when_tmpdir_unset(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without TMPDIR, train-wheels.sh creates its disposable build venv beside $out rather than under /tmp."""
+    monkeypatch.delenv("TMPDIR", raising=False)
+    log_file = tmp_path / "wheel_build.log"
+    scratch_dir = tmp_path / "scratch_proj"
+    out_dir = scratch_dir / "wheels"
+    fake_cxx = tmp_path / "g++"
+    fake_cxx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_cxx.chmod(0o755)
+    fake_py = tmp_path / "py312"
+    fake_py.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, shutil, sys\n"
+        f"log = pathlib.Path({str(log_file)!r})\n"
+        "args = [a for a in sys.argv[1:] if a != '-I']\n"
+        "if args[:2] == ['-m', 'venv']:\n"
+        "    vdir = pathlib.Path(args[2])\n"
+        "    (vdir / 'bin').mkdir(parents=True, exist_ok=True)\n"
+        "    shutil.copy2(__file__, vdir / 'bin' / 'python')\n"
+        "    (vdir / 'bin' / 'python').chmod(0o755)\n"
+        "    with log.open('a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'VENV={vdir}\\n')\n"
+        "    sys.exit(0)\n"
+        "if args[:2] == ['-m', 'pip']:\n"
+        "    with log.open('a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'PIP_TMPDIR={os.environ.get(\"TMPDIR\", \"\")}\\n')\n"
+        "    if '--wheel-dir' in args:\n"
+        "        wd = pathlib.Path(args[args.index('--wheel-dir') + 1])\n"
+        "        wd.mkdir(parents=True, exist_ok=True)\n"
+        "        if any('torch_harmonics-0.8.0' in a for a in args):\n"
+        "            (wd / 'torch_harmonics-0.8.0-cp312-cp312-linux_x86_64.whl').write_bytes(b'whl')\n"
+        "    sys.exit(0)\n"
+        "if args[:1] == ['-c'] and 'shutil.rmtree' in args[1]:\n"
+        "    shutil.rmtree(args[2], ignore_errors=True)\n"
+        "    sys.exit(0)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+    env["CXX"] = str(fake_cxx)
+    proc = subprocess.run(
+        ["bash", str(REPO_ROOT / "install" / "train-wheels.sh"), "lumi", str(fake_py), str(out_dir), str(REPO_ROOT)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    recorded = log_file.read_text(encoding="utf-8")
+    assert f"VENV={scratch_dir}/aimip-harmonics-" in recorded
+    assert f"PIP_TMPDIR={scratch_dir}/aimip-harmonics-" in recorded
+
+
+def test_train_site_container_extra_binds_and_sealed_container_resources(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    train_playground: dict[str, Any],
+) -> None:
+    """train-site.json container.extra_binds admits external training data and seals container settings in resources."""
+    ext_train = tmp_path / "external_bind" / "era5_train"
+    ext_valid = tmp_path / "external_bind" / "era5_valid"
+    ext_train.mkdir(parents=True)
+    ext_valid.mkdir(parents=True)
+    (ext_train / "1979.nc").write_bytes(b"CDF\x01")
+    (ext_valid / "1980.nc").write_bytes(b"CDF\x01")
+
+    site = load_preset("jupiter")
+    site["slurm"]["account"] = "jup01"
+    if site["slurm"].get("qos") == CHANGE_ME:
+        site["slurm"]["qos"] = ""
+    site["container"]["extra_binds"] = [str(tmp_path / "external_bind")]
+    site = validate_train_site(site)
+    site_file = tmp_path / "jupiter-site.json"
+    site_file.write_text(json.dumps(site), encoding="utf-8")
+    monkeypatch.setenv("AIMIP_TRAIN_SITE_CONFIG", str(site_file))
+
+    ds_train = _data_spec(
+        str(ext_train),
+        "*.nc",
+        "netcdf4",
+        None,
+        None,
+        label="data",
+        hash_content=False,
+        extra_binds=site["container"]["extra_binds"],
+    )
+    ds_valid = _data_spec(
+        str(ext_valid),
+        "*.nc",
+        "netcdf4",
+        None,
+        None,
+        label="valid-data",
+        hash_content=False,
+        extra_binds=site["container"]["extra_binds"],
+    )
+    plan = build_train_plan(
+        model="ace2-era5",
+        run_dir=str(train_playground["runs_dir"] / "jup_bind_run"),
+        site=site,
+        site_path=str(site_file),
+        data=ds_train,
+        valid=ds_valid,
+        epochs=2,
+        batches_per_epoch=4,
+        gpus=4,
+    )
+    assert plan["resources"]["container"] == {
+        "gpu_flag": "--nv",
+        "unpack_once_per_node": True,
+        "extra_binds": [str(tmp_path / "external_bind")],
+    }
+
+
+def test_partner_native_profile_without_overlay_reports_2026_10_requirement(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    train_playground: dict[str, Any],
+) -> None:
+    """Partner 2026.5.1 native profile fails early with a clear overlay message for hiro-acev2."""
+    import types
+    from aimip.runner import _activate_and_verify_fme_runtime
+
+    home = tmp_path / "partner_native"
+    home.mkdir()
+    (home / "train-runtime.json").write_text(
+        '{"variant":"cuda-x86_64","fme":"2026.5.1"}\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("AIMIP_HOME", str(home))
+    monkeypatch.setenv("AIMIP_PLAYGROUND", str(home))
+    monkeypatch.setenv("AIMIP_IMAGE_SHA", "native")
+    monkeypatch.delenv("AIMIP_REGISTRY", raising=False)
+    monkeypatch.delenv("AIMIP_FME_2026_10_OVERLAY", raising=False)
+
+    site = load_preset("mn5")
+    site["slurm"]["account"] = "ehpc01"
+    site = validate_train_site(site)
+    with pytest.raises(ConfigError, match="fme 2026.10.0 overlay.*hiro-acev2"):
+        build_train_plan(
+            model="hiro-acev2",
+            run_dir=str(train_playground["runs_dir"] / "hiro_v2_partner"),
+            site=site,
+            site_path=None,
+            smoke=True,
+            gpus=1,
+            data_dir=str(home),
+        )
+
+    fake_fme = types.ModuleType("fme")
+    fake_fme.__version__ = "2026.5.1"
+    monkeypatch.setitem(sys.modules, "fme", fake_fme)
+    with pytest.raises(ConfigError, match="fme 2026.10.0 overlay"):
+        _activate_and_verify_fme_runtime(
+            "2026.10.0", model_name="hiro-acev2", fme_module="fme.ace.inference"
+        )
+
+
+def test_init_train_site_under_readonly_home_overrides_shared_prefix_profile(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When $AIMIP_HOME is read-only and already contains a shared train-site.json, init_train_site writes to $AIMIP_STATE and load_train_site selects it."""
+    from aimip.train_site import resolve_train_site_path
+
+    ro_home = tmp_path / "ro_prefix"
+    ro_home.mkdir()
+    state_dir = tmp_path / "user_state"
+    monkeypatch.setenv("AIMIP_HOME", str(ro_home))
+    monkeypatch.setenv("AIMIP_STATE", str(state_dir))
+    monkeypatch.delenv("AIMIP_TRAIN_SITE_CONFIG", raising=False)
+
+    init_train_site(preset="mn5", out_path=str(ro_home / "train-site.json"), account="shared_acct")
+    real_access = os.access
+    monkeypatch.setattr(
+        "os.access",
+        lambda p, mode: False if (os.fspath(p) == str(ro_home) and (mode & os.W_OK)) else real_access(p, mode),
+    )
+
+    written_path, _ = init_train_site(preset="mn5", out_path=None, account="user_acct")
+    assert written_path == str(state_dir / "train-site.json")
+    assert resolve_train_site_path() == str(state_dir / "train-site.json")
+    loaded_path, loaded_doc = load_train_site()
+    assert loaded_path == str(state_dir / "train-site.json")
+    assert loaded_doc["slurm"]["account"] == "user_acct"
+
+
+def test_site_mem_per_gpu_none_omits_sbatch_mem_directive(
+    train_playground: dict[str, Any],
+    tmp_path: pathlib.Path,
+) -> None:
+    """`--mem-per-gpu none` / `slurm.mem_per_gpu = ''` omits `#SBATCH --mem=` and passes job-script verification."""
+    site_out = tmp_path / "mn5-no-mem.json"
+    assert (
+        main(
+            [
+                "train",
+                "site",
+                "init",
+                "--preset",
+                "mn5",
+                "--account",
+                "ehpc01",
+                "--qos",
+                "acc_ehpc",
+                "--mem-per-gpu",
+                "none",
+                "--out",
+                str(site_out),
+            ]
+        )
+        == 0
+    )
+    _, site_doc = load_train_site(str(site_out))
+    assert site_doc["slurm"]["mem_per_gpu"] == ""
+
+    td = _data_spec(
+        str(train_playground["train_data_dir"]), "*.nc", "netcdf4", None, None, label="data", hash_content=False
+    )
+    vd = _data_spec(
+        str(train_playground["valid_data_dir"]), "*.nc", "netcdf4", None, None, label="valid-data", hash_content=False
+    )
+    out = train_playground["runs_dir"] / "mn5_no_mem_run"
+    plan = build_train_plan(
+        model="ace2-era5",
+        run_dir=str(out),
+        site=site_doc,
+        site_path=str(site_out),
+        data=td,
+        valid=vd,
+        gpus=4,
+        epochs=1,
+        segment_epochs=1,
+    )
+    assert plan["resources"]["mem"] == ""
+    paths = write_train_run(plan)
+    sbatch_text = pathlib.Path(paths["script"]).read_text(encoding="utf-8")
+    assert "#SBATCH --mem=" not in sbatch_text
+    verify_train_files(plan, script_path=paths["script"], check_data=True, check_checkpoint=True)
+    check_train_job_script(paths["script"], str(out), str(train_playground["pg_dir"]))
+
+
+def test_xshield_tuning_default_batch_scales_across_gpu_counts_without_non_divisor_crash(
+    train_playground: dict[str, Any],
+) -> None:
+    """Default batch size for ace2s/hiro-ace avoids 8-on-1-GPU blowup, accepts 3 GPUs, and preserves measured SHiELD+ estimates."""
+    td = _data_spec(
+        str(train_playground["train_data_dir"]), "*.nc", "netcdf4", None, None, label="data", hash_content=False
+    )
+    vd = _data_spec(
+        str(train_playground["valid_data_dir"]), "*.nc", "netcdf4", None, None, label="valid-data", hash_content=False
+    )
+
+    for gpus, expected_batch in ((1, 2), (2, 4), (3, 6), (4, 8)):
+        plan = build_train_plan(
+            model="hiro-ace",
+            run_dir=str(train_playground["runs_dir"] / f"hiro_default_g{gpus}"),
+            site=train_playground["site"],
+            site_path=train_playground["site_path"],
+            data=td,
+            valid=vd,
+            epochs=1,
+            segment_epochs=1,
+            batches_per_epoch=4,
+            gpus=gpus,
+        )
+        assert plan["schedule"]["batch_size"] == expected_batch
+        assert plan["schedule"]["batch_size"] % gpus == 0
+        assert "Full-weight EnsembleLoss uses 2 sample(s)/GPU" in plan["estimate"]["basis"]
+
+    # Measured ace2s-shield-plus keeps gpu_hours_a100, s_per_sample_a100, and whole-node billing alongside memory advice.
+    lev_shield = build_train_plan(
+        model="ace2s-shield-plus",
+        run_dir=str(train_playground["runs_dir"] / "shield_plus_lev_est"),
+        site=train_playground["site"],
+        site_path=train_playground["site_path"],
+        data=td,
+        valid=vd,
+        epochs=1,
+        segment_epochs=1,
+        batches_per_epoch=4,
+        gpus=1,
+    )
+    assert lev_shield["estimate"]["s_per_sample_a100"] == 0.754
+    assert lev_shield["estimate"]["gpu_hours_a100"] > 0
+    lev_card = render_plan_card(lev_shield)
+    assert f"estimate     {lev_shield['estimate']['gpu_hours_a100']} A100 GPU-h" in lev_card
+    assert "n/a A100 GPU-h" not in lev_card
+    assert "A100 s/sample from Levante train-bench" in lev_card
+    assert "Full-weight EnsembleLoss uses 2 sample(s)/GPU (global batch 2)" in lev_card
+
+    jupiter = load_preset("jupiter")
+    jupiter["slurm"]["account"] = "jsc_proj"
+    jup_shield = build_train_plan(
+        model="ace2s-shield-plus",
+        run_dir=str(train_playground["runs_dir"] / "shield_plus_jup_est"),
+        site=jupiter,
+        site_path=None,
+        data=td,
+        valid=vd,
+        epochs=1,
+        segment_epochs=1,
+        batches_per_epoch=4,
+        gpus=1,
+        time="06:00:00",
+    )
+    assert jup_shield["estimate"]["s_per_sample_a100"] == 0.754
+    expected_jup_gpu_h = round(
+        4 * jup_shield["schedule"]["batch_size"] * 0.754 * jup_shield["schedule"]["n_forward_steps"] / 2 / 3600.0 * 4,
+        4,
+    )
+    assert jup_shield["estimate"]["gpu_hours_a100"] == expected_jup_gpu_h
+    jup_card = render_plan_card(jup_shield)
+    assert f"estimate     {jup_shield['estimate']['gpu_hours_a100']} A100 GPU-h" in jup_card
+    assert "n/a A100 GPU-h" not in jup_card
+    assert "whole node billed (4 devices charged for 1 active GPU(s))" in jup_card
+    assert "whole node allocated, 1 of 4 GPUs used" in jup_card
+    assert "Full-weight EnsembleLoss uses 2 sample(s)/GPU (global batch 2)" in jup_card
+
+
+def test_fme_coupled_configure_accepts_validation_time_subset(
+    train_playground: dict[str, Any],
+) -> None:
+    """Coupled 2026.5.1 configuration preserves validation_loader subset while keeping disabled inline inference unsliced."""
+    coupled_tr = train_playground["pg_dir"] / "coupled_sub" / "train"
+    coupled_va = train_playground["pg_dir"] / "coupled_sub" / "valid"
+    for split_root in (coupled_tr, coupled_va):
+        for realm in ("atmosphere", "ocean"):
+            rdir = split_root / realm
+            rdir.mkdir(parents=True, exist_ok=True)
+            (rdir / "shard_01.nc").write_bytes(b"coupled-shard")
+
+    td = _data_spec(
+        str(coupled_tr), "*.nc", "netcdf4", "0001-01-01", "0005-12-31", label="data", hash_content=False, paired=True
+    )
+    vd = _data_spec(
+        str(coupled_va),
+        "*.nc",
+        "netcdf4",
+        "0006-01-01",
+        "0006-12-31",
+        label="valid-data",
+        hash_content=False,
+        paired=True,
+    )
+    fake_plan = {
+        "model": "samudrace-cm4",
+        "backend": "fme",
+        "fme_module": "fme.coupled.train",
+        "fme_version": "2026.5.1",
+        "run_dir": str(train_playground["runs_dir"] / "coupled_subset_ok"),
+        "smoke": False,
+        "init": {
+            "mode": "checkpoint",
+            "checkpoint_path": str(train_playground["pg_dir"] / "models" / "samudrace-cm4" / "ckpt.tar"),
+        },
+        "resources": {"gpus_per_node": 1, "nodes": 1},
+        "schedule": {
+            "epochs": 2,
+            "segment_epochs": 1,
+            "batch_size": 1,
+            "batches_per_epoch": None,
+            "n_forward_steps": 1,
+            "loss": "MSE",
+            "lr": 1e-5,
+            "amp": False,
+            "seed": 0,
+            "checkpoint_every_n_batches": 100,
+            "log_train_every_n_batches": 10,
+            "train_evaluation_samples": 4,
+            "num_data_workers": 2,
+        },
+        "data": {"train": td, "valid": vd},
+        "backend_extra": {"stepper": {"type": "coupled"}, "inline_start_indices": [0]},
+    }
+    cfg = build_fme_train_config(fake_plan)
+    for realm in ("atmosphere", "ocean"):
+        assert "subset" in cfg["validation_loader"]["dataset"][realm]
+        assert "subset" not in cfg["inference"]["loader"]["dataset"][realm]
+    assert cfg["inference"]["epochs"] == {"start": 3}
+
+

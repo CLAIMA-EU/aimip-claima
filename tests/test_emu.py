@@ -488,3 +488,74 @@ def test_unstable_month_is_detected():
         _check_month(["t2m", "z500"], hot, lat, "2001-07", 1)
     assert exc.value.month == "2001-07" and exc.value.member == 1
     _check_month(["sst"], np.full((1, 2, 2), 400.0, "f4"), lat, "1995-01", 0)   # band only for t2m
+
+
+def test_writers_declare_nan_fill_value_and_dated_time_axes(allow_tmp_run_root):
+    import netCDF4
+    import xarray as xr
+    from aimip.emu_job import MonthlyWriter
+    from aimip.md15 import _write_md15_outputs
+
+    lat = np.linspace(90.0, -90.0, 121, dtype=np.float32)
+    lon = np.linspace(0.0, 358.5, 240, dtype=np.float32)
+    w_nc = allow_tmp_run_root / "mw" / "ocean" / "monthly_mean_predictions.nc"
+    w = MonthlyWriter(str(w_nc), ["sst"], lat[:2], lon[:2], 1)
+    w.write(
+        0,
+        np.datetime64("1995-01", "M"),
+        {"sst": np.array([[290.0, np.nan], [285.0, np.nan]], dtype=np.float32)},
+        124,
+    )
+    w.close()
+    with netCDF4.Dataset(str(w_nc), "r") as ds:
+        assert "_FillValue" in ds.variables["sst"].ncattrs()
+        assert np.isnan(ds.variables["sst"].getncattr("_FillValue"))
+
+    md_out = allow_tmp_run_root / "md_time_cf"
+    md_out.mkdir()
+    _write_md15_outputs(
+        str(md_out),
+        all_months_phys=np.full((2, 1, 37, 121, 240), 280.0, dtype=np.float32),
+        month_dates=["2015-01-01", "2015-02-01"],
+        lat=lat,
+        lon=lon,
+        seed=0,
+    )
+    with xr.open_dataset(str(md_out / "monthly_mean_predictions.nc"), engine="netcdf4", use_cftime=True) as ds_md:
+        assert hasattr(ds_md["time"].values[0], "year")
+        assert [(t.year, t.month, t.day) for t in ds_md["time"].values] == [(2015, 1, 1), (2015, 2, 1)]
+
+
+def test_healpix_pad_backend_falls_back_to_indexing_on_unsupported_gpu_arch(monkeypatch):
+    import enum
+    import sys
+    import types
+    import torch
+    from aimip.emu_job import _healpix_pad_backend
+
+    class FakeBackends(enum.Enum):
+        cuda = 1
+        indexing = 2
+
+    hp_pad = types.ModuleType("earth2grid.healpix._padding")
+    hp_pad.PaddingBackends = FakeBackends
+    hp_pad._backend = FakeBackends.cuda
+    hp_pad.current_pad_backend = lambda: hp_pad._backend
+    hp_cuda = types.ModuleType("earth2grid.healpix._padding.cuda")
+    hp_cuda.healpixpad_cuda = object()
+    hp_pad.cuda = hp_cuda
+
+    monkeypatch.setitem(sys.modules, "earth2grid", types.ModuleType("earth2grid"))
+    monkeypatch.setitem(sys.modules, "earth2grid.healpix", types.ModuleType("earth2grid.healpix"))
+    monkeypatch.setitem(sys.modules, "earth2grid.healpix._padding", hp_pad)
+    monkeypatch.setitem(sys.modules, "earth2grid.healpix._padding.cuda", hp_cuda)
+    monkeypatch.setenv("AIMIP_CUDA_ARCH_LIST", "8.0;8.6;8.9;9.0;10.0;12.0+PTX")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=0: (7, 0), raising=False)
+    assert _healpix_pad_backend("cuda:0") == "indexing"
+
+    hp_pad._backend = FakeBackends.cuda
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=0: (8, 0), raising=False)
+    assert _healpix_pad_backend("cuda:0") == "cuda"
+

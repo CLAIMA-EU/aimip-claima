@@ -1153,6 +1153,48 @@ def load_md15_initial_state(
 
     want_ymd = start_iso[:10]
     with netCDF4.Dataset(safe_ic, "r") as ds:
+        ds.set_auto_mask(False)
+        restart_fmt = str(getattr(ds, "aimip_restart_format", "") or "")
+        next_start_attr = str(getattr(ds, "next_start_timestamp", "") or "")
+        if (
+            restart_fmt == "md15-v2"
+            and next_start_attr[:10] == want_ymd
+            and "latent_mu_state" in ds.variables
+            and "latent_cond_last" in ds.variables
+        ):
+            n_restart_members = int(len(ds.dimensions["sample"]))
+            if n_restart_members != int(members):
+                raise ValidationError(
+                    f"MD-1.5 restart {safe_ic} holds {n_restart_members} member(s), which does not match "
+                    f"requested --members {int(members)}; pass --members {n_restart_members}."
+                )
+            mu_arr = np.asarray(ds.variables["latent_mu_state"][:], dtype=np.float32)
+            cond_arr = np.asarray(ds.variables["latent_cond_last"][:], dtype=np.float32)
+            if not (np.isfinite(mu_arr).all() and np.isfinite(cond_arr).all()):
+                raise ValidationError(f"MD-1.5 restart {safe_ic} contains non-finite latent continuation state.")
+            cpu_rng = (
+                np.asarray(ds.variables["torch_rng_state"][:], dtype=np.uint8)
+                if "torch_rng_state" in ds.variables
+                else None
+            )
+            cuda_rng = (
+                np.asarray(ds.variables["cuda_rng_state"][:], dtype=np.uint8)
+                if "cuda_rng_state" in ds.variables
+                else None
+            )
+            return None, {
+                "ic_samples_loaded": n_restart_members,
+                "start": want_ymd,
+                "continuation_from": str(getattr(ds, "restart_timestamp", ""))[:10],
+                "latent_mu_state": mu_arr,
+                "latent_cond_last": cond_arr,
+                "torch_rng_state": cpu_rng,
+                "cuda_rng_state": cuda_rng,
+                "restart_seed": int(getattr(ds, "seed", -1)),
+                "restart_weights_sha256": str(getattr(ds, "weights_sha256", "") or ""),
+                "restart_config_sha256": str(getattr(ds, "config_sha256", "") or ""),
+            }
+
         lat_name = "lat" if "lat" in ds.variables else ("latitude" if "latitude" in ds.variables else "")
         lon_name = "lon" if "lon" in ds.variables else ("longitude" if "longitude" in ds.variables else "")
         if not lat_name or not lon_name:
@@ -1168,9 +1210,10 @@ def load_md15_initial_state(
 
         matching_indices = [i for i, d_str in enumerate(date_strs) if d_str == want_ymd]
         if not matching_indices:
+            cont_hint = f"; next continuation start: {next_start_attr[:10]}" if next_start_attr else ""
             raise ValidationError(
                 f"Initial condition {safe_ic} does not contain timestamp {want_ymd} "
-                f"(available: {date_strs[:5]})."
+                f"(available: {date_strs[:5]}{cont_hint})."
             )
         if len(matching_indices) == 1:
             sel_indices = [matching_indices[0]]
@@ -1276,6 +1319,12 @@ def _write_md15_outputs(
     lat: Any,
     lon: Any,
     seed: int,
+    final_latent_mu: Any | None = None,
+    final_latent_cond: Any | None = None,
+    torch_rng_state: Any | None = None,
+    cuda_rng_state: Any | None = None,
+    weights_sha256: str = "",
+    config_sha256: str = "",
 ) -> dict[str, str]:
     """Write `<out_dir>/monthly_mean_predictions.nc` (all 37 channels, `counts=1`) and `<out_dir>/restart.nc`."""
     import netCDF4
@@ -1320,8 +1369,13 @@ def _write_md15_outputs(
         v_lon[:] = np.asarray(lon, dtype=np.float32)
 
         v_time = ds.createVariable("time", "i8", ("time",))
-        v_time.units = "months"
-        v_time[:] = np.arange(n_steps, dtype=np.int64)
+        v_time.units = "days since 1970-01-01 00:00:00"
+        v_time.calendar = "proleptic_gregorian"
+        v_time.long_name = "first day of the month"
+        v_time[:] = np.asarray(
+            [(datetime.date(int(d[0:4]), int(d[5:7]), 1) - _EPO_1970).days for d in month_dates],
+            dtype=np.int64,
+        )
 
         v_valid = ds.createVariable("valid_time", "i8", ("sample", "time"))
         v_valid.units = "days since 1970-01-01 00:00:00"
@@ -1335,7 +1389,9 @@ def _write_md15_outputs(
         # Transpose `(steps, members, 37, lat, lon)` -> `(members, steps, 37, lat, lon)`
         by_sample = np.transpose(all_months_phys, (1, 0, 2, 3, 4))
         for c_idx, (md_key, out_name, units, long_name) in enumerate(MD15_OUTPUT_CHANNELS):
-            var = ds.createVariable(out_name, "f4", ("sample", "time", "lat", "lon"))
+            var = ds.createVariable(
+                out_name, "f4", ("sample", "time", "lat", "lon"), fill_value=np.float32(np.nan)
+            )
             var.units = units
             var.long_name = long_name
             var.md15_channel = md_key
@@ -1347,6 +1403,7 @@ def _write_md15_outputs(
 
     last_date_str = month_dates[-1]
     ly, lm = int(last_date_str[0:4]), int(last_date_str[5:7])
+    ny, nm = md15_step_months(ly, lm, 1)
     last_days = (datetime.date(ly, lm, 1) - _EPO_1970).days
 
     tmp_restart = f"{restart_nc}.tmp-{os.getpid()}"
@@ -1354,7 +1411,15 @@ def _write_md15_outputs(
         rds.Conventions = "CF-1.8"
         rds.model = "md-1.5"
         rds.upstream_commit = MD15_COMMIT
+        rds.aimip_restart_format = "md15-v2"
         rds.restart_timestamp = f"{ly:04d}-{lm:02d}-01T00:00:00"
+        rds.next_start_timestamp = f"{ny:04d}-{nm:02d}-01T00:00:00"
+        rds.seed = int(seed)
+        rds.completed_steps = int(n_steps)
+        if weights_sha256:
+            rds.weights_sha256 = str(weights_sha256)
+        if config_sha256:
+            rds.config_sha256 = str(config_sha256)
 
         rds.createDimension("sample", n_members)
         rds.createDimension("lat", n_lat)
@@ -1379,6 +1444,30 @@ def _write_md15_outputs(
             rvar.units = units
             rvar.long_name = long_name
             rvar[:] = final_step[:, c_idx, :, :]
+
+        if final_latent_mu is not None and final_latent_cond is not None:
+            mu_np = np.asarray(final_latent_mu, dtype=np.float32)
+            cond_np = np.asarray(final_latent_cond, dtype=np.float32)
+            mu_dims = ("sample", *(f"latent_mu_d{k}" for k in range(1, mu_np.ndim)))
+            for d_name, d_len in zip(mu_dims[1:], mu_np.shape[1:]):
+                rds.createDimension(d_name, int(d_len))
+            v_mu = rds.createVariable("latent_mu_state", "f4", mu_dims)
+            v_mu[:] = mu_np
+
+            cond_dims = ("sample", *(f"latent_cond_d{k}" for k in range(1, cond_np.ndim)))
+            for d_name, d_len in zip(cond_dims[1:], cond_np.shape[1:]):
+                rds.createDimension(d_name, int(d_len))
+            v_cond = rds.createVariable("latent_cond_last", "f4", cond_dims)
+            v_cond[:] = cond_np
+
+        if torch_rng_state is not None:
+            rng_u8 = np.asarray(torch_rng_state, dtype=np.uint8)
+            rds.createDimension("rng_byte", int(rng_u8.size))
+            rds.createVariable("torch_rng_state", "u1", ("rng_byte",))[:] = rng_u8
+        if cuda_rng_state is not None:
+            crng_u8 = np.asarray(cuda_rng_state, dtype=np.uint8)
+            rds.createDimension("cuda_rng_byte", int(crng_u8.size))
+            rds.createVariable("cuda_rng_state", "u1", ("cuda_rng_byte",))[:] = crng_u8
 
     strip_group_other_write(tmp_restart)
     os.replace(tmp_restart, restart_nc)
@@ -1481,6 +1570,27 @@ def run_md15(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
             expected_variable_names=job.get("expected_variable_names", MD15_CONFIG_VARIABLE_NAMES),
         )
 
+        latent_mu_init = ic_meta.pop("latent_mu_state", None)
+        latent_cond_init = ic_meta.pop("latent_cond_last", None)
+        saved_cpu_rng = ic_meta.pop("torch_rng_state", None)
+        saved_cuda_rng = ic_meta.pop("cuda_rng_state", None)
+        restart_seed = ic_meta.pop("restart_seed", None)
+        restart_w_sha = ic_meta.pop("restart_weights_sha256", "")
+        restart_c_sha = ic_meta.pop("restart_config_sha256", "")
+        if latent_mu_init is not None:
+            if restart_w_sha and restart_w_sha.lower() != str(job["weights_sha256"]).lower():
+                raise ValidationError(f"MD-1.5 restart {ic_path} was produced with different checkpoint weights.")
+            if restart_c_sha and restart_c_sha.lower() != str(job["config_sha256"]).lower():
+                raise ValidationError(f"MD-1.5 restart {ic_path} was produced with a different config.pkl.")
+            if restart_seed == seed:
+                if saved_cpu_rng is not None:
+                    torch.set_rng_state(torch.as_tensor(saved_cpu_rng, dtype=torch.uint8))
+                if device.type == "cuda" and saved_cuda_rng is not None:
+                    try:
+                        torch.cuda.set_rng_state(torch.as_tensor(saved_cuda_rng, dtype=torch.uint8), device=device)
+                    except RuntimeError:
+                        pass
+
         lat = forcing_info["target_lat"]
         lon = forcing_info["target_lon"]
         cos_w = np.cos(np.deg2rad(lat)).astype(np.float64)[:, np.newaxis]
@@ -1488,7 +1598,11 @@ def run_md15(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
 
         forcings_t = torch.as_tensor(forcing_info["forcings"], dtype=torch.float32, device=device)
         months_t = torch.as_tensor(forcing_info["months"], dtype=torch.float32, device=device)
-        phys_t = torch.as_tensor(norm_ic, dtype=torch.float32, device=device)
+        phys_t = (
+            torch.as_tensor(norm_ic, dtype=torch.float32, device=device)
+            if norm_ic is not None
+            else None
+        )
 
         all_months_phys = np.empty(
             (steps, members, len(MD15_PROGNOSTIC_VARS), MD15_LAT_COUNT, MD15_LON_COUNT),
@@ -1516,21 +1630,43 @@ def run_md15(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
             f"md-1.5 rollout start={start_iso[:10]} steps={steps} members={members} seed={seed} device={device}"
         )
         with torch.no_grad():
-            f0 = forcings_t[0].unsqueeze(0).expand(members, -1, -1, -1)
-            m0 = model.seasonality_embedding(months_t[0].unsqueeze(0)).expand(members, -1, -1, -1)
-            cond0 = torch.cat([f0, m0], dim=1)
-            mu_state, _logvar, cs = model.encoder(phys_t, cond0)
-            dec0 = model.decoder(mu_state, cs).detach().cpu().numpy()
-            _check_and_store(0, dec0)
+            if latent_mu_init is not None and latent_cond_init is not None:
+                mu_state = torch.as_tensor(latent_mu_init, dtype=torch.float32, device=device)
+                cond_prev = torch.as_tensor(latent_cond_init, dtype=torch.float32, device=device)
+                for step_idx in range(steps):
+                    mu_state = model.predictor(mu_state, cond_prev)
+                    f_step = forcings_t[step_idx].unsqueeze(0).expand(members, -1, -1, -1)
+                    m_step = model.seasonality_embedding(months_t[step_idx].unsqueeze(0)).expand(members, -1, -1, -1)
+                    cond_step = torch.cat([f_step, m_step], dim=1)
+                    cs = model.encoder.embed_conditions(cond_step)
+                    cond_prev = cs[-1]
+                    dec_step = model.decoder(mu_state, cs).detach().cpu().numpy()
+                    _check_and_store(step_idx, dec_step)
+            else:
+                f0 = forcings_t[0].unsqueeze(0).expand(members, -1, -1, -1)
+                m0 = model.seasonality_embedding(months_t[0].unsqueeze(0)).expand(members, -1, -1, -1)
+                cond0 = torch.cat([f0, m0], dim=1)
+                mu_state, _logvar, cs = model.encoder(phys_t, cond0)
+                dec0 = model.decoder(mu_state, cs).detach().cpu().numpy()
+                _check_and_store(0, dec0)
 
-            for step_idx in range(1, steps):
-                mu_state = model.predictor(mu_state, cs[-1])
-                f_step = forcings_t[step_idx].unsqueeze(0).expand(members, -1, -1, -1)
-                m_step = model.seasonality_embedding(months_t[step_idx].unsqueeze(0)).expand(members, -1, -1, -1)
-                cond_step = torch.cat([f_step, m_step], dim=1)
-                cs = model.encoder.embed_conditions(cond_step)
-                dec_step = model.decoder(mu_state, cs).detach().cpu().numpy()
-                _check_and_store(step_idx, dec_step)
+                for step_idx in range(1, steps):
+                    mu_state = model.predictor(mu_state, cs[-1])
+                    f_step = forcings_t[step_idx].unsqueeze(0).expand(members, -1, -1, -1)
+                    m_step = model.seasonality_embedding(months_t[step_idx].unsqueeze(0)).expand(members, -1, -1, -1)
+                    cond_step = torch.cat([f_step, m_step], dim=1)
+                    cs = model.encoder.embed_conditions(cond_step)
+                    dec_step = model.decoder(mu_state, cs).detach().cpu().numpy()
+                    _check_and_store(step_idx, dec_step)
+
+            final_mu_np = mu_state.detach().cpu().numpy()
+            final_cond_np = cs[-1].detach().cpu().numpy()
+            end_cpu_rng = torch.get_rng_state().cpu().numpy()
+            end_cuda_rng = (
+                torch.cuda.get_rng_state(device).cpu().numpy()
+                if device.type == "cuda"
+                else None
+            )
 
         if device.type == "cuda":
             torch.cuda.synchronize()
@@ -1543,6 +1679,12 @@ def run_md15(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
             lat=lat,
             lon=lon,
             seed=seed,
+            final_latent_mu=final_mu_np,
+            final_latent_cond=final_cond_np,
+            torch_rng_state=end_cpu_rng,
+            cuda_rng_state=end_cuda_rng,
+            weights_sha256=str(job["weights_sha256"]),
+            config_sha256=str(job["config_sha256"]),
         )
         _log(f"md-1.5 rollout completed in {wall_infer:.2f}s -> {paths['monthly_nc']}")
 

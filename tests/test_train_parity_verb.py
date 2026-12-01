@@ -636,6 +636,17 @@ def test_cli_train_parity_list_and_plan_only(tmp_path, capsys):
     assert doc["deterministic_settings"]["CUBLAS_WORKSPACE_CONFIG"] == ":4096:8"
     assert (out_dir / "parity-plan.json").is_file()
 
+    # Mutually exclusive mode flags fail cleanly with ValidationError (exit 2) before touching $AIMIP_DATA.
+    rc_conflict = cli.main(["train", "parity", "cbottle-3d", "--fetch-reference", "--plan-only", "--json"])
+    captured_conflict = capsys.readouterr()
+    assert rc_conflict == 2
+    conflict_doc = json.loads(captured_conflict.out)
+    assert conflict_doc["ok"] is False
+    assert conflict_doc["error"]["code"] == "validation_error"
+    assert conflict_doc["error"]["field"] == "plan_only"
+    assert "--fetch-reference and --plan-only cannot be combined" in conflict_doc["error"]["message"]
+    assert "aimip train parity cbottle-3d --fetch-reference" in conflict_doc["error"]["message"]
+
 
 def test_geoarches_author_overrides_audit_against_defaults_and_readback(tmp_path):
     """authors' arm passes exact user_keys only; pred_path/num_training_steps are named (s)."""

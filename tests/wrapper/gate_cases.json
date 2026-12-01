@@ -300,6 +300,26 @@
     ]
   },
   {
+    "name": "valid_gpus_per_node_and_mem_zero",
+    "accept": true,
+    "lines": [
+      "#!/bin/bash",
+      "# aimip-generated v1",
+      "#SBATCH --job-name=aimip-ace2-era5",
+      "#SBATCH --partition=small-g",
+      "#SBATCH --account=project_465000001",
+      "#SBATCH --gpus-per-node=1",
+      "#SBATCH --cpus-per-task=7",
+      "#SBATCH --mem=0",
+      "#SBATCH --time=02:00:00",
+      "#SBATCH --output={RUN_DIR}/slurm-%j.out",
+      "#SBATCH --error={RUN_DIR}/slurm-%j.err",
+      "",
+      "set -euo pipefail",
+      "\"{PREFIX}/bin/aimip\" exec-fme \"{RUN_DIR}\""
+    ]
+  },
+  {
     "name": "refuse_trailing_shell_command_after_exec",
     "accept": false,
     "lines": [

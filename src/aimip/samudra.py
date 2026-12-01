@@ -257,6 +257,24 @@ def aggregate_samudra_5day_to_monthly(
     return rows
 
 
+def samudra_complete_months_for_span(start_iso: str, steps: int) -> list[str]:
+    """Return complete Julian calendar month labels (`YYYY-MM`) covered by `steps` 5-day OM4 steps from `start_iso`."""
+    import datetime
+    from .time_utils import parse_cftime
+
+    if int(steps) <= 0:
+        return []
+    cur = parse_cftime(start_iso, calendar="julian")
+    covered: OrderedDict[str, int] = OrderedDict()
+    for _ in range(int(steps)):
+        span = 6 if (cur.year % 4 == 0 and cur.month == 12 and cur.day == 28) else 5
+        nxt = cur + datetime.timedelta(days=span)
+        for ym, w_days in julian_state_overlap_months(int(nxt.year), int(nxt.month), int(nxt.day), span_days=span):
+            covered[ym] = covered.get(ym, 0) + w_days
+        cur = nxt
+    return [ym for ym, cov in covered.items() if cov == julian_days_in_month(int(ym[:4]), int(ym[5:7]))]
+
+
 def rollout(
     step_fn: Callable[[Any, Any], Any],
     sanitize_fn: Callable[[Any], tuple[Any, int, int]],

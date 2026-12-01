@@ -64,7 +64,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from typing import Any
 
 import yaml
@@ -81,7 +81,7 @@ from .ic import (
     list_model_ics,
     replicate_ic_for_ensemble,
 )
-from .lora import inspect_lora, sha256_file
+from .lora import check_lora_sidecar_base_model, inspect_lora, sha256_file
 from .registry import (
     DEFAULT_REGISTRY_PATH,
     PACKAGE_DEFAULT_REGISTRY_PATH,
@@ -96,8 +96,10 @@ from .registry import (
 from .site_config import (
     VALID_SCHEDULERS,
     SiteConfig,
+    expand_run_root_template,
     load_site_config,
     parse_slurm_walltime_seconds,
+    resolve_site_config_path,
 )
 from .time_utils import parse_cftime, select_forcing_set
 from .validators import (
@@ -146,9 +148,11 @@ class SlurmOptions:
     qos: str = ""
     constraint: str = ""
     hint: str = "nomultithread"
+    gpus_per_node: str = ""
+    gpus: str = ""
 
     def __post_init__(self) -> None:
-        for attr in ("account", "gres", "mem", "qos", "constraint", "hint"):
+        for attr in ("account", "gres", "gpus_per_node", "gpus", "mem", "qos", "constraint", "hint"):
             val = getattr(self, attr)
             if isinstance(val, str) and val.strip().lower() == "none":
                 object.__setattr__(self, attr, "")
@@ -179,6 +183,10 @@ class SlurmOptions:
 
             if self.gres:
                 validate_slurm_token(self.gres, "SLURM --gres")
+            if self.gpus_per_node:
+                validate_slurm_token(self.gpus_per_node, "SLURM --gpus-per-node")
+            if self.gpus:
+                validate_slurm_token(self.gpus, "SLURM --gpus")
             if self.qos:
                 validate_slurm_token(self.qos, "SLURM --qos")
             if self.constraint:
@@ -208,6 +216,8 @@ class SlurmOptions:
         partition: str | None = None,
         account: str | None = None,
         gres: str | None = None,
+        gpus_per_node: str | None = None,
+        gpus: str | None = None,
         cpus_per_task: int | None = None,
         mem: str | None = None,
         qos: str | None = None,
@@ -220,13 +230,36 @@ class SlurmOptions:
         eff_account = site.account
         if account is not None:
             eff_account = "" if account.strip().lower() == "none" else account.strip()
-        eff_gres = site.gres
+        norm_gpn: str | None = None
+        if gpus_per_node is not None:
+            norm_gpn = "" if gpus_per_node.strip().lower() == "none" else gpus_per_node.strip()
+        norm_gpus: str | None = None
+        if gpus is not None:
+            norm_gpus = "" if gpus.strip().lower() == "none" else gpus.strip()
+        norm_gres: str | None = None
         if gres is not None:
-            eff_gres = "" if gres.strip().lower() == "none" else gres.strip()
+            norm_gres = "" if gres.strip().lower() == "none" else gres.strip()
+
+        eff_gpus_per_node = norm_gpn if norm_gpn is not None else site.gpus_per_node
+        eff_gpus = norm_gpus if norm_gpus is not None else site.gpus
+        eff_gres = norm_gres if norm_gres is not None else site.gres
+
+        if norm_gres and norm_gpn is None:
+            eff_gpus_per_node = ""
+        if norm_gres and norm_gpus is None:
+            eff_gpus = ""
+        if norm_gpn and norm_gpus is None:
+            eff_gpus = ""
+        if norm_gpus and norm_gpn is None:
+            eff_gpus_per_node = ""
+        if norm_gres is None and (eff_gpus_per_node or eff_gpus):
+            eff_gres = ""
         return cls(
             partition=partition if partition is not None else site.partition,
             account=eff_account,
             gres=eff_gres,
+            gpus_per_node=eff_gpus_per_node,
+            gpus=eff_gpus,
             cpus_per_task=(
                 cpus_per_task if cpus_per_task is not None else site.cpus_per_task
             ),
@@ -321,6 +354,23 @@ def _check_data_dir_writable_for_autofetch(
         )
 
 
+def _model_has_recorded_derived_override(data_dir: str | None, model_name: str) -> bool:
+    if not data_dir:
+        return False
+    ovr_path = os.path.join(data_dir, "derived-overrides.json")
+    if not os.path.isfile(ovr_path) or os.path.islink(ovr_path):
+        return False
+    try:
+        with open(ovr_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        for item in (doc.get("overrides") or ()) if isinstance(doc, dict) else ():
+            if isinstance(item, dict) and model_name in {str(x) for x in (item.get("models") or ())}:
+                return True
+    except (OSError, json.JSONDecodeError):
+        return False
+    return False
+
+
 def ensure_model_files_ready(
     model: ModelSpec,
     *,
@@ -356,6 +406,7 @@ def ensure_model_files_ready(
         model.name,
         dest_dir=resolved_data,
         playground_dir=resolved_pg,
+        accept_derived=_model_has_recorded_derived_override(resolved_data, model.name),
         progress_stream=sys.stderr,
     )
     # Keep the caller's model: reloading by name would pick the data registry and drop an explicit --registry /
@@ -452,6 +503,7 @@ def resolve_model_for_prepare(
         default_spec.name,
         dest_dir=resolved_data,
         playground_dir=resolved_pg,
+        accept_derived=_model_has_recorded_derived_override(resolved_data, default_spec.name),
         progress_stream=sys.stderr,
     )
     return get_model(
@@ -591,9 +643,29 @@ def _probe_local_gpu_name(site: SiteConfig | None = None) -> str | None:
                 check=False,
             )
             if proc_g.returncode == 0 and proc_g.stdout.strip():
+                if os.path.basename(gpu_bin) == "rocminfo":
+                    rocm_name = _parse_rocminfo_gpu_name(proc_g.stdout)
+                    return rocm_name[:80] if rocm_name else None
                 return proc_g.stdout.strip().splitlines()[0].strip()[:80]
     except (OSError, subprocess.SubprocessError):
         return None
+    return None
+
+
+def _parse_rocminfo_gpu_name(stdout: str) -> str | None:
+    """Return the first `Device Type: GPU` agent's Marketing Name / Name from `rocminfo` output, or `None`."""
+    for block in re.split(r"(?m)^\s*Agent\s+\d+\b", stdout or ""):
+        if not re.search(r"(?m)^\s*Device\s+Type:\s*GPU\s*$", block):
+            continue
+        mkt_m = re.search(r"(?m)^\s*Marketing\s+Name:\s*(.+?)\s*$", block)
+        name_m = re.search(r"(?m)^\s*Name:\s*(.+?)\s*$", block)
+        mkt = mkt_m.group(1).strip() if mkt_m else ""
+        name = name_m.group(1).strip() if name_m else ""
+        if mkt and name and name.lower() not in mkt.lower():
+            return f"{mkt} ({name})"[:120]
+        if mkt or name:
+            return (mkt or name)[:120]
+        return "ROCm GPU"
     return None
 
 
@@ -738,11 +810,19 @@ def _sanitize_env_string(raw: str | None, max_len: int = 256) -> str:
     return cleaned[:max_len]
 
 
-def _resolve_default_out_root() -> str:
-    """Resolve `$AIMIP_DEFAULT_OUT_ROOT` (set by `bin/aimip` from `site.json`), falling back to `/scratch/<u>/<user>/aimip-runs`."""
+def _resolve_default_out_root(
+    *,
+    site_config: SiteConfig | None = None,
+    site_config_path: str | None = None,
+) -> str:
+    """Resolve `$AIMIP_DEFAULT_OUT_ROOT` or active `site.json` `run_root`, falling back to `/scratch/<u>/<user>/aimip-runs`."""
     env_root = os.environ.get("AIMIP_DEFAULT_OUT_ROOT")
     if env_root:
-        return validate_run_path(env_root, label="AIMIP_DEFAULT_OUT_ROOT")
+        return validate_run_path(
+            env_root,
+            label="AIMIP_DEFAULT_OUT_ROOT",
+            site_config_path=site_config_path,
+        )
 
     raw_user = (
         os.environ.get("AIMIP_USER")
@@ -751,6 +831,30 @@ def _resolve_default_out_root() -> str:
         or getpass.getuser()
         or "aimip"
     )
+    cfg: SiteConfig | None = site_config
+    if cfg is None:
+        cfg_path, is_explicit = resolve_site_config_path(site_config_path, require_target=False)
+        if is_explicit or (cfg_path is not None and os.path.isfile(cfg_path)):
+            cfg = load_site_config(site_config_path)
+
+    if cfg is not None:
+        if ("${USER}" in cfg.run_root or "${U1}" in cfg.run_root) and not _SAFE_USER_RE.match(raw_user):
+            raise ValidationError(
+                f"Cannot derive safe default --out root from username {raw_user!r}; "
+                "set $AIMIP_DEFAULT_OUT_ROOT or pass --out explicitly."
+            )
+        expanded = expand_run_root_template(cfg.run_root)
+        if not expanded:
+            raise ConfigError(
+                f"Cannot expand site.json run_root {cfg.run_root!r}; run `aimip site init` to configure a valid run root.",
+                field="run_root",
+            )
+        return validate_run_path(
+            expanded,
+            label="site run_root",
+            site_config_path=site_config_path,
+        )
+
     if not _SAFE_USER_RE.match(raw_user):
         raise ValidationError(
             f"Cannot derive safe default --out root from username {raw_user!r}; "
@@ -759,6 +863,7 @@ def _resolve_default_out_root() -> str:
     return validate_run_path(
         f"/scratch/{raw_user[0]}/{raw_user}/aimip-runs",
         label="default output root",
+        site_config_path=site_config_path,
     )
 
 
@@ -767,13 +872,18 @@ def default_out_dir(
     start_iso: str,
     *,
     extra_entropy: str = "",
+    site_config: SiteConfig | None = None,
+    site_config_path: str | None = None,
 ) -> str:
-    """Construct `$AIMIP_DEFAULT_OUT_ROOT/<model>-<start>-<short_hash>`.
+    """Construct `<configured_run_root>/<model>-<start>-<short_hash>`.
 
     Colons are stripped from `<start>` (`1979-01-01T000000`) so the generated path
     passes `safe_path()` character allowlist `[A-Za-z0-9._/+-]`.
     """
-    root = _resolve_default_out_root().rstrip("/")
+    root = _resolve_default_out_root(
+        site_config=site_config,
+        site_config_path=site_config_path,
+    ).rstrip("/")
     norm_start = validate_iso_timestamp(start_iso, label="start timestamp")
     start_slug = norm_start.replace(":", "")
     seed_material = (
@@ -781,7 +891,11 @@ def default_out_dir(
     )
     short_hash = hashlib.sha256(seed_material.encode("utf-8")).hexdigest()[:8]
     path = f"{root}/{model_name}-{start_slug}-{short_hash}"
-    return validate_run_path(path, label="default --out directory")
+    return validate_run_path(
+        path,
+        label="default --out directory",
+        site_config_path=site_config_path,
+    )
 
 
 def _resolve_wrapper_bin(playground_dir: str | None) -> str:
@@ -799,6 +913,7 @@ def render_sbatch_script(
     slurm_opts: SlurmOptions,
     default_walltime: str,
     exec_dirs: Sequence[str] | None = None,
+    site_config_path: str | None = None,
 ) -> str:
     """Render a strictly validated `job.sbatch` script carrying `# aimip-generated v1`.
 
@@ -810,14 +925,18 @@ def render_sbatch_script(
       runs the same validated script directly.
     """
     opts = slurm_opts.validate()
-    validated_out = validate_run_path(out_dir, label="output directory")
+    validated_out = validate_run_path(
+        out_dir, label="output directory", site_config_path=site_config_path
+    )
     wrapper_bin = _resolve_wrapper_bin(playground_dir)
     job_name = validate_slurm_token(
         opts.job_name or f"aimip-{model_name}", "SLURM --job-name"
     )
     walltime = validate_slurm_time(opts.time or default_walltime)
     targets = [
-        validate_run_path(d, label="exec-fme target directory")
+        validate_run_path(
+            d, label="exec-fme target directory", site_config_path=site_config_path
+        )
         for d in (exec_dirs if exec_dirs is not None else [validated_out])
     ]
     if not targets:
@@ -839,7 +958,11 @@ def render_sbatch_script(
             lines.append(f"#SBATCH --qos={opts.qos}")
         if opts.constraint:
             lines.append(f"#SBATCH --constraint={opts.constraint}")
-        if opts.gres:
+        if opts.gpus_per_node:
+            lines.append(f"#SBATCH --gpus-per-node={opts.gpus_per_node}")
+        elif opts.gpus:
+            lines.append(f"#SBATCH --gpus={opts.gpus}")
+        elif opts.gres:
             lines.append(f"#SBATCH --gres={opts.gres}")
         lines.append(f"#SBATCH --cpus-per-task={opts.cpus_per_task}")
         if opts.hint:
@@ -1777,6 +1900,8 @@ _TERMINAL_PREPARE_STATES: frozenset[str] = frozenset(
 
 def _verify_single_run_terminal_for_replace(
     run_dir: str,
+    *,
+    site_config_path: str | None = None,
 ) -> tuple[bool, bool, str, bool]:
     """Return `(verified_terminal, has_active_or_unresolved, display_state, cancel_already_requested)`.
 
@@ -1848,7 +1973,7 @@ def _verify_single_run_terminal_for_replace(
         sacct_rec: dict[str, str] | None = None
         if sacct_bin:
             live_info, raw_out = _query_sacct_with_raw(expected_jid)
-            if live_info is not None and raw_out and is_trusted_run_dir(run_dir):
+            if live_info is not None and raw_out and is_trusted_run_dir(run_dir, site_config_path=site_config_path):
                 try:
                     write_in_trusted_dir(run_dir, "sacct.txt", raw_out)
                 except Exception:
@@ -1912,6 +2037,7 @@ def handle_existing_run_dir_for_prepare(
     run_name: str | None = None,
     replace: bool = False,
     dry_check_only: bool = False,
+    site_config_path: str | None = None,
 ) -> str | None:
     """Inspect an existing run directory before preparing; move terminal runs aside when `replace=True`.
 
@@ -1928,7 +2054,7 @@ def handle_existing_run_dir_for_prepare(
 
     field_name = "name" if run_name else "out"
     if replace:
-        validate_replaceable_run_dir(out_dir, label=field_name)
+        validate_replaceable_run_dir(out_dir, label=field_name, site_config_path=site_config_path)
 
     if not os.path.lexists(out_dir):
         return None
@@ -1975,13 +2101,15 @@ def handle_existing_run_dir_for_prepare(
 
     from .status import get_run_status
 
-    snap = get_run_status(out_dir)
+    snap = get_run_status(out_dir, site_config_path=site_config_path)
     raw_state = str(snap.get("state") or "unknown").strip()
     base_state = (raw_state.split() or [""])[0].rstrip("+").upper()
     has_cancel_marker = os.path.isfile(os.path.join(out_dir, "cancel-requested.txt"))
 
     if has_spin_manifest and not has_aimip_manifest:
-        top_term, top_active, top_state, top_cancel = _verify_single_run_terminal_for_replace(out_dir)
+        top_term, top_active, top_state, top_cancel = _verify_single_run_terminal_for_replace(
+            out_dir, site_config_path=site_config_path
+        )
         has_cancel_marker = has_cancel_marker or top_cancel
         try:
             with open(spin_manifest_path, encoding="utf-8") as sfh:
@@ -2009,7 +2137,9 @@ def handle_existing_run_dir_for_prepare(
                     any_member_active = True
                     active_member_desc = f"member-{idx}-missing"
                     break
-                m_term, m_active, m_state, m_cancel = _verify_single_run_terminal_for_replace(m_dir)
+                m_term, m_active, m_state, m_cancel = _verify_single_run_terminal_for_replace(
+                    m_dir, site_config_path=site_config_path
+                )
                 has_cancel_marker = has_cancel_marker or m_cancel
                 if m_active:
                     all_members_terminal = False
@@ -2023,7 +2153,7 @@ def handle_existing_run_dir_for_prepare(
             shown_state = active_member_desc if any_member_active else raw_state
     else:
         verified_terminal, has_active_or_unresolved, ver_state, ver_cancel = (
-            _verify_single_run_terminal_for_replace(out_dir)
+            _verify_single_run_terminal_for_replace(out_dir, site_config_path=site_config_path)
         )
         has_cancel_marker = has_cancel_marker or ver_cancel
         shown_state = ver_state if has_active_or_unresolved else raw_state
@@ -2058,15 +2188,15 @@ def handle_existing_run_dir_for_prepare(
             return None
         from .submit import check_trusted_run_dir
 
-        trusted = check_trusted_run_dir(out_dir)
-        validate_replaceable_run_dir(trusted, label=field_name)
+        trusted = check_trusted_run_dir(out_dir, site_config_path=site_config_path)
+        validate_replaceable_run_dir(trusted, label=field_name, site_config_path=site_config_path)
         ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         backup_dir = f"{trusted}.replaced-{ts}"
         suffix = 2
         while os.path.lexists(backup_dir):
             backup_dir = f"{trusted}.replaced-{ts}-{suffix}"
             suffix += 1
-        validate_replaceable_run_dir(trusted, backup_dir, label=field_name)
+        validate_replaceable_run_dir(trusted, backup_dir, label=field_name, site_config_path=site_config_path)
         os.rename(trusted, backup_dir)
         print(
             f"aimip: moved previous run {trusted} (state={shown_state}) to {backup_dir}",
@@ -2195,6 +2325,7 @@ def prepare_run(
                 f"{validated_steps}|{ic_path}|{ocean_ic_path}|{members}|"
                 f"{resolved_seed}|{lora_path}|{forcing_set_name}"
             ),
+            site_config=site_config,
         )
         if resolved_playground:
             pg = resolved_playground.rstrip("/")
@@ -2287,6 +2418,7 @@ def prepare_run(
             lora_path, label="--lora checkpoint"
         )
         info = inspect_lora(validated_lora)
+        check_lora_sidecar_base_model(validated_lora, model.name)
         # Lightweight model-compatibility check: never loads the 2-4 GB base
         # checkpoint; instead checks stepper `in_names ∩ out_names` (prognostic variables)
         # against the resolved IC dataset variables when `in_names`/`out_names` are present.
@@ -2642,6 +2774,8 @@ def prepare_run(
             "partition": effective_slurm.partition,
             "account": effective_slurm.account,
             "gres": effective_slurm.gres,
+            **({"gpus_per_node": effective_slurm.gpus_per_node} if effective_slurm.gpus_per_node else {}),
+            **({"gpus": effective_slurm.gpus} if effective_slurm.gpus else {}),
             "cpus_per_task": effective_slurm.cpus_per_task,
             "mem": effective_slurm.mem,
             **({"qos": effective_slurm.qos} if effective_slurm.qos else {}),
@@ -2784,7 +2918,9 @@ def _activate_and_verify_fme_runtime(
         )
         if env_overlay and not os.path.isdir(overlay_dir):
             raise ConfigError(
-                f"Configured AIMIP_FME_2026_10_OVERLAY directory not found: {overlay_dir}"
+                f"Configured AIMIP_FME_2026_10_OVERLAY directory not found: {overlay_dir} "
+                "(fme 2026.10.0 models 'hiro-acev2' and 'samudrace-e3smv3' require the "
+                "fme 2026.10.0 overlay included in the container image and full native installs)."
             )
         if os.path.isdir(overlay_dir):
             active_overlay_dir = overlay_dir
@@ -2806,7 +2942,11 @@ def _activate_and_verify_fme_runtime(
     if imported_version != expected_version:
         overlay_hint = ""
         if expected_version == "2026.10.0" and active_overlay_dir is None:
-            overlay_hint = f" (overlay directory {overlay_dir} not found)"
+            overlay_hint = (
+                f" (overlay directory {overlay_dir} not found; fme 2026.10.0 models "
+                "'hiro-acev2' and 'samudrace-e3smv3' require the fme 2026.10.0 overlay "
+                "included in the container image and full native installs)"
+            )
         if inserted_sys_path and active_overlay_dir:
             if active_overlay_dir in sys.path:
                 sys.path.remove(active_overlay_dir)
@@ -2884,6 +3024,84 @@ def check_host_cuda_driver_for_torch(
             f"but the installed PyTorch runtime{target} requires CUDA {req_ver[0]}.{req_ver[1]}+ "
             "(upgrade the node's NVIDIA driver, or use native mode with a matching AIMIP_TORCH_INDEX; see docs/installation.md)."
         )
+
+
+def _normalize_exec_gpu_env(env: MutableMapping[str, str]) -> None:
+    """Normalize ROCm duplicate device masks and host CUDA visibility before PyTorch initializes GPUs."""
+    if "AIMIP_HOST_ROCR_VISIBLE_DEVICES" in env and "ROCR_VISIBLE_DEVICES" not in env:
+        env["ROCR_VISIBLE_DEVICES"] = env["AIMIP_HOST_ROCR_VISIBLE_DEVICES"].replace(";", ",")
+    if "AIMIP_HOST_HIP_VISIBLE_DEVICES" in env and "HIP_VISIBLE_DEVICES" not in env:
+        env["HIP_VISIBLE_DEVICES"] = env["AIMIP_HOST_HIP_VISIBLE_DEVICES"].replace(";", ",")
+    rocr = env.get("ROCR_VISIBLE_DEVICES")
+    if rocr:
+        for alias in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"):
+            if env.get(alias) == rocr:
+                env.pop(alias, None)
+        return
+    if "AIMIP_HOST_CUDA_VISIBLE_DEVICES" in env:
+        env["CUDA_VISIBLE_DEVICES"] = env["AIMIP_HOST_CUDA_VISIBLE_DEVICES"].replace(";", ",")
+
+
+def _fme_force_cpu_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True only when the caller explicitly requested unconditional CPU execution (`FME_FORCE_CPU=1`)."""
+    source = os.environ if env is None else env
+    if (source.get("FME_FORCE_CPU") or "").strip().lower() in ("1", "true", "yes"):
+        return True
+    dev_mod = sys.modules.get("fme.core.device")
+    if dev_mod is not None and bool(getattr(dev_mod, "_force_cpu", False)):
+        return True
+    return False
+
+
+def _fme_cpu_fallback_allowed(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when CPU fallback is permitted if no CUDA/ROCm GPU is available (`AIMIP_ALLOW_CPU_FALLBACK=1`)."""
+    source = os.environ if env is None else env
+    return (source.get("AIMIP_ALLOW_CPU_FALLBACK") or "").strip().lower() in ("1", "true", "yes")
+
+
+def _resolve_effective_fme_device(
+    requested_device_raw: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve effective FME target device, reserving unconditional CPU for an explicit `cpu` / `FME_FORCE_CPU=1` request."""
+    explicit = str(requested_device_raw or "").strip()
+    if explicit:
+        return explicit
+    if _fme_force_cpu_enabled(env):
+        return "cpu"
+    return "cuda"
+
+
+def _require_fme_gpu_device(requested_device_raw: Any, *, model_name: str) -> str:
+    """Refuse silent CPU fallback for a GPU request while preserving explicit `FME_FORCE_CPU=1` and `AIMIP_ALLOW_CPU_FALLBACK=1`."""
+    explicit_raw = str(requested_device_raw or "").strip()
+    requested_device = _resolve_effective_fme_device(requested_device_raw)
+    if requested_device == "cpu":
+        return "cpu"
+    if not requested_device.startswith("cuda"):
+        raise ConfigError(f"Unsupported device {requested_device!r} for {model_name}.")
+
+    fme_pkg = sys.modules.get("fme")
+    using_gpu_fn = getattr(fme_pkg, "using_gpu", None) if fme_pkg is not None else None
+    if not callable(using_gpu_fn):
+        return requested_device
+
+    try:
+        import torch
+
+        cuda_ok = bool(torch.cuda.is_available())
+    except ImportError:
+        cuda_ok = True
+
+    if not (cuda_ok and bool(using_gpu_fn())):
+        if not explicit_raw and _fme_cpu_fallback_allowed():
+            return "cpu"
+        raise ConfigError(
+            f"{requested_device} requested for {model_name}, but no CUDA/ROCm GPU is available in this job; "
+            "refusing silent CPU fallback."
+        )
+    return requested_device
 
 
 def exec_fme(out_dir: str) -> dict[str, Any]:
@@ -3092,146 +3310,188 @@ def exec_fme(out_dir: str) -> dict[str, Any]:
     )
     _write_json_atomic(manifest_path, manifest)
 
+    saved_gpu_env = {
+        k: os.environ.get(k)
+        for k in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
+    }
+    _normalize_exec_gpu_env(os.environ)
+    active_overlay_dir: str | None = None
+    inserted_overlay = False
     try:
-        check_host_cuda_driver_for_torch(
-            _default_torch_cuda_version(),
-            model_name=model_name,
-        )
-        imported_fme_version, active_overlay_dir, inserted_overlay = (
-            _activate_and_verify_fme_runtime(
-                expected_fme_version,
-                model_name=model_name,
-                fme_module=fme_module,
-            )
-        )
-    except ConfigError as exc:
-        manifest["finished"] = datetime.datetime.now(datetime.timezone.utc).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
-        manifest["rc"] = 1
-        manifest["wall_seconds"] = 0.0
-        manifest["error"] = f"{type(exc).__name__}: {exc}"
-        _write_json_atomic(manifest_path, manifest)
-        raise
-
-    manifest["fme_version_imported"] = imported_fme_version
-    # cuDNN autotuning is turned off only for the coupled models (their runs were not reproducible with it on);
-    # uncoupled ACE runs keep fme's default (on), which has been bit-reproducible in all our tests.
-    manifest["cudnn_benchmark"] = (not is_coupled) or os.environ.get("AIMIP_CUDNN_BENCHMARK") == "1"
-    manifest["fme_overlay_dir"] = active_overlay_dir
-    _write_json_atomic(manifest_path, manifest)
-
-    try:
+        effective_fme_device = _resolve_effective_fme_device(manifest.get("device"))
+        allow_cpu_fb = not str(manifest.get("device") or "").strip() and _fme_cpu_fallback_allowed()
+        driver_rejected = False
         try:
-            from fme.core import set_seed
-        except ImportError as exc:
-            raise ConfigError(
-                f"Cannot execute {fme_module}: `fme.core.set_seed` could not be imported ({exc})."
-            ) from exc
-
-        training_history_mod: Any = None
-        orig_git_fn: Any = None
-        try:
-            import fme.core.training_history as _th_mod
-
-            training_history_mod = _th_mod
-            orig_git_fn = getattr(_th_mod, "git_revision_short_hash", None)
-        except ImportError:
-            training_history_mod = None
-
-        set_seed(seed)
-
-        saved_argv = list(sys.argv)
-        saved_cwd: str | None = None
-        try:
-            saved_cwd = os.getcwd()
-        except OSError:
-            saved_cwd = None
-        saved_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
-        ceiling_dir = os.path.dirname(validated_out) or "/"
-
-        t0 = time.monotonic()
-        rc = 0
-        caught_error: BaseException | None = None
-
-        # fme writes every netCDF file to a temporary directory first (fme/core/cloud.py:34-39). Apptainer's
-        # --containall /tmp defaults to a small 64 MB tmpfs on some HPC sites, which overflows on multi-member
-        # coupled initial conditions ("NetCDF: HDF error"). Use a private directory inside the run directory instead.
-        tmp_dir = os.path.join(validated_out, ".aimip-tmp")
-        if os.path.islink(tmp_dir):
-            raise ConfigError(f"Refusing a symlinked temporary directory: {tmp_dir}")
-        os.makedirs(tmp_dir, mode=0o700, exist_ok=True)
-        # Initialize multiprocessing's temp dir (used by torch DataLoader workers for AF_UNIX sockets) in the short
-        # system /tmp BEFORE redirecting TMPDIR, because socket paths under a long run directory can exceed the
-        # 107-character AF_UNIX path limit.
-        import multiprocessing.util
-
-        multiprocessing.util.get_temp_dir()
-        saved_tmpdir_env = os.environ.get("TMPDIR")
-        saved_tempfile_dir = tempfile.tempdir
-        os.environ["TMPDIR"] = tmp_dir
-        tempfile.tempdir = tmp_dir
-        try:
-            os.chdir(validated_out)
-            os.environ["GIT_CEILING_DIRECTORIES"] = ceiling_dir
-            if training_history_mod is not None and orig_git_fn is not None:
-                training_history_mod.git_revision_short_hash = _quiet_git_revision_short_hash
-
-            # Both `fme.ace.inference.__main__` and `fme.coupled.inference.__main__` parse a
-            # single positional `yaml_config` argument (`fme/{ace,coupled}/inference/__main__.py`).
-            sys.argv = [fme_module, config_path]
-            restore_cudnn = pin_cudnn_benchmark_off() if is_coupled else (lambda: None)
-            try:
-                runpy.run_module(fme_module, run_name="__main__")
-            finally:
-                restore_cudnn()
-        except SystemExit as sys_exit:
-            if sys_exit.code is None:
-                rc = 0
-            elif isinstance(sys_exit.code, int):
-                rc = sys_exit.code
-            else:
-                rc = 1
-                caught_error = sys_exit
-        except BaseException as exc:
-            rc = 1
-            caught_error = exc
-        finally:
-            sys.argv = saved_argv
-            tempfile.tempdir = saved_tempfile_dir
-            if saved_tmpdir_env is None:
-                os.environ.pop("TMPDIR", None)
-            else:
-                os.environ["TMPDIR"] = saved_tmpdir_env
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            if training_history_mod is not None and orig_git_fn is not None:
-                training_history_mod.git_revision_short_hash = orig_git_fn
-            if saved_ceiling is None:
-                os.environ.pop("GIT_CEILING_DIRECTORIES", None)
-            else:
-                os.environ["GIT_CEILING_DIRECTORIES"] = saved_ceiling
-            if saved_cwd is not None:
+            if effective_fme_device != "cpu":
                 try:
-                    os.chdir(saved_cwd)
-                except OSError:
-                    pass
-
-            wall_seconds = round(time.monotonic() - t0, 3)
+                    check_host_cuda_driver_for_torch(
+                        _default_torch_cuda_version(),
+                        model_name=model_name,
+                    )
+                except ConfigError:
+                    if not allow_cpu_fb:
+                        raise
+                    driver_rejected = True
+                    effective_fme_device = "cpu"
+            imported_fme_version, active_overlay_dir, inserted_overlay = (
+                _activate_and_verify_fme_runtime(
+                    expected_fme_version,
+                    model_name=model_name,
+                    fme_module=fme_module,
+                )
+            )
+            effective_fme_device = _require_fme_gpu_device(
+                "cpu" if driver_rejected else manifest.get("device"),
+                model_name=model_name,
+            )
+        except ConfigError as exc:
             manifest["finished"] = datetime.datetime.now(datetime.timezone.utc).strftime(
                 "%Y-%m-%dT%H:%M:%SZ"
             )
-            manifest["rc"] = int(rc)
-            manifest["wall_seconds"] = wall_seconds
-            if caught_error is not None:
-                manifest["error"] = f"{type(caught_error).__name__}: {caught_error}"
-            if int(rc) == 0 and manifest.get("outputs"):
-                manifest["outputs_check"] = check_output_files(validated_out, manifest["outputs"])
+            manifest["rc"] = 1
+            manifest["wall_seconds"] = 0.0
+            manifest["error"] = f"{type(exc).__name__}: {exc}"
             _write_json_atomic(manifest_path, manifest)
+            raise
+
+        manifest["fme_version_imported"] = imported_fme_version
+        # cuDNN autotuning is turned off only for the coupled models (their runs were not reproducible with it on);
+        # uncoupled ACE runs keep fme's default (on), which has been bit-reproducible in all our tests.
+        manifest["cudnn_benchmark"] = (not is_coupled) or os.environ.get("AIMIP_CUDNN_BENCHMARK") == "1"
+        manifest["fme_overlay_dir"] = active_overlay_dir
+        if effective_fme_device == "cpu":
+            manifest["device"] = "cpu"
+        _write_json_atomic(manifest_path, manifest)
+
+        try:
+            try:
+                from fme.core import set_seed
+            except ImportError as exc:
+                raise ConfigError(
+                    f"Cannot execute {fme_module}: `fme.core.set_seed` could not be imported ({exc})."
+                ) from exc
+
+            training_history_mod: Any = None
+            orig_git_fn: Any = None
+            try:
+                import fme.core.training_history as _th_mod
+
+                training_history_mod = _th_mod
+                orig_git_fn = getattr(_th_mod, "git_revision_short_hash", None)
+            except ImportError:
+                training_history_mod = None
+
+            set_seed(seed)
+
+            saved_argv = list(sys.argv)
+            saved_cwd: str | None = None
+            try:
+                saved_cwd = os.getcwd()
+            except OSError:
+                saved_cwd = None
+            saved_ceiling = os.environ.get("GIT_CEILING_DIRECTORIES")
+            ceiling_dir = os.path.dirname(validated_out) or "/"
+
+            t0 = time.monotonic()
+            rc = 0
+            caught_error: BaseException | None = None
+
+            # fme writes every netCDF file to a temporary directory first (fme/core/cloud.py:34-39). Apptainer's
+            # --containall /tmp defaults to a small 64 MB tmpfs on some HPC sites, which overflows on multi-member
+            # coupled initial conditions ("NetCDF: HDF error"). Use a private directory inside the run directory instead.
+            tmp_dir = os.path.join(validated_out, ".aimip-tmp")
+            if os.path.islink(tmp_dir):
+                raise ConfigError(f"Refusing a symlinked temporary directory: {tmp_dir}")
+            os.makedirs(tmp_dir, mode=0o700, exist_ok=True)
+            # Initialize multiprocessing's temp dir (used by torch DataLoader workers for AF_UNIX sockets) in the short
+            # system /tmp BEFORE redirecting TMPDIR, because socket paths under a long run directory can exceed the
+            # 107-character AF_UNIX path limit.
+            import multiprocessing.util
+
+            multiprocessing.util.get_temp_dir()
+            saved_tmpdir_env = os.environ.get("TMPDIR")
+            saved_tempfile_dir = tempfile.tempdir
+            os.environ["TMPDIR"] = tmp_dir
+            tempfile.tempdir = tmp_dir
+            try:
+                os.chdir(validated_out)
+                os.environ["GIT_CEILING_DIRECTORIES"] = ceiling_dir
+                if training_history_mod is not None and orig_git_fn is not None:
+                    training_history_mod.git_revision_short_hash = _quiet_git_revision_short_hash
+
+                # Both `fme.ace.inference.__main__` and `fme.coupled.inference.__main__` parse a
+                # single positional `yaml_config` argument (`fme/{ace,coupled}/inference/__main__.py`).
+                sys.argv = [fme_module, config_path]
+                restore_cudnn = pin_cudnn_benchmark_off() if is_coupled else (lambda: None)
+                force_cpu_cm: Any = None
+                if effective_fme_device == "cpu":
+                    try:
+                        from fme.core.device import force_cpu as _fme_force_cpu_cm
+
+                        force_cpu_cm = _fme_force_cpu_cm()
+                    except ImportError:
+                        force_cpu_cm = None
+                try:
+                    if force_cpu_cm is not None:
+                        with force_cpu_cm:
+                            runpy.run_module(fme_module, run_name="__main__")
+                    else:
+                        runpy.run_module(fme_module, run_name="__main__")
+                finally:
+                    restore_cudnn()
+            except SystemExit as sys_exit:
+                if sys_exit.code is None:
+                    rc = 0
+                elif isinstance(sys_exit.code, int):
+                    rc = sys_exit.code
+                else:
+                    rc = 1
+                    caught_error = sys_exit
+            except BaseException as exc:
+                rc = 1
+                caught_error = exc
+            finally:
+                sys.argv = saved_argv
+                tempfile.tempdir = saved_tempfile_dir
+                if saved_tmpdir_env is None:
+                    os.environ.pop("TMPDIR", None)
+                else:
+                    os.environ["TMPDIR"] = saved_tmpdir_env
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                if training_history_mod is not None and orig_git_fn is not None:
+                    training_history_mod.git_revision_short_hash = orig_git_fn
+                if saved_ceiling is None:
+                    os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+                else:
+                    os.environ["GIT_CEILING_DIRECTORIES"] = saved_ceiling
+                if saved_cwd is not None:
+                    try:
+                        os.chdir(saved_cwd)
+                    except OSError:
+                        pass
+
+                wall_seconds = round(time.monotonic() - t0, 3)
+                manifest["finished"] = datetime.datetime.now(datetime.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+                manifest["rc"] = int(rc)
+                manifest["wall_seconds"] = wall_seconds
+                if caught_error is not None:
+                    manifest["error"] = f"{type(caught_error).__name__}: {caught_error}"
+                if int(rc) == 0 and manifest.get("outputs"):
+                    manifest["outputs_check"] = check_output_files(validated_out, manifest["outputs"])
+                _write_json_atomic(manifest_path, manifest)
+        finally:
+            if inserted_overlay and active_overlay_dir:
+                if active_overlay_dir in sys.path:
+                    sys.path.remove(active_overlay_dir)
+                _evict_overlay_modules(only_under=active_overlay_dir)
     finally:
-        if inserted_overlay and active_overlay_dir:
-            if active_overlay_dir in sys.path:
-                sys.path.remove(active_overlay_dir)
-            _evict_overlay_modules(only_under=active_overlay_dir)
+        for env_k, env_v in saved_gpu_env.items():
+            if env_v is None:
+                os.environ.pop(env_k, None)
+            else:
+                os.environ[env_k] = env_v
 
     if caught_error is not None:
         raise caught_error

@@ -858,6 +858,53 @@ def stage_verified_code_snapshot(
     return safe_dst
 
 
+def resolve_compiled_cuda_arch_list(pg_root: str | None = None) -> str:
+    """Return the compiled CUDA architecture list from env, `variant.json`, or `DEFAULT_CUDA_ARCH_LIST`."""
+    import json
+    from . import DEFAULT_CUDA_ARCH_LIST
+
+    env_list = (os.environ.get("AIMIP_CUDA_ARCH_LIST") or "").strip()
+    if env_list:
+        return env_list
+    cand_files: list[str] = []
+    env_vf = (os.environ.get("AIMIP_VARIANT_FILE") or "").strip()
+    if env_vf:
+        cand_files.append(env_vf)
+    for root in (pg_root, os.environ.get("AIMIP_HOME"), os.environ.get("AIMIP_PLAYGROUND")):
+        if root:
+            cand_files.append(os.path.join(root, "variant.json"))
+    cand_files.append("/opt/aimip/variant.json")
+    for vf in cand_files:
+        if vf and os.path.isfile(vf) and not os.path.islink(vf):
+            try:
+                with open(vf, encoding="utf-8") as fh:
+                    vdoc = json.load(fh)
+                if isinstance(vdoc, Mapping) and str(vdoc.get("cuda_arch_list") or "").strip():
+                    return str(vdoc["cuda_arch_list"]).strip()
+            except (OSError, ValueError):
+                continue
+    return DEFAULT_CUDA_ARCH_LIST
+
+
+def cuda_arch_list_supports_cap(arch_list_str: str, major: int, minor: int) -> bool:
+    """Return True when `TORCH_CUDA_ARCH_LIST`-style *arch_list_str* covers compute capability `(major, minor)`."""
+    tokens = [t.strip() for t in re.split(r"[;,\s]+", arch_list_str or "") if t.strip()]
+    if not tokens:
+        return True
+    for tok in tokens:
+        has_ptx = "+PTX" in tok.upper()
+        base = tok.split("+", 1)[0].strip().rstrip("aAfF")
+        m = re.match(r"^(\d+)\.(\d+)$", base)
+        if not m:
+            continue
+        c_maj, c_min = int(m.group(1)), int(m.group(2))
+        if c_maj == major and c_min <= minor:
+            return True
+        if has_ptx and (c_maj, c_min) <= (major, minor):
+            return True
+    return False
+
+
 def check_cuda_arch_supported(
     torch_mod: Any,
     *,

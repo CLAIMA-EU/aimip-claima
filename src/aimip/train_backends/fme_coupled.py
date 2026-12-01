@@ -65,11 +65,13 @@ def configure(cfg, plan):
         cfg[key].pop("sample_with_replacement", None)
     if plan["fme_version"] == "2026.5.1":
         valid = cfg["validation_loader"]["dataset"]
-        if any(part.get("subset") for part in valid.values()):
-            raise ConfigError("Coupled inline validation needs a separate unsliced validation directory.")
+        inf_dataset = {
+            realm: {k: v for k, v in part.items() if k != "subset"}
+            for realm, part in valid.items()
+        }
         # Older plans bind their original list into the config digest.
         indices = plan["backend_extra"].get("inline_start_indices", list(range(plan["resources"]["gpus_per_node"])))
-        cfg["inference"] = {"loader": {"dataset": valid, "num_data_workers": 0,
+        cfg["inference"] = {"loader": {"dataset": inf_dataset, "num_data_workers": 0,
                                        "start_indices": {"list": indices}},
                             "n_coupled_steps": 1, "coupled_steps_in_memory": 1,
                             "epochs": {"start": s["epochs"] + 1}}

@@ -1128,6 +1128,7 @@ run_sdyff(out, job)
     assert done["result"]["months_written"] == {"atmosphere": 2}
     assert done["result"]["months"] == ["0001-01", "0001-02"]
     assert done["result"]["predicted_variables"] == 34
+    assert not (Path(prep.run_dir) / "sdyff_raw").exists()
 
     out_nc = Path(prep.run_dir) / "monthly_mean_predictions.nc"
     with xr.open_dataset(out_nc, engine="netcdf4", decode_times=False) as ds_m:

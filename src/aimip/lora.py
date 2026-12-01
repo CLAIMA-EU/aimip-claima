@@ -466,6 +466,34 @@ def inspect_lora(ckpt_path: str) -> LoRAInfo:
     return _inspect_loaded_checkpoint(validated_path, torch, checkpoint)
 
 
+def check_lora_sidecar_base_model(ckpt_path: str, model_name: str) -> str | None:
+    """Verify `<ckpt_path>.card.json` `base_model` matches *model_name* when the export sidecar is present."""
+    validated_path = validate_safe_path(ckpt_path, label="checkpoint path")
+    card_path = f"{validated_path}.card.json"
+    if os.path.islink(card_path):
+        raise ValidationError(f"Refusing symlinked checkpoint card sidecar: {card_path}", field="lora")
+    if not os.path.isfile(card_path):
+        return None
+    try:
+        with open(card_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValidationError(f"Failed to read checkpoint card sidecar {card_path}: {exc}", field="lora") from exc
+    if not isinstance(doc, dict):
+        raise ValidationError(f"Invalid checkpoint card sidecar {card_path}: expected JSON object.", field="lora")
+    rec_base = doc.get("base_model")
+    if isinstance(rec_base, str) and rec_base.strip():
+        norm_base = rec_base.strip()
+        if norm_base != model_name:
+            raise ConfigError(
+                f"--lora checkpoint {validated_path} was exported for base_model {norm_base!r} "
+                f"(recorded in {card_path}), not {model_name!r}.",
+                field="lora",
+            )
+        return norm_base
+    return None
+
+
 def _update_step_config_lora_alphas(
     step_cfg: dict[str, Any],
     prefix: str,

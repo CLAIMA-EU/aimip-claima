@@ -266,3 +266,100 @@ def test_summary_streams_coupled_masked_ocean_and_skips_unwritten_months(
     assert math.isclose(sst_rows[1]["members"][0], 19.5, abs_tol=1e-6)
     assert sst_rows[1]["members"][1] is None
     assert sst_rows[2]["ensemble_mean"] is None
+
+
+def test_coupled_summary_aligns_unequal_and_shifted_realm_months(
+    allow_tmp_run_root: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    lat = np.array([-30.0, 30.0], dtype=np.float64)
+    lon = np.array([0.0, 180.0], dtype=np.float64)
+
+    # 1. Unequal-length realms: atmosphere has 1979-01, 1979-02; ocean has only 1979-02.
+    unequal_dir = allow_tmp_run_root / "coupled_unequal"
+    wa = MonthlyWriter(str(unequal_dir / "atmosphere" / "monthly_mean_predictions.nc"), ["TMP2m"], lat, lon, 1, extra={"TMP2m": {"units": "K"}})
+    wa.write(0, np.datetime64("1979-01", "M"), {"TMP2m": np.full((2, 2), 280.0, dtype=np.float32)}, 124)
+    wa.write(0, np.datetime64("1979-02", "M"), {"TMP2m": np.full((2, 2), 282.0, dtype=np.float32)}, 112)
+    wa.close()
+    wo = MonthlyWriter(str(unequal_dir / "ocean" / "monthly_mean_predictions.nc"), ["sst"], lat, lon, 1, extra={"sst": {"units": "degC"}})
+    wo.write(0, np.datetime64("1979-02", "M"), {"sst": np.full((2, 2), 18.5, dtype=np.float32)}, 6)
+    wo.close()
+
+    assert main(["summary", str(unequal_dir)]) == 0
+    txt_unequal = capsys.readouterr().out
+    lines_u = {ln.split()[0]: ln.split() for ln in txt_unequal.splitlines() if ln.strip().startswith("1979-")}
+    assert lines_u["1979-01"][1:] == ["124", "280.0000", "nan"]
+    assert lines_u["1979-02"][1:] == ["112", "282.0000", "18.5000"]
+
+    # 2. Equal-length shifted realms: atmosphere has 1979-01, 1979-02; ocean has 1979-02, 1979-03.
+    shifted_dir = allow_tmp_run_root / "coupled_shifted"
+    wa2 = MonthlyWriter(str(shifted_dir / "atmosphere" / "monthly_mean_predictions.nc"), ["TMP2m"], lat, lon, 1, extra={"TMP2m": {"units": "K"}})
+    wa2.write(0, np.datetime64("1979-01", "M"), {"TMP2m": np.full((2, 2), 280.0, dtype=np.float32)}, 124)
+    wa2.write(0, np.datetime64("1979-02", "M"), {"TMP2m": np.full((2, 2), 282.0, dtype=np.float32)}, 112)
+    wa2.close()
+    wo2 = MonthlyWriter(str(shifted_dir / "ocean" / "monthly_mean_predictions.nc"), ["sst"], lat, lon, 1, extra={"sst": {"units": "degC"}})
+    wo2.write(0, np.datetime64("1979-02", "M"), {"sst": np.full((2, 2), 18.5, dtype=np.float32)}, 6)
+    wo2.write(0, np.datetime64("1979-03", "M"), {"sst": np.full((2, 2), 19.25, dtype=np.float32)}, 6)
+    wo2.close()
+
+    assert main(["summary", str(shifted_dir), "--json"]) == 0
+    doc = parse_cli_json(capsys.readouterr().out)
+    assert doc["n_months"] == 3
+    assert [(r["month"], r["ensemble_mean"]) for r in doc["variables"]["TMP2m"]["series"]] == [
+        ("1979-01", pytest.approx(280.0)),
+        ("1979-02", pytest.approx(282.0)),
+        ("1979-03", None),
+    ]
+    assert [(r["month"], r["ensemble_mean"]) for r in doc["variables"]["ocean.sst"]["series"]] == [
+        ("1979-01", None),
+        ("1979-02", pytest.approx(18.5)),
+        ("1979-03", pytest.approx(19.25)),
+    ]
+
+    assert main(["summary", str(shifted_dir)]) == 0
+    txt_shifted = capsys.readouterr().out
+    lines_s = {ln.split()[0]: ln.split() for ln in txt_shifted.splitlines() if ln.strip().startswith("1979-")}
+    assert lines_s["1979-01"][1:] == ["124", "280.0000", "nan"]
+    assert lines_s["1979-02"][1:] == ["112", "282.0000", "18.5000"]
+    assert lines_s["1979-03"][1:] == ["6", "nan", "19.2500"]
+
+
+def test_incomplete_ensemble_monthly_writer_and_nan_counts_decode_cleanly(
+    allow_tmp_run_root: Path,
+) -> None:
+    run_dir = allow_tmp_run_root / "incomplete_rect"
+    lat = np.array([-30.0, 30.0], dtype=np.float64)
+    lon = np.array([0.0, 180.0], dtype=np.float64)
+    nc_path = run_dir / "atmosphere" / "monthly_mean_predictions.nc"
+    w = MonthlyWriter(str(nc_path), ["t2m"], lat, lon, 2, extra={"t2m": {"units": "K"}})
+    w.write(0, np.datetime64("1979-01", "M"), {"t2m": np.full((2, 2), 280.0, dtype=np.float32)}, 124)
+    w.write(0, np.datetime64("1979-02", "M"), {"t2m": np.full((2, 2), 282.0, dtype=np.float32)}, 112)
+    w.write(1, np.datetime64("1979-01", "M"), {"t2m": np.full((2, 2), 284.0, dtype=np.float32)}, 124)
+    w.close()
+
+    with xr.open_dataset(str(nc_path), engine="netcdf4") as ds_user:
+        assert ds_user["valid_time"].shape == (2, 2)
+
+    res = status_mod.summarize_run(str(run_dir))
+    rows = res["variables"]["t2m"]["series"]
+    assert rows[0]["members"] == [pytest.approx(280.0), pytest.approx(284.0)]
+    assert rows[1]["members"] == [pytest.approx(282.0), None]
+    assert rows[1]["ensemble_mean"] == pytest.approx(282.0)
+
+    nan_cnt_dir = allow_tmp_run_root / "nan_counts_run"
+    nan_cnt_dir.mkdir()
+    ds_ext = xr.Dataset(
+        data_vars={
+            "TMP2m": xr.DataArray(
+                np.full((1, 1, 2, 2), 285.0, dtype=np.float32),
+                dims=("sample", "time", "lat", "lon"),
+            ),
+            "counts": xr.DataArray(np.array([[np.nan]], dtype=np.float32), dims=("sample", "time")),
+        },
+        coords={"lat": lat, "lon": lon, "time": np.array([0], dtype=np.int64)},
+    )
+    ds_ext.to_netcdf(str(nan_cnt_dir / "monthly_mean_predictions.nc"), engine="netcdf4")
+    res_nan = status_mod.summarize_run(str(nan_cnt_dir))
+    assert res_nan["variables"]["TMP2m"]["series"][0]["counts"] == 0
+    assert res_nan["variables"]["TMP2m"]["series"][0]["ensemble_mean"] is None
+

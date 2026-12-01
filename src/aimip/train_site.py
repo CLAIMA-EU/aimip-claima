@@ -5,8 +5,8 @@ The inference site file (`site.json`, `site_config.py`) is not touched: its load
 Every key is checked; an unknown key, a wrong type or a `CHANGE_ME` value
 that is needed for a job stops with a message naming the field.
 
-Lookup order: `--train-site PATH`, `$AIMIP_TRAIN_SITE_CONFIG`, `$AIMIP_HOME/train-site.json`,
-`$AIMIP_STATE/train-site.json`. Presets ship inside the package (`aimip/train_presets/<site>.json`).
+Lookup order: `--train-site PATH`, `$AIMIP_TRAIN_SITE_CONFIG`, `$AIMIP_STATE/train-site.json`,
+`$AIMIP_HOME/train-site.json`. Presets ship inside the package (`aimip/train_presets/<site>.json`).
 No torch import.
 """
 
@@ -108,6 +108,7 @@ def validate_train_site(doc: Any) -> dict[str, Any]:
     """Validate a parsed `train-site.json` document strictly and return a deep copy."""
     if not isinstance(doc, dict):
         raise ValidationError("train-site.json must be a JSON object")
+    doc = copy.deepcopy(doc)
     _check_block(doc, _TOP_KEYS, "top level")
     if doc["schema"] != "aimip-train-site v1":
         raise ValidationError("train-site.json: schema must be 'aimip-train-site v1'", field="schema")
@@ -145,7 +146,9 @@ def validate_train_site(doc: Any) -> dict[str, Any]:
             validate_slurm_token(val, f"train-site.json slurm.{key}")
     if slurm["max_time"] != CHANGE_ME:
         validate_slurm_time(slurm["max_time"])
-    if slurm["mem_per_gpu"] not in (CHANGE_ME, "0"):  # "0": whole-node memory (exclusive sites)
+    if slurm["mem_per_gpu"].strip().lower() == "none":
+        slurm["mem_per_gpu"] = ""
+    if slurm["mem_per_gpu"] not in (CHANGE_ME, "0", ""):  # "0": whole-node memory; "": omit #SBATCH --mem=
         validate_slurm_mem(slurm["mem_per_gpu"])
     if slurm["mem_per_gpu"] == "0" and not slurm["exclusive"]:
         raise ValidationError(
@@ -169,7 +172,7 @@ def validate_train_site(doc: Any) -> dict[str, Any]:
         if not isinstance(bind, str):
             raise ValidationError("train-site.json: container.extra_binds must be strings", field="container.extra_binds")
         validate_safe_path(bind, label="train-site.json container.extra_binds entry")
-    return copy.deepcopy(doc)
+    return doc
 
 
 def preset_path(name: str) -> str:
@@ -190,7 +193,7 @@ def resolve_train_site_path(explicit: str | None = None) -> str | None:
     env = os.environ.get("AIMIP_TRAIN_SITE_CONFIG", "").strip()
     if env:
         return validate_safe_path(env, label="AIMIP_TRAIN_SITE_CONFIG")
-    for base_key in ("AIMIP_HOME", "AIMIP_STATE"):
+    for base_key in ("AIMIP_STATE", "AIMIP_HOME"):
         base = os.environ.get(base_key, "").strip()
         if base:
             cand = os.path.join(base, "train-site.json")
@@ -242,6 +245,7 @@ def init_train_site(
     account: str | None = None,
     partition: str | None = None,
     qos: str | None = None,
+    mem_per_gpu: str | None = None,
     overwrite: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """Write a training site profile from a preset with optional overrides; return (path, profile)."""
@@ -252,6 +256,8 @@ def init_train_site(
         doc["slurm"]["partition"] = partition.strip()
     if qos is not None:
         doc["slurm"]["qos"] = "" if qos.strip().lower() == "none" else qos.strip()
+    if mem_per_gpu is not None:
+        doc["slurm"]["mem_per_gpu"] = "" if mem_per_gpu.strip().lower() == "none" else mem_per_gpu.strip()
     doc = validate_train_site(doc)
 
     if out_path:

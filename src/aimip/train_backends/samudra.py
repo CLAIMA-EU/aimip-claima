@@ -706,17 +706,27 @@ def plan_extra(spec, init_mode, opts):
     if spec.timestep_hours != 120 or s["n_forward_steps"] % 2:
         raise ConfigError("OM4 predicts pairs of five-day states; use an even --n-forward-steps.")
     for part in opts["data"].values():
-        if part["engine"] != "netcdf4" or part.get("subset"):
+        if part.get("subset"):
             raise ConfigError("Supply separate five-day OM4 NetCDF trajectories for train and validation.")
-        if part["kind"] != "synthetic":
-            _split_file(part)
+        if part["engine"] == "netcdf4":
+            if part["kind"] != "synthetic":
+                _split_file(part)
+        elif part["engine"] == "zarr" and part["kind"] != "synthetic" and is_valid_samudra24_data_dir(part["path"]):
+            pass
+        else:
+            raise ConfigError(
+                "Supply separate five-day OM4 NetCDF trajectories for train and validation "
+                f"(or a complete 2024 Samudra Zarr directory containing {ZARR24_DATA_NAME}, "
+                f"{ZARR24_MEANS_NAME}, {ZARR24_STDS_NAME}, {ZARR24_WET_NAME}, and {ZARR24_GRID_NAME})."
+            )
     data_root = str((opts.get("registry_inputs") or {}).get("data_dir") or "").strip() or None
     probe_extra = {"data_root": data_root} if data_root else None
     code_dir = resolve_samudra24_code_dir(probe_extra, required=False)
     cfg_path = os.path.join(code_dir, SAMUDRA24_CONFIG_RELPATH) if code_dir else None
     if code_dir is not None:
         load_verified_samudra24_configs(code_dir)
-    staged_data = resolve_staged_samudra24_data_dir(probe_extra)
+    is_synthetic_smoke = bool(opts.get("smoke")) and (opts["data"].get("train") or {}).get("kind") == "synthetic"
+    staged_data = resolve_staged_samudra24_data_dir(probe_extra) if is_synthetic_smoke else None
     return {"history": 2, "days_per_step": 5, "grid_yx": list(GRID),
             "depths_m": list(SAMUDRA_DEPTH_METERS), "state_variables": list(SAMUDRA_STATE_VARS),
             "boundary_variables": list(SAMUDRA_BOUNDARY_VARS), "widths": list(SAMUDRA_CH_WIDTH),
@@ -735,10 +745,38 @@ def plan_extra(spec, init_mode, opts):
             "input_format": "OM4 five-day Julian NetCDF / 2024 train_3D.py Zarr (OM4 + OM4_means + OM4_stds + OM4_wetmask + Grid_New.nc)"}
 
 
+def _isolated_aimip_pythonpath(run_dir: str | Path, *, pkg_dir: Path | None = None) -> str:
+    """Create `<run_dir>/train-state/pyshim` exposing ONLY `aimip` (never sibling site-packages)."""
+    aimip_pkg = (pkg_dir or Path(__file__).resolve().parents[1]).resolve()
+    state_root = Path(run_dir) / STATE_DIR
+    if state_root.is_symlink():
+        raise ValidationError(f"refusing symlinked {state_root}")
+    state_root.mkdir(parents=True, mode=0o755, exist_ok=True)
+    os.chmod(state_root, 0o755)
+    shim_dir = state_root / "pyshim"
+    if shim_dir.is_symlink():
+        raise ValidationError(f"refusing symlinked {shim_dir}")
+    shim_dir.mkdir(mode=0o755, exist_ok=True)
+    os.chmod(shim_dir, 0o755)
+    link = shim_dir / "aimip"
+    if link.is_symlink():
+        if os.readlink(link) == str(aimip_pkg):
+            return str(shim_dir)
+        link.unlink()
+    elif link.exists():
+        raise ValidationError(f"refusing non-symlink entry at {link}")
+    tmp_link = shim_dir / f".aimip.{os.getpid()}"
+    if tmp_link.is_symlink() or tmp_link.exists():
+        tmp_link.unlink()
+    os.symlink(str(aimip_pkg), str(tmp_link))
+    os.replace(tmp_link, link)
+    return str(shim_dir)
+
+
 def trainer_argv(plan, segment):
     py = resolve_samudra24_python(plan.get("backend_extra"))
     cfg_path = os.path.join(plan["run_dir"], CONFIG_FILE)
-    aimip_src = str(Path(__file__).resolve().parents[2])
+    aimip_src = _isolated_aimip_pythonpath(plan["run_dir"])
     return [py, "-B", "-s", "-m", "aimip.train_backends.samudra", cfg_path], {
         "PYTHONPATH": aimip_src,
         "PYTHONNOUSERSITE": "1",
@@ -952,6 +990,9 @@ def _train_2024(plan: dict[str, Any], *, code_dir: str, zarr24_dir: str, zarr_me
     restart = ckdir / "ckpt.tar"
     best_restart = ckdir / "best_ckpt.tar"
     seed = int(s["seed"])
+    sig_marker = root / STATE_DIR / "epoch-boundary-signal.json"
+    if sig_marker.is_file():
+        sig_marker.unlink()
 
     if os.environ.get("AIMIP_PARITY_DETERMINISTIC") == "1":
         from ..train_parity import enable_torch_determinism
@@ -1195,6 +1236,14 @@ def _train_2024(plan: dict[str, Any], *, code_dir: str, zarr24_dir: str, zarr_me
             try:
                 AuthorsTrainer.run(trainer)
             except _GracefulStop:
+                _write_json(
+                    sig_marker,
+                    {
+                        "epoch": int(progress["epoch"]),
+                        "num_batches_seen": int(progress["num_batches_seen"]),
+                        "uncommitted_batches": int(progress["current_epoch_num_batches_seen"]),
+                    },
+                )
                 return 0
             progress["epoch"] += 1
             progress["samudra_epoch"] = cur_ep
@@ -1224,27 +1273,211 @@ _SAMUDRA24_SETUP_HINT = (
 )
 
 
+def _materialize_user_samudra24_store(plan: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    """Build or validate a run-local 2024 Samudra Zarr store strictly from `plan['data']`."""
+    import numpy as np
+    import xarray as xr
+
+    data_cfg = plan.get("data") or {}
+    train_part = data_cfg["train"]
+    valid_part = data_cfg["valid"]
+    s = plan["schedule"]
+    hist = int(SAMUDRA24_RELEASE_OVERRIDES["hist"])
+    batch_size = int(s["batch_size"])
+    bpe = s.get("batches_per_epoch")
+    min_updates = int(bpe) if bpe else 1
+    min_n_samples, _ = samudra24_min_samples(updates=min_updates, batch_size=batch_size, hist=hist)
+    min_val_times = 28  # N_val >= 24 plus 4 rollout steps required by train_3D.py validation
+
+    meta_file = out_dir / "user-data-meta.json"
+    if meta_file.is_file():
+        cached = json.loads(meta_file.read_text(encoding="utf-8"))
+        if (
+            cached.get("plan_digest") == plan.get("digest")
+            and cached.get("zarr24_dir")
+            and is_valid_samudra24_data_dir(cached["zarr24_dir"])
+        ):
+            return cached
+
+    if train_part["engine"] == "zarr" and valid_part["engine"] == "zarr":
+        tr_root = os.path.realpath(train_part["path"])
+        va_root = os.path.realpath(valid_part["path"])
+        if not is_valid_samudra24_data_dir(tr_root) or not is_valid_samudra24_data_dir(va_root):
+            raise ConfigError("User Zarr --data/--valid-data must contain complete 2024 Samudra Zarr stores.")
+        if tr_root == va_root:
+            with xr.open_zarr(os.path.join(tr_root, ZARR24_DATA_NAME)) as zds:
+                total_t = int(zds.sizes["time"])
+            if total_t < hist + min_n_samples + min_val_times:
+                raise ConfigError(
+                    f"OM4 Zarr store {tr_root} has {total_t} timesteps; need at least "
+                    f"{hist + min_n_samples + min_val_times} for train ({hist + min_n_samples}) + validation ({min_val_times})."
+                )
+            n_samples = min_n_samples if bpe else (total_t - hist - min_val_times)
+            meta = {
+                "plan_digest": plan.get("digest"),
+                "zarr24_dir": tr_root,
+                "zarr24_n_samples": int(n_samples),
+                "zarr24_n_val": 24,
+                "zarr24_source": "user-zarr24",
+            }
+            out_dir.mkdir(parents=True, exist_ok=True)
+            _write_json(meta_file, meta)
+            return meta
+
+        tr_ds = xr.open_zarr(os.path.join(tr_root, ZARR24_DATA_NAME)).load()
+        tr_m = xr.open_zarr(os.path.join(tr_root, ZARR24_MEANS_NAME)).load()
+        tr_s = xr.open_zarr(os.path.join(tr_root, ZARR24_STDS_NAME)).load()
+        va_ds = xr.open_zarr(os.path.join(va_root, ZARR24_DATA_NAME)).load()
+        va_m = xr.open_zarr(os.path.join(va_root, ZARR24_MEANS_NAME)).load()
+        va_s = xr.open_zarr(os.path.join(va_root, ZARR24_STDS_NAME)).load()
+        if int(tr_ds.sizes["time"]) < hist + min_n_samples:
+            raise ConfigError(
+                f"OM4 training Zarr {tr_root} has {int(tr_ds.sizes['time'])} timesteps; need >= {hist + min_n_samples}."
+            )
+        if int(va_ds.sizes["time"]) < min_val_times:
+            raise ConfigError(
+                f"OM4 validation Zarr {va_root} has {int(va_ds.sizes['time'])} timesteps; need >= {min_val_times}."
+            )
+        tr_count = (hist + min_n_samples) if bpe else int(tr_ds.sizes["time"])
+        va_count = int(va_ds.sizes["time"])
+        all_vars = (*SAMUDRA_STATE_VARS, *SAMUDRA_BOUNDARY_VARS)
+        data_vars: dict[str, Any] = {}
+        means_vars: dict[str, Any] = {}
+        stds_vars: dict[str, Any] = {}
+        tr_wet = np.asarray(xr.open_zarr(os.path.join(tr_root, ZARR24_WET_NAME))["wetmask"].values, dtype=np.float32)
+        for name in all_vars:
+            m_mask = tr_wet[level_of(name)] > 0.5
+            a_tr = (np.asarray(tr_ds[name].isel(time=slice(0, tr_count)).values, dtype=np.float32) - float(tr_m[name].values)) / float(tr_s[name].values)
+            a_va = (np.asarray(va_ds[name].isel(time=slice(0, va_count)).values, dtype=np.float32) - float(va_m[name].values)) / float(va_s[name].values)
+            cat = np.concatenate([a_tr, a_va], axis=0)
+            data_vars[name] = (("time", "y", "x"), np.where(m_mask[None, :, :], cat, np.nan).astype(np.float32))
+            means_vars[name] = ((), np.float32(0.0))
+            stds_vars[name] = ((), np.float32(1.0))
+        total_t = tr_count + va_count
+        times = np.array([np.datetime64("1975-01-03T12:00:00", "ns") + np.timedelta64(5 * i, "D") for i in range(total_t)])
+        y = np.asarray(tr_ds["y"].values, dtype=np.float64)
+        x = np.asarray(tr_ds["x"].values, dtype=np.float64)
+        lev = np.asarray(SAMUDRA_DEPTH_METERS, dtype=np.float64)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _write_zarr_v2(
+            xr.Dataset(data_vars=data_vars, coords={"time": times, "y": y, "x": x, "lev": lev, "wetmask": (("lev", "y", "x"), tr_wet)}),
+            out_dir / ZARR24_DATA_NAME,
+        )
+        _write_zarr_v2(xr.Dataset(means_vars), out_dir / ZARR24_MEANS_NAME)
+        _write_zarr_v2(xr.Dataset(stds_vars), out_dir / ZARR24_STDS_NAME)
+        _write_zarr_v2(xr.Dataset({"wetmask": (("lev", "y", "x"), tr_wet)}, coords={"lev": lev, "y": y, "x": x}), out_dir / ZARR24_WET_NAME)
+        shutil.copyfile(os.path.join(tr_root, ZARR24_GRID_NAME), out_dir / ZARR24_GRID_NAME)
+        meta = {
+            "plan_digest": plan.get("digest"),
+            "zarr24_dir": str(out_dir),
+            "zarr24_n_samples": int(tr_count - hist),
+            "zarr24_n_val": int(va_count - 4),
+            "zarr24_source": "user-zarr24-pair",
+        }
+        _write_json(meta_file, meta)
+        return meta
+
+    if train_part["engine"] != "netcdf4" or valid_part["engine"] != "netcdf4":
+        raise ConfigError("OM4 --data and --valid-data must use matching engines (netcdf4 or zarr).")
+
+    all_vars = (*SAMUDRA_STATE_VARS, *SAMUDRA_BOUNDARY_VARS)
+    with _trajectory(train_part) as (tr_ds, tr_mask), _trajectory(valid_part) as (va_ds, va_mask):
+        if not np.array_equal(tr_mask, va_mask):
+            raise ConfigError("OM4 training and validation trajectories have different wetmask arrays.")
+        n_tr_raw = len(tr_ds.dimensions["time"])
+        n_va_raw = len(va_ds.dimensions["time"])
+        if n_tr_raw < hist + min_n_samples:
+            raise ConfigError(
+                f"OM4 training trajectory has {n_tr_raw} five-day states; need at least {hist + min_n_samples} "
+                f"for batch_size={batch_size} and batches_per_epoch={min_updates}."
+            )
+        if n_va_raw < min_val_times:
+            raise ConfigError(
+                f"OM4 validation trajectory has {n_va_raw} five-day states; need at least {min_val_times} "
+                "for 2024 Samudra rollout validation."
+            )
+        tr_count = (hist + min_n_samples) if bpe else n_tr_raw
+        va_count = n_va_raw
+        y = np.asarray(tr_ds["y"][:], dtype=np.float64) if "y" in tr_ds.variables else np.linspace(-89.5, 89.5, GRID[0], dtype=np.float64)
+        x = np.asarray(tr_ds["x"][:], dtype=np.float64) if "x" in tr_ds.variables else np.linspace(0.5, 359.5, GRID[1], dtype=np.float64)
+        lev = np.asarray(SAMUDRA_DEPTH_METERS, dtype=np.float64)
+        if "areacello" in tr_ds.variables and tr_ds["areacello"].dimensions == ("y", "x"):
+            areacello = np.asarray(np.ma.filled(tr_ds["areacello"][:].astype("f4"), 0.0), dtype=np.float32)
+        else:
+            areacello = (np.cos(np.deg2rad(y))[:, None] * np.ones((1, GRID[1]), dtype=np.float32) * 1.0e10).astype(np.float32)
+
+        data_vars = {}
+        means_vars = {}
+        stds_vars = {}
+        for name in all_vars:
+            wet2d = tr_mask[level_of(name)] > 0.5
+            tr_arr = np.asarray(np.ma.filled(tr_ds[name][:tr_count].astype("f4"), np.nan), dtype=np.float32)
+            va_arr = np.asarray(np.ma.filled(va_ds[name][:va_count].astype("f4"), np.nan), dtype=np.float32)
+            if not np.isfinite(tr_arr[:, wet2d]).all() or not np.isfinite(va_arr[:, wet2d]).all():
+                raise ConfigError(f"OM4 field {name} contains non-finite values on wet ocean cells.")
+            cat = np.concatenate([tr_arr, va_arr], axis=0)
+            data_vars[name] = (("time", "y", "x"), np.where(wet2d[None, :, :], cat, np.nan).astype(np.float32))
+            means_vars[name] = ((), np.float32(0.0))
+            stds_vars[name] = ((), np.float32(1.0))
+
+    total_t = tr_count + va_count
+    times = np.array([np.datetime64("1975-01-03T12:00:00", "ns") + np.timedelta64(5 * i, "D") for i in range(total_t)])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    _write_zarr_v2(
+        xr.Dataset(
+            data_vars=data_vars,
+            coords={"time": times, "y": y, "x": x, "lev": lev, "wetmask": (("lev", "y", "x"), tr_mask), "areacello": (("y", "x"), areacello)},
+        ),
+        out_dir / ZARR24_DATA_NAME,
+    )
+    _write_zarr_v2(xr.Dataset(means_vars), out_dir / ZARR24_MEANS_NAME)
+    _write_zarr_v2(xr.Dataset(stds_vars), out_dir / ZARR24_STDS_NAME)
+    _write_zarr_v2(xr.Dataset({"wetmask": (("lev", "y", "x"), tr_mask)}, coords={"lev": lev, "y": y, "x": x}), out_dir / ZARR24_WET_NAME)
+    grid_ds = xr.Dataset({"area_C": (("yu_ocean", "xu_ocean"), areacello)}, coords={"yu_ocean": y, "xu_ocean": x})
+    tmp_nc = out_dir / f".{ZARR24_GRID_NAME}.tmp"
+    grid_ds.to_netcdf(str(tmp_nc))
+    os.replace(tmp_nc, out_dir / ZARR24_GRID_NAME)
+
+    meta = {
+        "plan_digest": plan.get("digest"),
+        "zarr24_dir": str(out_dir),
+        "zarr24_n_samples": int(tr_count - hist),
+        "zarr24_n_val": int(va_count - 4),
+        "zarr24_source": "user-netcdf",
+    }
+    _write_json(meta_file, meta)
+    return meta
+
+
 def _train(plan):
     if plan["backend"] != "samudra" or plan["model"] != "samudra-om4":
         raise ConfigError("Expected a Samudra-OM4 training plan.")
 
     extra = plan.get("backend_extra") or {}
-    root = Path(plan["run_dir"])
-    zarr_meta_path = root / STATE_DIR / "smoke-data.json"
-    zarr_meta: dict[str, Any] = {}
-    if zarr_meta_path.is_file():
-        zarr_meta = json.loads(zarr_meta_path.read_text(encoding="utf-8"))
-    zarr24_dir = (
-        (os.environ.get("AIMIP_SAMUDRA_DATA_DIR") or "").strip()
-        or str(zarr_meta.get("zarr24_dir") or "").strip()
-        or str(extra.get("samudra_data_dir") or "").strip()
-    )
     code_dir = resolve_samudra24_code_dir(extra, required=False)
     if code_dir is None:
         raise ConfigError(
             f"Pinned {SAMUDRA24_CODE_REPO}@{SAMUDRA24_CODE_COMMIT[:8]} source tree not found.\n"
             f"{_SAMUDRA24_SETUP_HINT}"
         )
+
+    root = Path(plan["run_dir"])
+    train_kind = ((plan.get("data") or {}).get("train") or {}).get("kind")
+    is_user_data = (not plan.get("smoke", True)) or (train_kind not in (None, "synthetic"))
+    if is_user_data:
+        zarr_meta = _materialize_user_samudra24_store(plan, root / STATE_DIR / "user-zarr24")
+        zarr24_dir = str(zarr_meta["zarr24_dir"])
+    else:
+        zarr_meta_path = root / STATE_DIR / "smoke-data.json"
+        zarr_meta = {}
+        if zarr_meta_path.is_file():
+            zarr_meta = json.loads(zarr_meta_path.read_text(encoding="utf-8"))
+        zarr24_dir = (
+            (os.environ.get("AIMIP_SAMUDRA_DATA_DIR") or "").strip()
+            or str(zarr_meta.get("zarr24_dir") or "").strip()
+            or str(extra.get("samudra_data_dir") or "").strip()
+        )
+
     if not zarr24_dir or not is_valid_samudra24_data_dir(zarr24_dir):
         raise ConfigError(
             f"Samudra-2024 Zarr data dir missing or incomplete: {zarr24_dir!r} "

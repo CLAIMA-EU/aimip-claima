@@ -23,7 +23,12 @@ def _add_resource_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--train-site", dest="train_site", default=None,
                    help="train-site.json path (default: $AIMIP_TRAIN_SITE_CONFIG, $AIMIP_HOME/train-site.json, "
                         "$AIMIP_STATE/train-site.json).")
-    g.add_argument("--gpus", type=int, default=None, help="GPUs on the node (default: 1; whole node on exclusive sites).")
+    g.add_argument(
+        "--gpus",
+        type=int,
+        default=None,
+        help="GPUs used on the node (default: 1; per_node on exclusive sites for multi-GPU models, 1 for 1-GPU models).",
+    )
     g.add_argument("--nodes", type=int, default=1, help="Nodes (Phase 1: 1).")
     g.add_argument("--time", default=None, help="Time limit of one segment HH:MM:SS (default: profile max_time).")
     g.add_argument("--job-name", dest="job_name", default=None, help="Slurm job name.")
@@ -72,6 +77,12 @@ def add_train_parsers(subparsers: Any) -> None:
     p_si.add_argument("--account", default=None, help="Slurm account ('none' omits it).")
     p_si.add_argument("--partition", default=None)
     p_si.add_argument("--qos", default=None, help="Slurm QoS ('none' omits it).")
+    p_si.add_argument(
+        "--mem-per-gpu",
+        dest="mem_per_gpu",
+        default=None,
+        help="Slurm memory per GPU (e.g. 96G; 'none' omits #SBATCH --mem=).",
+    )
     p_si.add_argument("--out", default=None, help="Target path (default: $AIMIP_HOME or $AIMIP_STATE/train-site.json).")
     p_si.add_argument("--overwrite", action="store_true")
     p_si.add_argument("--json", action="store_true")
@@ -141,7 +152,16 @@ def add_train_parsers(subparsers: Any) -> None:
 
     p_ex = tsub.add_parser("export", help="Copy a trained checkpoint to <run>/export/ for `aimip run --lora`.")
     p_ex.add_argument("out", help="Training directory under the caller's run root, or its run name.")
-    p_ex.add_argument("--which", default="best", choices=("best", "latest", "best-inference"))
+    p_ex.add_argument(
+        "--which",
+        default="best",
+        choices=("best", "latest", "best-inference"),
+        help=(
+            "Checkpoint to export: 'best' (lowest validation metric across segments, "
+            "or latest when no validation metric is recorded), 'latest', or "
+            "'best-inference' (default: best)."
+        ),
+    )
     p_ex.add_argument("--json", action="store_true")
 
     # parity
@@ -194,20 +214,30 @@ def _site(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     return load_train_site(getattr(args, "train_site", None))
 
 
-def _data_pair(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
+def _data_pair(args: argparse.Namespace, site: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     from .train_plan import COUPLED_MODELS, _data_spec
 
+    eb = list(((site or {}).get("container") or {}).get("extra_binds") or ())
     train = _data_spec(args.train_data, args.file_pattern, args.engine, args.train_start, args.train_stop,
-                       label="data", hash_content=args.hash_data, paired=args.model in COUPLED_MODELS)
+                       label="data", hash_content=args.hash_data, paired=args.model in COUPLED_MODELS, extra_binds=eb)
     valid = _data_spec(args.valid_data or args.train_data, args.file_pattern, args.engine, args.valid_start,
-                       args.valid_stop, label="valid-data", hash_content=args.hash_data, paired=args.model in COUPLED_MODELS)
+                       args.valid_stop, label="valid-data", hash_content=args.hash_data, paired=args.model in COUPLED_MODELS,
+                       extra_binds=eb)
     return train, valid
 
 
-def _default_gpus(args: argparse.Namespace, site: dict[str, Any]) -> int:
+def _default_gpus(args: argparse.Namespace, site: dict[str, Any], *, smoke: bool = False) -> int:
+    """Resolve default trainer `--gpus`: whole node on exclusive sites only when the model/mode supports multi-GPU."""
     if args.gpus is not None:
         return int(args.gpus)
-    return int(site["gpu"]["per_node"]) if site["slurm"]["exclusive"] else 1
+    if not site["slurm"]["exclusive"]:
+        return 1
+    from .train_plan import COUPLED_MODELS, TRAIN_MODELS, _ADDITIONAL_FME
+
+    is_fme = args.model in TRAIN_MODELS or args.model in _ADDITIONAL_FME or args.model in COUPLED_MODELS
+    if is_fme or (not smoke and args.model in {"archesweather", "archesweathergen"}):
+        return int(site["gpu"]["per_node"])
+    return 1
 
 
 def _prepare(plan: dict[str, Any], as_json: bool) -> int:
@@ -251,8 +281,15 @@ def dispatch(args: argparse.Namespace) -> int:
         from .train_site import init_train_site, site_check
 
         if args.train_site_command == "init":
-            path, doc = init_train_site(preset=args.preset, out_path=args.out, account=args.account,
-                                        partition=args.partition, qos=args.qos, overwrite=args.overwrite)
+            path, doc = init_train_site(
+                preset=args.preset,
+                out_path=args.out,
+                account=args.account,
+                partition=args.partition,
+                qos=args.qos,
+                mem_per_gpu=args.mem_per_gpu,
+                overwrite=args.overwrite,
+            )
             if args.json:
                 return _emit({"path": path, "profile": doc})
             print(f"Wrote training site profile {path} (preset={args.preset}).")
@@ -282,7 +319,7 @@ def dispatch(args: argparse.Namespace) -> int:
         from .train_plan import build_train_plan, parse_lora
 
         site_path, site = _site(args)
-        train, valid = _data_pair(args)
+        train, valid = _data_pair(args, site)
         plan = build_train_plan(
             model=args.model, run_dir=args.out, site=site, site_path=site_path, init_mode=args.init_mode,
             own_checkpoint=args.own_checkpoint, lora=parse_lora(args.lora), data=train, valid=valid,
@@ -301,7 +338,7 @@ def dispatch(args: argparse.Namespace) -> int:
             site_path, site = _site(args)
             train = valid = None
             if args.train_data is not None:
-                train, valid = _data_pair(args)
+                train, valid = _data_pair(args, site)
             elif any((args.valid_data, args.train_start, args.train_stop, args.valid_start, args.valid_stop, args.hash_data)):
                 from .errors import ValidationError
 
@@ -311,7 +348,7 @@ def dispatch(args: argparse.Namespace) -> int:
             if args.own_checkpoint and not paper_model:
                 from .errors import ValidationError
                 raise ValidationError("Smoke --checkpoint is supported for ace2-era5, ace2s-shield-plus, hiro-acev2, ace2s and hiro-ace.")
-            gpus = _default_gpus(args, site)
+            gpus = _default_gpus(args, site, smoke=True)
             plan = build_train_plan(
                 model=args.model, run_dir=args.out, site=site, site_path=site_path, init_mode="checkpoint",
                 lora=parse_lora(args.lora), own_checkpoint=args.own_checkpoint, data=train, valid=valid,
@@ -379,13 +416,28 @@ def dispatch(args: argparse.Namespace) -> int:
             return _emit(card)
         print(f"Exported {card['path']} (sha256 {card['sha256']}, epoch {card['epoch']}, "
               f"batches {card['num_batches_seen']})")
-        print(f"Use:      aimip run {card['base_model']} --lora {card['path']} ...")
+        use_hint = str(card["use"]).replace("<this file>", str(card["path"])).replace("<run>", str(args.out))
+        print(f"Use:      {use_hint}")
         return 0
 
     if cmd == "parity":
         from .errors import ValidationError
         from .train_parity import fetch_train_reference, list_train_references, run_parity
 
+        if args.fetch_reference and args.plan_only:
+            model_hint = args.model or "<model>"
+            raise ValidationError(
+                f"--fetch-reference and --plan-only cannot be combined; "
+                f"run `aimip train parity {model_hint} --fetch-reference` first, "
+                f"then `aimip train parity {model_hint} --plan-only`.",
+                field="plan_only",
+            )
+        if args.list_refs and (args.fetch_reference or args.plan_only):
+            other = "--fetch-reference" if args.fetch_reference else "--plan-only"
+            raise ValidationError(
+                f"--list and {other} cannot be combined.",
+                field="list",
+            )
         if args.list_refs:
             pdir = args.parity_dir or os.environ.get("AIMIP_PARITY_DIR") or None
             rows = list_train_references(parity_dir=pdir)

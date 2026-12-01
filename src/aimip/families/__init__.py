@@ -40,7 +40,7 @@ from ..emu import (
     precheck_emu_request,
 )
 from ..errors import ConfigError, RegistryError, ValidationError
-from ..lora import inspect_lora, sha256_file
+from ..lora import check_lora_sidecar_base_model, inspect_lora, sha256_file
 from ..md15 import MD15_CODE_REL_DIR
 from ..outputs import resolve_outputs
 from ..plan_types import AssetRef, RunSpec
@@ -392,6 +392,7 @@ class FmeFamilyAdapter:
                     field="lora",
                 )
             lora_info = inspect_lora(lora_path)
+            check_lora_sidecar_base_model(lora_path, model.name)
             lora_sha = sha256_file(lora_path)
 
         if spec.ocean_ic is not None and not model.is_coupled:

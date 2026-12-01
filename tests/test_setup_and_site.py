@@ -1864,3 +1864,41 @@ def test_setup_persists_verified_models_on_derived_mismatch_and_opt_in_accept_de
             years=yc,
         )
     assert load_registry(data_dir=str(boot_dest)) == {}
+
+
+def test_jupiter_mn5_lumi_presets_and_readonly_site_init_error(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """jupiter/mn5/lumi presets work in install/presets and `aimip site init`, and read-only target raises ConfigError."""
+    from aimip.site_config import SiteConfig, init_site_config
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    jup_raw = json.loads((repo_root / "install" / "presets" / "jupiter.json").read_text(encoding="utf-8"))
+    jup_cfg = SiteConfig.from_dict(jup_raw)
+    assert jup_cfg.partition == "booster"
+    assert jup_cfg.gpu_model == "gh200"
+    assert jup_cfg.mem == "0"
+
+    mn5_raw = json.loads((repo_root / "install" / "presets" / "mn5.json").read_text(encoding="utf-8"))
+    assert mn5_raw["sbatch"]["qos"] == "acc_ehpc"
+    assert SiteConfig.preset("mn5").qos == "acc_ehpc"
+
+    lumi_raw = json.loads((repo_root / "install" / "presets" / "lumi.json").read_text(encoding="utf-8"))
+    assert lumi_raw["sbatch"]["gpus_per_node"] == "1"
+    assert lumi_raw["sbatch"]["gres"] == ""
+    assert SiteConfig.preset("lumi").gpus_per_node == "1"
+    assert SiteConfig.preset("lumi").gres == ""
+
+    for preset_name in ("jupiter", "mn5", "lumi"):
+        out_f = tmp_path / f"site_{preset_name}.json"
+        assert main(["site", "init", "--preset", preset_name, "--account", "proj01", "--out", str(out_f)]) == 0
+        capsys.readouterr()
+        assert json.loads(out_f.read_text(encoding="utf-8"))["name"] == preset_name
+
+    def _ro_open(*_a: Any, **_kw: Any) -> Any:
+        raise PermissionError(13, "Read-only file system")
+
+    monkeypatch.setattr("builtins.open", _ro_open)
+    with pytest.raises(ConfigError, match="Cannot write site config"):
+        init_site_config(preset="mn5", account="proj01", out_path=str(tmp_path / "ro_site.json"))
+

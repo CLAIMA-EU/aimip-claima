@@ -282,7 +282,7 @@ def list_data_files(path: str, pattern: str, *, hash_content: bool = False) -> d
 # ----------------------------------------------------------------------------- fme config builder
 
 
-def _training_mount(path: str, *, writable: bool) -> str:
+def _training_mount(path: str, *, writable: bool, extra_binds: tuple[str, ...] | list[str] = ()) -> str:
     """Check the actual mounts of installed jobs after normal site path validation."""
     run_root = os.environ.get("AIMIP_DEFAULT_OUT_ROOT")
     if not run_root or not os.environ.get("AIMIP_HOME"):
@@ -291,12 +291,17 @@ def _training_mount(path: str, *, writable: bool) -> str:
     if not writable:
         roots.append(os.environ.get("AIMIP_DATA", ""))
         roots.extend(re.split(r"[\s:]+", os.environ.get("AIMIP_EXTRA_RO_BINDS", "")))
+        roots.extend(extra_binds)
     resolved = os.path.realpath(path)
     for root in filter(None, roots):
         physical = os.path.realpath(root)
         if os.path.commonpath((resolved, physical)) == physical:
             return path
-    allowed = "the caller's run root" if writable else "the run root, AIMIP_DATA or an extra_ro_binds directory"
+    allowed = (
+        "the caller's run root"
+        if writable
+        else "the run root, AIMIP_DATA, site extra_ro_binds, or train-site container.extra_binds"
+    )
     raise ValidationError(f"Training path {path} must be under {allowed}.")
 
 
@@ -361,7 +366,7 @@ def build_fme_train_config(plan: dict[str, Any]) -> dict[str, Any]:
         "validation_loader": {
             "dataset": _dataset_block(plan["data"]["valid"]),
             "batch_size": sch["batch_size"],
-            "num_data_workers": 0,
+            "num_data_workers": sch["num_data_workers"],
         },
     }
     if "loss_weights" in sch:
@@ -423,11 +428,13 @@ def render_train_sbatch(plan: dict[str, Any]) -> str:
     if r["gpu_request"] == "gres":
         lines.append(f"#SBATCH --gres={r['gres']}")
     else:
-        lines.append(f"#SBATCH --gpus-per-node={r['gpus_per_node']}")
+        alloc_gpus = r.get("charged_devices_per_node", r["gpus_per_node"]) if r.get("exclusive") else r["gpus_per_node"]
+        lines.append(f"#SBATCH --gpus-per-node={alloc_gpus}")
     lines.append(f"#SBATCH --cpus-per-task={r['cpus_per_task']}")
     if r.get("hint_nomultithread"):
         lines.append("#SBATCH --hint=nomultithread")
-    lines.append(f"#SBATCH --mem={r['mem']}")
+    if r.get("mem"):
+        lines.append(f"#SBATCH --mem={r['mem']}")
     lines.append(f"#SBATCH --time={r['time']}")
     if r.get("exclusive"):
         lines.append("#SBATCH --exclusive")
@@ -546,19 +553,19 @@ def _resolve_resources(
         raise ValidationError(f"--nodes {nodes} exceeds the profile's max_nodes {slurm['max_nodes']}", field="nodes")
     if not 1 <= gpus <= per_node:
         raise ValidationError(f"--gpus must be in [1, {per_node}] on {site['site']}", field="gpus")
-    if slurm["exclusive"] and gpus != per_node:
-        raise ValidationError(
-            f"{site['site']} schedules whole nodes: use --gpus {per_node} (all devices of the node)", field="gpus"
-        )
     if not 1 <= segments <= slurm["max_segments"]:
         raise ValidationError(f"--segments must be in [1, {slurm['max_segments']}]", field="segments")
     eff_time = validate_slurm_time(time or slurm["max_time"])
     if walltime_seconds(eff_time) > walltime_seconds(slurm["max_time"]):
         raise ValidationError(f"--time {eff_time} exceeds the profile's max_time {slurm['max_time']}", field="time")
-    if slurm["mem_per_gpu"] == "0":
+    # Exclusive sites schedule whole nodes in Slurm while launching the trainer on the first `gpus` devices only.
+    alloc_gpus = per_node if slurm["exclusive"] else gpus
+    if slurm["mem_per_gpu"] == "":
+        mem = ""
+    elif slurm["mem_per_gpu"] == "0":
         mem = "0"
     else:
-        mem = _mem_times(slurm["mem_per_gpu"], gpus)
+        mem = _mem_times(slurm["mem_per_gpu"], alloc_gpus)
     res: dict[str, Any] = {
         "site": site["site"],
         "job_name": validate_slurm_token(job_name or f"aimip-train-{model}", "--job-name"),
@@ -568,8 +575,8 @@ def _resolve_resources(
         "nodes": nodes,
         "gpus_per_node": gpus,
         "gpu_request": slurm["gpu_request"],
-        "gres": slurm["gres_template"].replace("{n}", str(gpus)) if slurm["gpu_request"] == "gres" else "",
-        "cpus_per_task": slurm["cpus_per_gpu"] * gpus,
+        "gres": slurm["gres_template"].replace("{n}", str(alloc_gpus)) if slurm["gpu_request"] == "gres" else "",
+        "cpus_per_task": slurm["cpus_per_gpu"] * alloc_gpus,
         "mem": mem,
         "time": eff_time,
         "exclusive": bool(slurm["exclusive"]),
@@ -580,9 +587,14 @@ def _resolve_resources(
         "signal_grace_seconds": slurm["signal_grace_seconds"],
         "wrapper": wrapper,
         "gpu_model": site["gpu"]["model"],
-        "charged_devices_per_node": per_node if slurm["exclusive"] else gpus,
+        "charged_devices_per_node": alloc_gpus,
         "device_select": site["launch"]["device_select"],
         "image_variant": site["image_variant"],
+        "container": {
+            "gpu_flag": site["container"]["gpu_flag"],
+            "unpack_once_per_node": bool(site["container"]["unpack_once_per_node"]),
+            "extra_binds": list(site["container"]["extra_binds"]),
+        },
     }
     return res
 
@@ -592,13 +604,33 @@ def _time_bound(value: str, *, upper: bool) -> str:
     return value + template[len(value):]
 
 
+@contextmanager
+def _with_site_extra_binds(extra_binds: tuple[str, ...] | list[str]):
+    if not extra_binds:
+        yield
+        return
+    prev = os.environ.get("AIMIP_EXTRA_RO_BINDS")
+    merged = " ".join(filter(None, [prev or "", *extra_binds]))
+    os.environ["AIMIP_EXTRA_RO_BINDS"] = merged
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("AIMIP_EXTRA_RO_BINDS", None)
+        else:
+            os.environ["AIMIP_EXTRA_RO_BINDS"] = prev
+
+
 def _data_spec(path: str | None, pattern: str, engine: str, start: str | None, stop: str | None,
-               *, label: str, hash_content: bool, paired: bool = False) -> dict[str, Any]:
+               *, label: str, hash_content: bool, paired: bool = False,
+               extra_binds: tuple[str, ...] | list[str] = ()) -> dict[str, Any]:
     from .validators import validate_visible_input_path
 
     if path is None:
         raise ConfigError(f"--{label} DIR is required", field=label)
-    vpath = _training_mount(validate_visible_input_path(path, label=f"--{label}"), writable=False)
+    with _with_site_extra_binds(extra_binds):
+        vis = validate_visible_input_path(path, label=f"--{label}")
+    vpath = _training_mount(vis, writable=False, extra_binds=extra_binds)
     if not os.path.isdir(vpath) or os.path.islink(vpath):
         raise ConfigError(f"--{label} must be an existing directory: {vpath}", field=label)
     if engine not in ("netcdf4", "h5netcdf", "zarr"):
@@ -615,7 +647,8 @@ def _data_spec(path: str | None, pattern: str, engine: str, start: str | None, s
             subset[key] = val
     if paired:
         realms = {key: _data_spec(os.path.join(vpath, key), pattern, engine, start, stop,
-                                  label=label, hash_content=hash_content) for key in ("ocean", "atmosphere")}
+                                  label=label, hash_content=hash_content, extra_binds=extra_binds)
+                  for key in ("ocean", "atmosphere")}
         return {"kind": "user", "path": vpath, "file_pattern": pattern, "engine": engine,
                 "subset": subset or None, "realms": realms}
     listing = list_data_files(vpath, pattern, hash_content=hash_content)
@@ -779,6 +812,19 @@ def build_train_plan(
         if not info or spec.fme_module != expected_module or spec.fme_version != expected_version:
             raise ConfigError(f"{model}: expected a supported {expected_module} model at fme {expected_version}.",
                               field="model")
+        if expected_version == "2026.10.0" and os.environ.get("AIMIP_IMAGE_SHA") == "native":
+            home_dir = (os.environ.get("AIMIP_HOME") or "").rstrip("/")
+            env_ov = os.environ.get("AIMIP_FME_2026_10_OVERLAY", "").strip()
+            has_ov = bool(env_ov and os.path.isdir(env_ov)) or bool(
+                home_dir and os.path.isdir(os.path.join(home_dir, "overlay-fme-2026.10.0"))
+            )
+            if home_dir and os.path.isfile(os.path.join(home_dir, "train-runtime.json")) and not has_ov:
+                raise ConfigError(
+                    f"Model {model!r} requires the fme 2026.10.0 overlay ('hiro-acev2', 'samudrace-e3smv3'), "
+                    "which is not installed in the partner fme 2026.5.1 native profile; use the container image "
+                    "or a full native installation.",
+                    field="model",
+                )
         if model in COUPLED_MODELS and data and not all("realms" in part for part in (data, valid or {})):
             raise ConfigError("Coupled training requires ocean/ and atmosphere/ directories for each split.")
         if model in COUPLED_MODELS and data and (batches_per_epoch is not None or smoke):
@@ -788,7 +834,12 @@ def build_train_plan(
         info = backend.SUPPORTED.get(model)
         if not info or init_mode not in info["init_modes"]:
             raise ConfigError(f"{model}: training backend {spec.family} does not support {init_mode} initialization.")
-        if lora or (smoke and gpus != 1):
+        validate_int_range(gpus, "--gpus", min_value=1, max_value=16)
+        per_node_limit = int(site["gpu"]["per_node"])
+        if not 1 <= gpus <= per_node_limit:
+            raise ValidationError(f"--gpus must be in [1, {per_node_limit}] on {site['site']}", field="gpus")
+        supports_multigpu_smoke = spec.family == "geoarches"
+        if lora or (smoke and gpus != 1 and not supports_multigpu_smoke):
             raise ConfigError(f"{model}: this training backend supports full, single-GPU smoke runs.")
 
     vrun = _training_mount(validate_run_path(run_dir, label="--out"), writable=True)
@@ -805,10 +856,13 @@ def build_train_plan(
 
     # Checkpoints are code: the published one is pinned by the registry hash; an own one must be caller-owned.
     published = spec.checkpoint
+    site_extra_binds = list((site.get("container") or {}).get("extra_binds") or ())
     if own_checkpoint:
         from .validators import validate_visible_input_path
 
-        ckpt = _training_mount(validate_visible_input_path(own_checkpoint, label="--checkpoint"), writable=False)
+        with _with_site_extra_binds(site_extra_binds):
+            vis_ckpt = validate_visible_input_path(own_checkpoint, label="--checkpoint")
+        ckpt = _training_mount(vis_ckpt, writable=False, extra_binds=site_extra_binds)
         if not os.path.isfile(ckpt) or os.path.islink(ckpt):
             raise ConfigError(f"--checkpoint must be a regular file: {ckpt}", field="checkpoint")
         if os.stat(ckpt).st_mode & 0o022:
@@ -840,10 +894,13 @@ def build_train_plan(
     world = gpus * nodes
     eff_batch = batch_size if batch_size is not None else world
     if not smoke and batch_size is None and model in _PAPER_BATCHES:
-        # ERA5 and SHiELD+ launch four ranks. HiRO specifies a global batch
-        # without publishing a launcher in its training-config archive.
+        # ERA5 and SHiELD+ launch four ranks. Retain X-SHiELD's published global batch of 8 on
+        # 4-GPU / 8-GCD nodes, and scale at 2 samples/GPU on smaller or non-divisor GPU counts.
         global_batch = _PAPER_BATCHES[model][0]
-        eff_batch = global_batch if model in _XSHIELD_TUNING else (global_batch // 4) * world
+        if model in _XSHIELD_TUNING and world >= 4 and global_batch % world == 0:
+            eff_batch = global_batch
+        else:
+            eff_batch = (global_batch // 4) * world
     validate_int_range(eff_batch, "--batch-size", min_value=1, max_value=4096)
     if eff_batch % world != 0:
         raise ValidationError(f"--batch-size {eff_batch} must be divisible by the number of GPUs ({world})",
@@ -894,7 +951,13 @@ def build_train_plan(
             stop, start = a.get("stop_time"), b.get("start_time")
             return bool(stop and start and _time_bound(stop, upper=True) < _time_bound(start, upper=False))
 
+        same_samudra_zarr = (
+            spec.family == "samudra"
+            and train_d.get("engine") == "zarr"
+            and valid_d.get("engine") == "zarr"
+        )
         if (os.path.samefile(train_d["path"], valid_d["path"])
+                and not same_samudra_zarr
                 and not (ends_before(left, right) or ends_before(right, left))):
             raise ConfigError(
                 "training and validation data are the same files and period; give a separate --valid-data "
@@ -912,14 +975,22 @@ def build_train_plan(
     validate_int_range(tes, "train evaluation samples", min_value=1, max_value=100_000_000)
     tes = max(eff_batch, (tes // eff_batch) * eff_batch)
     est_samples = (batches_per_epoch * eff_batch * epochs) if batches_per_epoch else None
+    charge_factor = resources["charged_devices_per_node"] / gpus
     s_per_sample = MEASURED_A100_S_PER_SAMPLE.get(model)
     estimate: dict[str, Any] = {"basis": "not measured"}
     if s_per_sample is not None:
-        estimate = {"basis": "A100 s/sample from Levante train-bench at 2 forward steps, scaled linearly with "
-                             "forward steps (compute only, data loading excluded)",
-                    "s_per_sample_a100": s_per_sample}
+        basis = ("A100 s/sample from Levante train-bench at 2 forward steps, scaled linearly with "
+                 "forward steps (compute only, data loading excluded)")
+        if resources["exclusive"] and resources["charged_devices_per_node"] > gpus:
+            basis += (
+                f"; whole node billed ({resources['charged_devices_per_node']} devices charged "
+                f"for {gpus} active GPU(s))"
+            )
+        estimate = {"basis": basis, "s_per_sample_a100": s_per_sample}
         if est_samples is not None:
-            estimate["gpu_hours_a100"] = round(est_samples * s_per_sample * n_forward_steps / 2 / 3600.0, 4)
+            estimate["gpu_hours_a100"] = round(
+                est_samples * s_per_sample * n_forward_steps / 2 / 3600.0 * charge_factor, 4
+            )
     plan: dict[str, Any] = {
         "schema": PLAN_SCHEMA,
         "aimip_version": __version__,
@@ -1002,6 +1073,13 @@ def build_train_plan(
                                          "wall time for this configuration is unmeasured here."}
         else:
             plan["estimate"] = {"basis": "not measured for the one-step two-member FP32 smoke"}
+    elif not smoke and lora is None and model in {"ace2s-shield-plus", *_XSHIELD_TUNING} and (eff_batch // world) >= 2:
+        mem_note = (
+            f"Full-weight EnsembleLoss uses {eff_batch // world} sample(s)/GPU (global batch {eff_batch}); "
+            f"pass --batch-size {world} (1 sample/GPU) or --lora if per-GPU memory is tight."
+        )
+        prev_basis = plan["estimate"].get("basis", "")
+        plan["estimate"]["basis"] = f"{prev_basis}; {mem_note}" if prev_basis else mem_note
     if backend:
         plan["trainer_pin"] = info["trainer_pin"]
         plan["venv"] = info["venv"]
@@ -1020,6 +1098,9 @@ def render_plan_card(plan: dict[str, Any]) -> str:
     r, s = plan["resources"], plan["schedule"]
     tr, va = plan["data"]["train"], plan["data"]["valid"]
     trainer = plan.get("trainer_pin") or f"fme {plan['fme_version']}"
+    gpu_desc = f"{r['nodes']} node x {r['gpus_per_node']} {r['gpu_model']}"
+    if r.get("exclusive"):
+        gpu_desc += f" (whole node allocated, {r['gpus_per_node']} of {r['charged_devices_per_node']} GPUs used)"
     lines = [
         f"Training plan {plan['digest'][:12]}  ({'smoke test' if plan['smoke'] else 'training run'})",
         f"  model        {plan['model']} ({plan['network']}, {trainer})",
@@ -1032,7 +1113,7 @@ def render_plan_card(plan: dict[str, Any]) -> str:
         f"{s['n_forward_steps']} forward steps, lr {s['lr']:g}, seed {s['seed']}, loss {s['loss']}, "
         f"mixed precision {'on' if s['amp'] else 'off'}"
         + (f", {s['batches_per_epoch']} batches/epoch" if s.get("batches_per_epoch") else ""),
-        f"  resources    {r['site']}: {r['nodes']} node x {r['gpus_per_node']} {r['gpu_model']}, "
+        f"  resources    {r['site']}: {gpu_desc}, "
         f"--time {r['time']}, array 1-{r['segments']}%1",
         f"  upper bound  {plan['allocation_bound_device_hours']} device-hours "
         f"({r['charged_devices_per_node']} charged device(s) x time x segments)",

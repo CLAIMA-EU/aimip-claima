@@ -2966,6 +2966,36 @@ def test_geoarches_real_data_plan_and_multinode_refusal(
             {"resources": {"nodes": 2, "gpus_per_node": 1}, "smoke": False, "data": {"train": ds_tr, "valid": ds_va}},
         )
 
+    # Multi-GPU GeoArches smoke (`--gpus 2`) is accepted for real 2-GPU DDP smoke testing,
+    # whereas single-GPU backends (`samudra-om4`) continue to refuse `smoke=True, gpus=2`.
+    aw_smoke_2gpu = build_train_plan(
+        model="archesweather",
+        run_dir=str(backend_env["runs"] / "aw-smoke-2gpu"),
+        site=backend_env["site"],
+        site_path=backend_env["site_path"],
+        gpus=2,
+        batch_size=2,
+        smoke=True,
+        registry_path=backend_env["registry_path"],
+        playground_dir=str(backend_env["home"]),
+        data_dir=str(backend_env["data"]),
+    )
+    assert aw_smoke_2gpu["resources"]["gpus_per_node"] == 2
+    assert aw_smoke_2gpu["schedule"]["batch_size"] == 2
+    with pytest.raises(ConfigError, match="single-GPU smoke"):
+        build_train_plan(
+            model="samudra-om4",
+            run_dir=str(backend_env["runs"] / "samudra-smoke-2gpu"),
+            site=backend_env["site"],
+            site_path=backend_env["site_path"],
+            gpus=2,
+            batch_size=2,
+            smoke=True,
+            registry_path=backend_env["registry_path"],
+            playground_dir=str(backend_env["home"]),
+            data_dir=str(backend_env["data"]),
+        )
+
 
 def test_geoarches_tensordict_auto_batch_size_compat() -> None:
     """tensordict >= 0.15 compat aligns batch['next_state'], embedder.decode, and det_model without replacing det_model."""
@@ -4395,3 +4425,514 @@ def test_plan_extra_fails_early_when_pinned_author_sources_missing(
         plan_v0 = _build_smoke_plan(backend_env, m_name, f"{m_name}-with-ref-ok")
         assert plan_v0["backend_extra"]["dlesym_code_dir"] == str(dl_src_dir)
         assert plan_v0["backend_extra"]["dlesym_config_path"] == str(lfs_cfg)
+
+
+def test_samudra_non_smoke_trains_on_plan_data_never_staged_slice(
+    backend_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-smoke samudra-om4 never falls back to AIMIP_SAMUDRA_DATA_DIR or staged samudra_data_dir."""
+    from aimip.train_plan import _data_spec
+
+    staged_slice = backend_env["data"] / "samudra-om4-2024-slice"
+    for sub in (samudra.ZARR24_DATA_NAME, samudra.ZARR24_MEANS_NAME, samudra.ZARR24_STDS_NAME, samudra.ZARR24_WET_NAME):
+        (staged_slice / sub).mkdir(parents=True, exist_ok=True)
+    (staged_slice / samudra.ZARR24_GRID_NAME).write_bytes(b"staged-grid")
+    monkeypatch.setenv("AIMIP_SAMUDRA_DATA_DIR", str(staged_slice))
+
+    sam_code = backend_env["runs"] / "sam24-code"
+    (sam_code / "src").mkdir(parents=True, exist_ok=True)
+    (sam_code / "src" / "train_3D.py").write_text("# trainer\n", encoding="utf-8")
+    (sam_code / "configs" / "exp").mkdir(parents=True, exist_ok=True)
+    (sam_code / "configs" / "unet").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(samudra, "resolve_samudra24_code_dir", lambda *_a, **_k: str(sam_code))
+    monkeypatch.setattr(samudra, "load_verified_samudra24_configs", lambda *_a, **_k: ({"lr": 2e-4}, {}))
+
+    tr_dir = backend_env["runs"] / "om4-user-tr"
+    va_dir = backend_env["runs"] / "om4-user-va"
+    tr_dir.mkdir(parents=True, exist_ok=True)
+    va_dir.mkdir(parents=True, exist_ok=True)
+    (tr_dir / "train.nc").write_bytes(b"user-train-nc")
+    (va_dir / "valid.nc").write_bytes(b"user-valid-nc")
+    ds_tr = _data_spec(str(tr_dir), "*.nc", "netcdf4", None, None, label="data", hash_content=False)
+    ds_va = _data_spec(str(va_dir), "*.nc", "netcdf4", None, None, label="valid-data", hash_content=False)
+
+    plan = build_train_plan(
+        model="samudra-om4",
+        run_dir=str(backend_env["runs"] / "om4-user-plan"),
+        site=backend_env["site"],
+        site_path=backend_env["site_path"],
+        data=ds_tr,
+        valid=ds_va,
+        epochs=1,
+        segment_epochs=1,
+        batch_size=1,
+        batches_per_epoch=2,
+        n_forward_steps=2,
+        lr=1e-4,
+        gpus=1,
+        nodes=1,
+        amp=False,
+        smoke=False,
+        registry_path=backend_env["registry_path"],
+        playground_dir=str(backend_env["home"]),
+        data_dir=str(backend_env["data"]),
+    )
+    assert plan["backend_extra"]["samudra_data_dir"] is None
+
+    write_train_run(plan)
+    state_d = pathlib.Path(plan["run_dir"]) / "train-state"
+    state_d.mkdir(parents=True, exist_ok=True)
+    (state_d / "smoke-data.json").write_text(json.dumps({"zarr24_dir": str(staged_slice)}), encoding="utf-8")
+    plan["backend_extra"]["samudra_data_dir"] = str(staged_slice)
+
+    captured: dict[str, Any] = {}
+
+    def _fake_materialize(p: dict[str, Any], out_dir: pathlib.Path) -> dict[str, Any]:
+        for sub in (samudra.ZARR24_DATA_NAME, samudra.ZARR24_MEANS_NAME, samudra.ZARR24_STDS_NAME, samudra.ZARR24_WET_NAME):
+            (out_dir / sub).mkdir(parents=True, exist_ok=True)
+        (out_dir / samudra.ZARR24_GRID_NAME).write_bytes(b"user-grid")
+        return {"zarr24_dir": str(out_dir), "zarr24_n_samples": 7, "zarr24_n_val": 24, "zarr24_source": "user-netcdf"}
+
+    def _fake_train_2024(p: dict[str, Any], *, code_dir: str, zarr24_dir: str, zarr_meta: dict[str, Any]) -> int:
+        captured["zarr24_dir"] = zarr24_dir
+        captured["zarr_meta"] = zarr_meta
+        return 0
+
+    monkeypatch.setattr(samudra, "_materialize_user_samudra24_store", _fake_materialize)
+    monkeypatch.setattr(samudra, "_train_2024", _fake_train_2024)
+    assert samudra._train(plan) == 0
+    assert captured["zarr24_dir"] != str(staged_slice)
+    assert captured["zarr_meta"]["zarr24_source"] == "user-netcdf"
+
+    user_zarr_dir = backend_env["runs"] / "om4-user-zarr24"
+    for sub in (samudra.ZARR24_DATA_NAME, samudra.ZARR24_MEANS_NAME, samudra.ZARR24_STDS_NAME, samudra.ZARR24_WET_NAME):
+        (user_zarr_dir / sub).mkdir(parents=True, exist_ok=True)
+    (user_zarr_dir / samudra.ZARR24_GRID_NAME).write_bytes(b"grid")
+    z_spec = _data_spec(str(user_zarr_dir), "*", "zarr", None, None, label="data", hash_content=False)
+    z_plan = build_train_plan(
+        model="samudra-om4",
+        run_dir=str(backend_env["runs"] / "om4-zarr-plan"),
+        site=backend_env["site"],
+        site_path=backend_env["site_path"],
+        data=z_spec,
+        valid=z_spec,
+        epochs=1,
+        segment_epochs=1,
+        batch_size=1,
+        batches_per_epoch=2,
+        n_forward_steps=2,
+        lr=1e-4,
+        gpus=1,
+        nodes=1,
+        amp=False,
+        smoke=False,
+        registry_path=backend_env["registry_path"],
+        playground_dir=str(backend_env["home"]),
+        data_dir=str(backend_env["data"]),
+    )
+    assert z_plan["data"]["train"]["engine"] == "zarr"
+
+
+def test_samudra_trainer_argv_pythonpath_exposes_only_aimip_in_wheel_layout(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a site-packages wheel install, samudra PYTHONPATH exposes only aimip and never sibling torch/zarr."""
+    fake_site_pkgs = tmp_path / "venv" / "lib" / "python3.12" / "site-packages"
+    fake_aimip_pkg = fake_site_pkgs / "aimip"
+    (fake_aimip_pkg / "train_backends").mkdir(parents=True)
+    (fake_aimip_pkg / "__init__.py").write_text("", encoding="utf-8")
+    fake_sam_file = fake_aimip_pkg / "train_backends" / "samudra.py"
+    fake_sam_file.write_text("# wheel samudra\n", encoding="utf-8")
+    (fake_site_pkgs / "torch").mkdir()
+    (fake_site_pkgs / "zarr").mkdir()
+
+    sam_py = tmp_path / "venv-samudra24" / "bin" / "python"
+    sam_py.parent.mkdir(parents=True)
+    sam_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    sam_py.chmod(0o755)
+    monkeypatch.setenv("AIMIP_SAMUDRA24_PYTHON", str(sam_py))
+    monkeypatch.setattr(samudra, "__file__", str(fake_sam_file))
+
+    run_dir = tmp_path / "sam-run"
+    run_dir.mkdir()
+    _argv, env_ov = samudra.trainer_argv({"run_dir": str(run_dir), "backend_extra": {}}, 1)
+    pp = pathlib.Path(env_ov["PYTHONPATH"])
+    assert pp != fake_site_pkgs
+    assert [p.name for p in pp.iterdir()] == ["aimip"]
+    assert (pp / "aimip").resolve() == fake_aimip_pkg.resolve()
+    assert not (pp / "torch").exists()
+    assert not (pp / "zarr").exists()
+
+
+def test_verify_submit_checks_backend_venv_and_export_cli_prints_card_use(
+    backend_env: dict[str, Any],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """verify_submit_train refuses missing backend venv before sbatch, and export CLI never prints --lora for non-ACE models."""
+    from aimip.cli import main as cli_main
+
+    monkeypatch.setenv("AIMIP_GEOARCHES_CODE", str(backend_env["geo_code"]))
+    plan = _build_smoke_plan(backend_env, "archesweather", "aw-submit-venv-gate")
+    paths = write_train_run(plan)
+    run_dir = pathlib.Path(plan["run_dir"])
+
+    emu_py = pathlib.Path(backend_env["emu_py"])
+    emu_py.unlink()
+    monkeypatch.setattr(train_exec, "_CONTAINER_AIMIP_ROOT", str(backend_env["runs"] / "no-opt-aimip"))
+    with pytest.raises(ConfigError, match="venv-emu"):
+        train_exec.verify_submit_train(str(run_dir), paths["script"], str(backend_env["home"]))
+
+    emu_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    emu_py.chmod(0o755)
+    assert train_exec.verify_submit_train(str(run_dir), paths["script"], str(backend_env["home"])) == plan["digest"]
+
+    ckpt_dir = run_dir / "train" / "training_checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    (ckpt_dir / "best_ckpt.tar").write_text(json.dumps({"epoch": 1, "num_batches_seen": 5}), encoding="utf-8")
+    monkeypatch.setattr(train_exec, "_torch_load", lambda p: json.loads(pathlib.Path(p).read_text(encoding="utf-8")))
+    monkeypatch.setenv("AIMIP_DEFAULT_OUT_ROOT", str(backend_env["runs"]))
+    assert cli_main(["train", "export", str(run_dir), "--which", "best"]) == 0
+    out_text = capsys.readouterr().out
+    assert "--lora" not in out_text
+    assert "Use:      Use as the checkpoint in the model's training backend or inference registry." in out_text
+
+
+def test_four_backends_best_ckpt_tracks_best_validation_metric_across_segments(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`best_ckpt.tar` tracks the best step across and within segments, follows `latest` when unvalidated, and documents `--which`."""
+    import contextlib
+    import types
+    from types import SimpleNamespace
+
+    import aimip.lora as lora_mod
+    from aimip.cli import build_parser
+    from aimip.train_backends import (
+        is_better_validation_metric,
+        record_validation_metric,
+        save_lightning_best_snapshot,
+    )
+
+    with pytest.raises(SystemExit) as help_exc:
+        build_parser().parse_args(["train", "export", "--help"])
+    assert help_exc.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "lowest validation metric across segments" in help_text
+    assert "latest when no validation metric is recorded" in help_text
+
+    class _FakeTensor:
+        def __init__(self, val: float) -> None:
+            self.val = float(val)
+            self.shape = (1,)
+            self.dtype = "float32"
+
+        def detach(self) -> "_FakeTensor":
+            return self
+
+        def cpu(self) -> "_FakeTensor":
+            return self
+
+        def clone(self) -> "_FakeTensor":
+            return _FakeTensor(self.val)
+
+        def is_complex(self) -> bool:
+            return False
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.Tensor = _FakeTensor  # type: ignore[attr-defined]
+    fake_torch.save = lambda obj, f, **_k: (
+        f.write(json.dumps(obj, default=lambda x: {"__t__": x.val}).encode("utf-8"))
+        if hasattr(f, "write")
+        else pathlib.Path(f).write_text(json.dumps(obj, default=lambda x: {"__t__": x.val}), encoding="utf-8")
+    )  # type: ignore[attr-defined]
+
+    def _fake_load(f: Any, **_k: Any) -> Any:
+        raw = f.read().decode("utf-8") if hasattr(f, "read") else pathlib.Path(f).read_text(encoding="utf-8")
+        return json.loads(raw, object_hook=lambda d: _FakeTensor(d["__t__"]) if "__t__" in d else d)
+
+    fake_torch.load = _fake_load  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(train_exec, "_torch_load", _fake_load)
+    monkeypatch.setattr(lora_mod, "inspect_lora", lambda _p: None)
+
+    monkeypatch.setattr(sdyff, "_tensor_digest", lambda t: f"sha-{t.val}")
+    monkeypatch.setattr(sdyff, "_state_dict_digest", lambda sd: ",".join(f"{k}:{v.val}" for k, v in sorted(sd.items())))
+    fake_cb_pkg = types.ModuleType("cbottle")
+    fake_cb_ckpt = types.ModuleType("cbottle.checkpointing")
+
+    class _FakeCBCheckpoint:
+        def __init__(self, path: str, _mode: str) -> None:
+            self._doc = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+
+        def __enter__(self) -> "_FakeCBCheckpoint":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            pass
+
+        @contextlib.contextmanager
+        def open(self, member: str, _mode: str) -> Any:
+            import io
+
+            if member not in self._doc:
+                raise KeyError(member)
+            yield io.BytesIO(json.dumps(self._doc[member]).encode("utf-8"))
+
+    fake_cb_ckpt.Checkpoint = _FakeCBCheckpoint  # type: ignore[attr-defined]
+    fake_cb_pkg.checkpointing = fake_cb_ckpt  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cbottle", fake_cb_pkg)
+    monkeypatch.setitem(sys.modules, "cbottle.checkpointing", fake_cb_ckpt)
+
+    def _make_run(tag: str, bname: str, mname: str, bpe: int = 5) -> tuple[pathlib.Path, dict[str, Any], str, str, pathlib.Path]:
+        rdir = tmp_path / f"{tag}-{bname}"
+        ckpt_root = rdir / "train" / "training_checkpoints"
+        state_root = rdir / "train-state"
+        ckpt_root.mkdir(parents=True)
+        state_root.mkdir(parents=True)
+        plan = {
+            "model": mname,
+            "backend": bname,
+            "fme_module": "aimip.emu_job",
+            "fme_version": "2026.5.1",
+            "digest": "a" * 64,
+            "smoke": True,
+            "init": {"mode": "checkpoint", "checkpoint_sha256": "b" * 64},
+            "data": {"train": {"kind": "synthetic"}, "valid": {"kind": "synthetic"}},
+            "resources": {"image_variant": "cuda-x86_64"},
+            "schedule": {"batches_per_epoch": bpe, "batch_size": 2},
+            "backend_extra": {"trained_expert": "009856000"},
+        }
+        (rdir / "train-plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        return rdir, plan, str(ckpt_root / "ckpt.tar"), str(ckpt_root / "best_ckpt.tar"), state_root
+
+    def _mirror_one(
+        bname: str,
+        rdir: pathlib.Path,
+        plan: dict[str, Any],
+        ckpt_p: str,
+        best_p: str,
+        state_root: pathlib.Path,
+        seg_step: int,
+        wval: float,
+        val_loss: float | None = None,
+        bpe: int = 5,
+    ) -> None:
+        if bname == "cbottle":
+            nat = rdir / f"training-state-{seg_step:09d}.checkpoint"
+            nat.write_text(json.dumps({"net_state.pth": {"w": {"__t__": wval}}}), encoding="utf-8")
+            cbottle._mirror_cbottle_ckpt(
+                plan,
+                str(nat),
+                ckpt_path=ckpt_p,
+                best_path=best_p,
+                trainable_keys=["w"],
+                epoch_done=max(1, seg_step // bpe),
+                steps_seen=seg_step,
+                state_root=str(state_root),
+                val_metric=val_loss,
+            )
+        else:
+            nat = rdir / f"seg-{seg_step}.ckpt"
+            sd_obj: dict[str, Any] = {"w": _FakeTensor(wval)}
+            if bname == "sdyff":
+                sd_obj["model.interpolator.ip"] = _FakeTensor(9.0)
+            fake_torch.save({"global_step": seg_step, "epoch": seg_step // bpe, "state_dict": sd_obj}, str(nat))
+            mod = {"geoarches": geoarches, "arches": arches, "sdyff": sdyff}[bname]
+            mod._mirror_lightning_ckpt(
+                plan, str(nat), ckpt_path=ckpt_p, best_path=best_p, state_root=str(state_root), val_metric=val_loss
+            )
+
+    for bname, mname in (
+        ("geoarches", "archesweather"),
+        ("arches", "archesclimate-ssp"),
+        ("sdyff", "spherical-dyffusion"),
+        ("cbottle", "cbottle-3d"),
+    ):
+        # Case 1: Segment 2 has worse validation loss than Segment 1 -> 'best' keeps step 5, 'latest' exports step 10.
+        rdir, plan, ckpt_p, best_p, state_root = _make_run("best", bname, mname, bpe=5)
+        monkeypatch.setattr(train_exec, "load_plan", lambda d, _p=plan: _p)
+        for seg_step, val_loss, wval in ((5, 0.20, 1.0), (10, 0.55, 2.0)):
+            _mirror_one(bname, rdir, plan, ckpt_p, best_p, state_root, seg_step, wval, val_loss=val_loss, bpe=5)
+
+        best_card = train_exec.export_checkpoint(str(rdir), "best")
+        latest_card = train_exec.export_checkpoint(str(rdir), "latest")
+        assert best_card["num_batches_seen"] == 5
+        assert latest_card["num_batches_seen"] == 10
+        assert best_card["sha256"] != latest_card["sha256"]
+        assert _fake_load(best_card["path"])["state_dict"]["w"].val == 1.0
+        assert _fake_load(latest_card["path"])["state_dict"]["w"].val == 2.0
+
+        # Case 2 (a): No validation metric recorded across segments -> 'best' follows 'latest' on every segment.
+        rdir_nm, plan_nm, ckpt_nm, best_nm, state_nm = _make_run("nomtr", bname, mname, bpe=5)
+        monkeypatch.setattr(train_exec, "load_plan", lambda d, _p=plan_nm: _p)
+        _mirror_one(bname, rdir_nm, plan_nm, ckpt_nm, best_nm, state_nm, 5, 1.0, val_loss=None, bpe=5)
+        _mirror_one(bname, rdir_nm, plan_nm, ckpt_nm, best_nm, state_nm, 10, 2.0, val_loss=None, bpe=5)
+        best_nm_card = train_exec.export_checkpoint(str(rdir_nm), "best")
+        latest_nm_card = train_exec.export_checkpoint(str(rdir_nm), "latest")
+        assert best_nm_card["num_batches_seen"] == 10
+        assert best_nm_card["sha256"] == latest_nm_card["sha256"]
+        assert _fake_load(best_nm_card["path"])["state_dict"]["w"].val == 2.0
+
+        # Case 3 (b): Intra-segment best at step 6 followed by regression at step 8 inside Segment 2 (--segment-epochs 2),
+        # then worse Segment 3 at step 12 -> 'best' mirrors step 6 (w=3.0), NOT frozen at step 4 and NOT overwritten by 8/12.
+        rdir_in, plan_in, ckpt_in, best_in, state_in = _make_run("intra", bname, mname, bpe=2)
+        monkeypatch.setattr(train_exec, "load_plan", lambda d, _p=plan_in: _p)
+        _mirror_one(bname, rdir_in, plan_in, ckpt_in, best_in, state_in, 4, 1.0, val_loss=0.40, bpe=2)
+
+        if bname == "cbottle":
+            best_native = str(state_in / "aimip-best.checkpoint")
+            assert is_better_validation_metric(str(state_in), 0.12)
+            pathlib.Path(best_native).write_text(json.dumps({"net_state.pth": {"w": {"__t__": 3.0}}}), encoding="utf-8")
+            record_validation_metric(str(state_in), step=6, value=0.12, ckpt_path=best_native)
+            assert not is_better_validation_metric(str(state_in), 0.65)
+            record_validation_metric(str(state_in), step=8, value=0.65, ckpt_path=best_native)
+        else:
+            best_native = str(state_in / "aimip-best.ckpt")
+            sd_best: dict[str, Any] = {"w": _FakeTensor(3.0)}
+            if bname == "sdyff":
+                sd_best["model.interpolator.ip"] = _FakeTensor(9.0)
+            fake_trainer = SimpleNamespace(global_step=6, current_epoch=3, optimizers=[])
+            fake_mod = SimpleNamespace(state_dict=lambda _sd=sd_best: _sd)
+            assert is_better_validation_metric(str(state_in), 0.12)
+            save_lightning_best_snapshot(fake_trainer, fake_mod, best_native)
+            record_validation_metric(str(state_in), step=6, value=0.12, ckpt_path=best_native)
+            assert not is_better_validation_metric(str(state_in), 0.65)
+            record_validation_metric(str(state_in), step=8, value=0.65, ckpt_path=best_native)
+
+        _mirror_one(bname, rdir_in, plan_in, ckpt_in, best_in, state_in, 8, 4.0, val_loss=None, bpe=2)
+        best_in_card = train_exec.export_checkpoint(str(rdir_in), "best")
+        latest_in_card = train_exec.export_checkpoint(str(rdir_in), "latest")
+        assert best_in_card["num_batches_seen"] == 6
+        assert latest_in_card["num_batches_seen"] == 8
+        assert _fake_load(best_in_card["path"])["state_dict"]["w"].val == 3.0
+        assert _fake_load(latest_in_card["path"])["state_dict"]["w"].val == 4.0
+
+        # Segment 3 regresses further at step 12 -> best_ckpt.tar stays at step 6 without redundant drift.
+        record_validation_metric(str(state_in), step=12, value=0.80, ckpt_path=best_native)
+        _mirror_one(bname, rdir_in, plan_in, ckpt_in, best_in, state_in, 12, 5.0, val_loss=None, bpe=2)
+        best_in_card3 = train_exec.export_checkpoint(str(rdir_in), "best")
+        latest_in_card3 = train_exec.export_checkpoint(str(rdir_in), "latest")
+        assert best_in_card3["num_batches_seen"] == 6
+        assert best_in_card3["sha256"] == best_in_card["sha256"]
+        assert latest_in_card3["num_batches_seen"] == 12
+
+
+def test_geoarches_hydra_overrides_preserve_coprime_save_interval_and_forward_lr() -> None:
+    """Coprime target_step and checkpoint_every_n_batches never collapse save_step_frequency to 1, and non-smoke --lr reaches Hydra."""
+    import copy
+
+    base_plan = {
+        "model": "archesweather",
+        "run_dir": "/tmp/aw-lr-coprime",
+        "smoke": False,
+        "resources": {"gpus_per_node": 1, "nodes": 1},
+        "schedule": {
+            "seed": 7,
+            "batch_size": 2,
+            "lr": 1.5e-4,
+            "num_data_workers": 4,
+            "checkpoint_every_n_batches": 500,
+        },
+        "backend_extra": {
+            "kind": "mx4",
+            "experiment": "aimip_archesweather",
+            "forcing_file": "/data/forcing.nc",
+            "forcing_stats_file": "/data/fstats.nc",
+            "norm_stats_file": "/data/nstats.nc",
+        },
+    }
+    ov_a = geoarches.build_hydra_overrides(
+        base_plan, data_dir="/data/era5", exp_dir="/tmp/exp", start_step=0, target_step=503, total_steps=1006
+    )
+    assert "save_step_frequency=500" in ov_a
+    assert "save_step_frequency=1" not in ov_a
+    assert "module.module.lr=0.00015" in ov_a
+
+    plan_b = copy.deepcopy(base_plan)
+    plan_b["schedule"]["lr"] = 5.0e-5
+    ov_b = geoarches.build_hydra_overrides(
+        plan_b, data_dir="/data/era5", exp_dir="/tmp/exp", start_step=0, target_step=503, total_steps=1006
+    )
+    assert "module.module.lr=5e-05" in ov_b
+
+
+def test_geoarches_rejects_date_subsets_honors_listing_entries_and_detects_basename_collision(
+    backend_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GeoArches refuses --train-start/--valid-start, links only selected listing entries, and rejects distinct colliding basenames."""
+    from aimip.train_plan import _data_spec
+
+    monkeypatch.setenv("AIMIP_GEOARCHES_CODE", str(backend_env["geo_code"]))
+    tr_dir = backend_env["runs"] / "ga-filtered-tr"
+    va_dir = backend_env["runs"] / "ga-filtered-va"
+    tr_dir.mkdir(parents=True, exist_ok=True)
+    va_dir.mkdir(parents=True, exist_ok=True)
+    (tr_dir / "keep_1990.nc").write_bytes(b"train-1990")
+    (tr_dir / "unselected_2014.nc").write_bytes(b"unselected-extra")
+    (va_dir / "keep_2014.nc").write_bytes(b"valid-2014")
+
+    # 1. Date subsets (--train-start / --valid-start) are rejected cleanly.
+    sub_tr = _data_spec(str(tr_dir), "keep_*.nc", "netcdf4", "1990-01-01", "1990-12-31", label="data", hash_content=False)
+    ok_va = _data_spec(str(va_dir), "keep_*.nc", "netcdf4", None, None, label="valid-data", hash_content=False)
+    with pytest.raises(ConfigError, match="subset"):
+        build_train_plan(
+            model="archesweather",
+            run_dir=str(backend_env["runs"] / "aw-sub-reject"),
+            site=backend_env["site"],
+            site_path=backend_env["site_path"],
+            data=sub_tr,
+            valid=ok_va,
+            smoke=False,
+            registry_path=backend_env["registry_path"],
+            playground_dir=str(backend_env["home"]),
+            data_dir=str(backend_env["data"]),
+        )
+
+    # 2. Only files in `listing["entries"]` (matching `keep_*.nc`) are considered and linked; `unselected_2014.nc` is excluded.
+    ok_tr = _data_spec(str(tr_dir), "keep_*.nc", "netcdf4", None, None, label="data", hash_content=False)
+    plan = build_train_plan(
+        model="archesweather",
+        run_dir=str(backend_env["runs"] / "aw-filtered-ok"),
+        site=backend_env["site"],
+        site_path=backend_env["site_path"],
+        data=ok_tr,
+        valid=ok_va,
+        smoke=False,
+        registry_path=backend_env["registry_path"],
+        playground_dir=str(backend_env["home"]),
+        data_dir=str(backend_env["data"]),
+    )
+    merged = pathlib.Path(
+        geoarches._resolve_shared_era5_dir(
+            plan,
+            str(backend_env["runs"] / "aw-filtered-ok" / "train"),
+            str(backend_env["runs"] / "aw-filtered-ok" / "train-state"),
+        )
+    )
+    assert sorted(p.name for p in merged.iterdir()) == ["keep_1990.nc", "keep_2014.nc"]
+
+    # 3. Distinct files sharing the same basename (`era5_2013.nc`) in `--data` and `--valid-data` raise ConfigError.
+    (tr_dir / "era5_2013.nc").write_bytes(b"train-2013-version-A")
+    (va_dir / "era5_2013.nc").write_bytes(b"valid-2013-version-B-different")
+    col_tr = _data_spec(str(tr_dir), "*.nc", "netcdf4", None, None, label="data", hash_content=False)
+    col_va = _data_spec(str(va_dir), "*.nc", "netcdf4", None, None, label="valid-data", hash_content=False)
+    with pytest.raises(ConfigError, match="era5_2013.nc"):
+        build_train_plan(
+            model="archesweather",
+            run_dir=str(backend_env["runs"] / "aw-collide-reject"),
+            site=backend_env["site"],
+            site_path=backend_env["site_path"],
+            data=col_tr,
+            valid=col_va,
+            smoke=False,
+            registry_path=backend_env["registry_path"],
+            playground_dir=str(backend_env["home"]),
+            data_dir=str(backend_env["data"]),
+        )
+

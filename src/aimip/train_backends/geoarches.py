@@ -228,28 +228,61 @@ def _build_hydra_child_env(
 
 
 def _dataset_file_names(ds_spec: dict[str, Any] | None) -> list[str]:
+    import fnmatch
+
     if not isinstance(ds_spec, dict):
         return []
+    listing = ds_spec.get("listing")
+    entries = (
+        listing.get("entries")
+        if isinstance(listing, dict)
+        else (listing if isinstance(listing, list) else None)
+    )
+    if isinstance(entries, list):
+        out: list[str] = []
+        for item in entries:
+            if isinstance(item, (list, tuple)) and item:
+                out.append(os.path.basename(str(item[0])))
+            elif isinstance(item, dict) and item.get("name"):
+                out.append(os.path.basename(str(item["name"])))
+            elif isinstance(item, str):
+                out.append(os.path.basename(item))
+        return [n for n in out if os.path.splitext(n)[1].lower() in _ERA5_EXTENSIONS]
     files = ds_spec.get("files")
-    if isinstance(files, list) and files:
+    if isinstance(files, list):
         out = []
         for item in files:
             if isinstance(item, dict) and item.get("name"):
-                out.append(str(item["name"]))
+                out.append(os.path.basename(str(item["name"])))
             elif isinstance(item, str):
                 out.append(os.path.basename(item))
-        if out:
-            return out
+        return [n for n in out if os.path.splitext(n)[1].lower() in _ERA5_EXTENSIONS]
     path = ds_spec.get("path")
+    pattern = str(ds_spec.get("file_pattern") or "*")
     if path and os.path.isdir(path):
         return sorted(
-            n for n in os.listdir(path) if os.path.splitext(n)[1].lower() in _ERA5_EXTENSIONS
+            n
+            for n in os.listdir(path)
+            if fnmatch.fnmatch(n, pattern) and os.path.splitext(n)[1].lower() in _ERA5_EXTENSIONS
         )
     return []
 
 
+def _files_have_identical_content(path_a: str, path_b: str) -> bool:
+    if os.path.realpath(path_a) == os.path.realpath(path_b):
+        return True
+    if os.path.exists(path_a) and os.path.exists(path_b):
+        if os.path.samefile(path_a, path_b):
+            return True
+        if os.path.isfile(path_a) and os.path.isfile(path_b):
+            if os.path.getsize(path_a) != os.path.getsize(path_b):
+                return False
+            return sha256_file(path_a) == sha256_file(path_b)
+    return False
+
+
 def _validate_real_era5_aimip_layout(spec_name: str, data_opts: dict[str, Any]) -> None:
-    """Validate user-supplied ERA5 directories match `geoarches/dataloaders/era5.py:43-45` year tokens."""
+    """Validate user-supplied ERA5 directories match `geoarches/dataloaders/era5.py:43-45` year tokens and have no conflicting basenames."""
     train_spec = (data_opts or {}).get("train")
     valid_spec = (data_opts or {}).get("valid")
     train_names = _dataset_file_names(train_spec)
@@ -266,6 +299,19 @@ def _validate_real_era5_aimip_layout(spec_name: str, data_opts: dict[str, Any]) 
             "(2013, 2014, or 2015, per geoarches/dataloaders/era5.py:45).",
             field="valid",
         )
+    tr_dir = str((train_spec or {}).get("path") or "")
+    va_dir = str((valid_spec or {}).get("path") or "")
+    if tr_dir and va_dir and os.path.realpath(tr_dir) != os.path.realpath(va_dir):
+        shared_names = sorted(set(train_names) & set(valid_names))
+        for fname in shared_names:
+            src_tr = os.path.join(tr_dir, fname)
+            src_va = os.path.join(va_dir, fname)
+            if os.path.exists(src_tr) and os.path.exists(src_va) and not _files_have_identical_content(src_tr, src_va):
+                raise ConfigError(
+                    f"{spec_name}: --data and --valid-data both contain {fname!r} with different contents; "
+                    "rename distinct shards or share a single identical boundary file.",
+                    field="valid",
+                )
 
 
 def build_hydra_overrides(
@@ -295,10 +341,12 @@ def build_hydra_overrides(
     step_delta = max(1, int(target_step) - int(start_step))
     ckpt_every = int(sch.get("checkpoint_every_n_batches") or 0)
     eff_every = ckpt_every if (0 < ckpt_every <= step_delta) else step_delta
-    save_freq = math.gcd(int(target_step), eff_every) or step_delta
+    save_freq = eff_every
 
     num_workers = 0 if plan["smoke"] else int(sch.get("num_data_workers") or 0)
     limit_val = "1" if plan["smoke"] else "null"
+    gpus_per_node = max(1, int(res["gpus_per_node"]))
+    per_gpu_batch = max(1, int(sch["batch_size"]) // gpus_per_node)
 
     overrides = [
         f"experiment={experiment}",
@@ -306,9 +354,9 @@ def build_hydra_overrides(
         f"name={run_name}",
         f"seed={int(sch['seed'])}",
         "cluster=local",
-        f"cluster.batch_size={int(sch['batch_size'])}",
+        f"cluster.batch_size={per_gpu_batch}",
         f"cluster.cpus={num_workers}",
-        f"cluster.gpus={int(res['gpus_per_node'])}",
+        f"cluster.gpus={gpus_per_node}",
         f"max_steps={int(target_step)}",
         f"save_step_frequency={int(save_freq)}",
         f"module.module.num_training_steps={int(total_steps)}",
@@ -320,6 +368,8 @@ def build_hydra_overrides(
         f"limit_val_batches={limit_val}",
         "log=False",
     ]
+    if not plan.get("smoke") and sch.get("lr") is not None:
+        overrides.append(f"module.module.lr={repr(float(sch['lr']))}")
     if is_gen:
         if extra.get("residual_stats_file"):
             overrides.append(
@@ -360,10 +410,17 @@ def plan_extra(spec: Any, init_mode: str, opts: dict[str, Any]) -> dict[str, Any
             "single-node multi-GPU via Lightning DDP is supported).",
             field="nodes",
         )
-    if opts.get("smoke") and int(resources["gpus_per_node"]) != 1:
-        raise ConfigError(f"{spec.name}: training smoke runs on one GPU of one node (--gpus 1).", field="gpus")
+    data_opts = opts.get("data") or {}
+    for split_key, flag_hint in (("train", "--train-start/--train-stop"), ("valid", "--valid-start/--valid-stop")):
+        split_spec = data_opts.get(split_key)
+        if isinstance(split_spec, dict) and split_spec.get("subset"):
+            raise ConfigError(
+                f"{spec.name}: date subsetting ({flag_hint}) is not supported because geoarches "
+                "Era5Forecasting selects split windows by fixed domain year filters; pass filtered directories or --file-pattern.",
+                field="data" if split_key == "train" else "valid",
+            )
     if not opts.get("smoke"):
-        _validate_real_era5_aimip_layout(spec.name, opts.get("data") or {})
+        _validate_real_era5_aimip_layout(spec.name, data_opts)
 
     data_root = _resolve_data_root(opts)
     geo_dir, geo_sha, geo_files, geo_ovr = _resolve_geoarches_code_for_plan()
@@ -787,11 +844,12 @@ def write_synthetic(plan: dict[str, Any], out_dir: str) -> dict[str, Any]:
 
         # Era5Forecast with aimip_train / aimip_val uses timedelta=6h, lead_time_hours=24h, load_prev=True
         # (geoarches/dataloaders/era5.py:108-118,570-578), so offset = (multistep + 1) * 4 frames.
+        gpus_per_node = max(1, int(plan["resources"].get("gpus_per_node", 1)))
         bpe = int(sch.get("batches_per_epoch") or 5)
-        bsz = int(sch.get("batch_size") or 1)
+        bsz = int(sch.get("batch_size") or gpus_per_node)
         offset_frames = (multistep + 1) * 4
         n_train_frames = offset_frames + bpe * bsz
-        n_valid_frames = offset_frames + max(4, bsz * 2)
+        n_valid_frames = offset_frames + max(4 * gpus_per_node, bsz * 2)
         seed = int(sch.get("seed") or 0)
 
         os.makedirs(out_dir, mode=0o755, exist_ok=True)
@@ -1187,7 +1245,7 @@ def _find_latest_lightning_ckpt(exp_dir: str) -> str | None:
     candidates = [
         os.path.join(ckpt_dir, name)
         for name in os.listdir(ckpt_dir)
-        if name.endswith(".ckpt") and os.path.isfile(os.path.join(ckpt_dir, name))
+        if name.endswith(".ckpt") and name != "aimip-best.ckpt" and os.path.isfile(os.path.join(ckpt_dir, name))
     ]
     if not candidates:
         return None
@@ -1220,37 +1278,83 @@ def _resolve_shared_era5_dir(plan: dict[str, Any], train_root: str, state_root: 
         if doc.get("era5_dir") and os.path.isdir(doc["era5_dir"]):
             return str(doc["era5_dir"])
 
-    train_path = os.path.realpath(plan["data"]["train"]["path"])
-    valid_path = os.path.realpath((plan["data"].get("valid") or {}).get("path") or train_path)
+    train_spec = plan["data"]["train"]
+    valid_spec = plan["data"].get("valid") or train_spec
+    train_path = os.path.realpath(train_spec["path"])
+    valid_path = os.path.realpath(valid_spec.get("path") or train_path)
+    train_names = _dataset_file_names(train_spec)
+    valid_names = _dataset_file_names(valid_spec)
     if train_path == valid_path:
-        return train_path
+        all_era5 = sorted(n for n in os.listdir(train_path) if os.path.splitext(n)[1].lower() in _ERA5_EXTENSIONS)
+        if sorted(set(train_names) | set(valid_names)) == all_era5:
+            return train_path
 
-    # Tier-2 separate train & valid directories: expose both in one symlink directory for main_hydra.
+    # Expose ONLY selected listing entries in one symlink directory for main_hydra, refusing distinct-content collisions.
     merged = os.path.join(train_root, "era5-merged")
     os.makedirs(merged, mode=0o755, exist_ok=True)
+    for existing in os.listdir(merged):
+        ep = os.path.join(merged, existing)
+        if os.path.islink(ep):
+            os.unlink(ep)
     stale_idx = os.path.join(train_root, "era5-merged_index.json")
     if os.path.isfile(stale_idx):
         os.unlink(stale_idx)
-    for src_dir in (train_path, valid_path):
-        for fname in sorted(os.listdir(src_dir)):
-            if os.path.splitext(fname)[1].lower() not in _ERA5_EXTENSIONS:
-                continue
-            dst = os.path.join(merged, fname)
+    sources_by_name: dict[str, str] = {}
+    for src_dir, names in ((train_path, train_names), (valid_path, valid_names)):
+        for fname in sorted(names):
             src = os.path.join(src_dir, fname)
-            if not os.path.lexists(dst):
-                os.symlink(src, dst)
+            if fname in sources_by_name:
+                if not _files_have_identical_content(sources_by_name[fname], src):
+                    raise ConfigError(
+                        f"{plan['model']}: conflicting files named {fname!r} in training ({sources_by_name[fname]}) "
+                        f"and validation ({src}) directories.",
+                        field="valid",
+                    )
+                continue
+            sources_by_name[fname] = src
+            os.symlink(src, os.path.join(merged, fname))
     return merged
 
 
-def _mirror_lightning_ckpt(
+def _extract_geoarches_val_metric(metrics: Any) -> tuple[str, float] | None:
+    if not isinstance(metrics, dict):
+        return None
+
+    def _as_finite(val: Any) -> float | None:
+        if hasattr(val, "detach"):
+            val = float(val.detach().mean().cpu().item())
+        elif isinstance(val, (int, float)):
+            val = float(val)
+        else:
+            return None
+        return val if math.isfinite(val) else None
+
+    for key in ("val_loss", "val/loss"):
+        if key in metrics and (fv := _as_finite(metrics[key])) is not None:
+            return key, fv
+    for key in sorted(metrics):
+        if str(key).startswith("val_loss/") and (fv := _as_finite(metrics[key])) is not None:
+            return str(key), fv
+    for prefix, label in (
+        ("crps_", "val_crps_mean"),
+        ("val_crps_", "val_crps_mean"),
+        ("mse_", "val_mse_mean"),
+        ("val_mse_", "val_mse_mean"),
+    ):
+        vals = [fv for k in sorted(metrics) if str(k).startswith(prefix) and (fv := _as_finite(metrics[k])) is not None]
+        if vals:
+            return label, sum(vals) / len(vals)
+    return None
+
+
+def _build_geoarches_payload(
     plan: dict[str, Any],
     lightning_ckpt_path: str,
-    *,
-    ckpt_path: str,
-    best_path: str,
     state_root: str,
-) -> int:
-    """Mirror Lightning's native `.ckpt` into `<run>/train/training_checkpoints/ckpt.tar` for `train_exec.py`."""
+    *,
+    val_metric: float | None = None,
+    best_val_metric: float | None = None,
+) -> tuple[dict[str, Any], int]:
     import torch
 
     ck = torch.load(lightning_ckpt_path, map_location="cpu", weights_only=False)
@@ -1276,7 +1380,7 @@ def _mirror_lightning_ckpt(
             k for k, v in sd.items() if isinstance(v, torch.Tensor) and not k.startswith("det_model.")
         )
 
-    payload = {
+    payload: dict[str, Any] = {
         "epoch": int(committed_epoch),
         "num_batches_seen": int(global_step),
         "current_epoch_num_batches_seen": int(cur_epoch_batches),
@@ -1290,8 +1394,47 @@ def _mirror_lightning_ckpt(
         "backend": plan["backend"],
         "plan_digest": plan["digest"],
     }
+    if val_metric is not None:
+        payload["validation_metric"] = float(val_metric)
+    if best_val_metric is not None:
+        payload["best_validation_metric"] = float(best_val_metric)
+    return payload, global_step
+
+
+def _mirror_lightning_ckpt(
+    plan: dict[str, Any],
+    lightning_ckpt_path: str,
+    *,
+    ckpt_path: str,
+    best_path: str,
+    state_root: str,
+    val_metric: float | None = None,
+) -> int:
+    """Mirror Lightning's native `.ckpt` into `ckpt.tar` and sync `best_ckpt.tar` to the best validation step (or latest if unvalidated)."""
+    from . import decide_best_checkpoint_write
+
+    payload, global_step = _build_geoarches_payload(plan, lightning_ckpt_path, state_root)
+    write_best, best_src, last_val, best_val = decide_best_checkpoint_write(
+        state_root,
+        step=global_step,
+        best_path=best_path,
+        latest_ckpt_src=lightning_ckpt_path,
+        val_metric=val_metric,
+    )
+    if last_val is not None:
+        payload["validation_metric"] = last_val
+    if best_val is not None:
+        payload["best_validation_metric"] = best_val
     _atomic_torch_save(payload, ckpt_path)
-    _atomic_torch_save(payload, best_path)
+    if write_best:
+        best_payload = (
+            payload
+            if os.path.abspath(best_src) == os.path.abspath(lightning_ckpt_path)
+            else _build_geoarches_payload(
+                plan, best_src, state_root, val_metric=best_val, best_val_metric=best_val
+            )[0]
+        )
+        _atomic_torch_save(best_payload, best_path)
     return global_step
 
 
@@ -1385,12 +1528,17 @@ def _run_hydra_child(run_dir: str, segment: int, hydra_overrides: list[str]) -> 
 
             def __init__(self) -> None:
                 self._log_fh: Any = None
+                self._rank_log_fh: Any = None
                 self._last_logged_step: int = -1
 
             def on_fit_start(self, trainer: Any, pl_module: Any) -> None:
                 # Apply tensordict >= 0.15 batch_size alignment on all ranks before sanity check / fit.
                 if is_gen:
                     _apply_tensordict_auto_batch_size_compat(pl_module)
+                rank_id = int(getattr(trainer, "global_rank", os.environ.get("LOCAL_RANK") or 0))
+                rank_loss_dir = os.path.join(state_root, "rank-losses")
+                os.makedirs(rank_loss_dir, mode=0o755, exist_ok=True)
+                self._rank_log_fh = open(os.path.join(rank_loss_dir, f"rank{rank_id}.log"), "a", encoding="utf-8")
                 if not getattr(trainer, "is_global_zero", True):
                     return
                 # Write exp_dir/config.yaml only if missing (exact equivalent of main_hydra.py:182-189 under log=True).
@@ -1447,8 +1595,6 @@ def _run_hydra_child(run_dir: str, segment: int, hydra_overrides: list[str]) -> 
             def on_train_batch_end(
                 self, trainer: Any, pl_module: Any, outputs: Any, batch: Any, batch_idx: int
             ) -> None:
-                if not getattr(trainer, "is_global_zero", True):
-                    return
                 cur_step = int(trainer.global_step)
                 if cur_step <= self._last_logged_step:
                     return
@@ -1468,32 +1614,100 @@ def _run_hydra_child(run_dir: str, segment: int, hydra_overrides: list[str]) -> 
                         f"(got {type(loss_obj).__name__})."
                     )
                 self._last_logged_step = cur_step
-                if self._log_fh is not None:
-                    self._log_fh.write(f"Step {cur_step}: loss={repr(loss_val)}\n")
-                    self._log_fh.flush()
                 if not math.isfinite(loss_val):
                     raise ExecutionError(f"Non-finite training loss at step {cur_step}: {loss_val!r}")
+                line = f"Step {cur_step}: loss={repr(loss_val)}\n"
+                if self._rank_log_fh is not None:
+                    self._rank_log_fh.write(line)
+                    self._rank_log_fh.flush()
+                if getattr(trainer, "is_global_zero", True) and self._log_fh is not None:
+                    self._log_fh.write(line)
+                    self._log_fh.flush()
 
-            def on_fit_end(self, trainer: Any, pl_module: Any) -> None:
+            def on_validation_end(self, trainer: Any, pl_module: Any) -> None:
+                if not getattr(trainer, "is_global_zero", True) or getattr(trainer, "sanity_checking", False):
+                    return
+                cur_step = int(trainer.global_step)
+                if cur_step <= 0:
+                    return
+                extracted = _extract_geoarches_val_metric(dict(getattr(trainer, "callback_metrics", {}) or {}))
+                if extracted is None:
+                    return
+                m_name, m_val = extracted
+                from . import (
+                    is_better_validation_metric,
+                    record_validation_metric,
+                    save_lightning_best_snapshot,
+                )
+
+                best_native = os.path.join(state_root, "aimip-best.ckpt")
+                if is_better_validation_metric(state_root, m_val):
+                    save_lightning_best_snapshot(trainer, pl_module, best_native)
+                record_validation_metric(
+                    state_root, step=cur_step, value=m_val, metric_name=m_name, ckpt_path=best_native
+                )
+                if self._log_fh is not None:
+                    self._log_fh.write(f"Step {cur_step}: validation {m_name}={repr(m_val)}\n")
+                    self._log_fh.flush()
+
+            def on_train_end(self, trainer: Any, pl_module: Any) -> None:
+                cur_step = int(trainer.global_step)
+                if cur_step <= 0:
+                    return
+                is_zero = bool(getattr(trainer, "is_global_zero", True))
+                strategy = getattr(trainer, "strategy", None)
+                is_ddp = (
+                    int(getattr(trainer, "world_size", 1)) > 1
+                    and strategy is not None
+                    and callable(getattr(strategy, "broadcast", None))
+                )
+                if not is_zero and not is_ddp:
+                    return
+                ckpt_dir = os.path.join(exp_dir, "checkpoints")
+                target = os.path.join(ckpt_dir, f"checkpoint_global_step={cur_step}.ckpt")
+                should_save = False
+                if is_zero and not os.path.isfile(target):
+                    os.makedirs(ckpt_dir, mode=0o755, exist_ok=True)
+                    should_save = True
+                if is_ddp:
+                    should_save = bool(strategy.broadcast(should_save))
+                if should_save:
+                    trainer.save_checkpoint(target)
+
+            def _close_logs(self) -> None:
                 if self._log_fh is not None:
                     self._log_fh.close()
                     self._log_fh = None
+                if self._rank_log_fh is not None:
+                    self._rank_log_fh.close()
+                    self._rank_log_fh = None
+
+            def on_fit_end(self, trainer: Any, pl_module: Any) -> None:
+                self._close_logs()
+
+            def on_exception(self, trainer: Any, pl_module: Any, exception: BaseException) -> None:
+                self._close_logs()
+
+        saved_argv = list(sys.argv)
+        reentry_argv = [saved_argv[0], "--run-hydra", run_dir, str(int(segment)), "--", *hydra_overrides]
 
         def _observed_trainer(*args: Any, **kwargs: Any) -> Any:
+            # Restore the `--run-hydra <run_dir> <segment> --` prefix before Lightning's subprocess
+            # launcher constructs worker `argv` from `sys.argv[1:]` for non-zero DDP ranks.
+            sys.argv = list(reentry_argv)
             cbs = list(kwargs.get("callbacks") or [])
             cbs.append(_AimipObserverCallback())
             kwargs["callbacks"] = cbs
             if torch.cuda.is_available() and gpus_per_node >= 1:
                 kwargs["devices"] = gpus_per_node
-            else:
+            elif kwargs.get("devices") in (None, "auto"):
                 kwargs["devices"] = 1
             return orig_trainer_cls(*args, **kwargs)
 
-        saved_argv = list(sys.argv)
         gm.OmegaConf.resolve = _capture_resolve
         gm.L.Trainer = _observed_trainer
         try:
-            sys.argv = ["geoarches.main_hydra", *hydra_overrides]
+            sys.argv = [saved_argv[0], *hydra_overrides]
             gm.main()
         finally:
             sys.argv = saved_argv
@@ -1584,6 +1798,13 @@ def _train_segment(run_dir: str, segment: int) -> int:
     )
 
     child_env = _build_hydra_child_env(os.environ, geoarches_code_dir=geo_dir)
+    child_env["AIMIP_GEOARCHES_RUN_DIR"] = run_dir
+    child_env["AIMIP_GEOARCHES_SEGMENT"] = str(int(segment))
+    if int(plan["resources"].get("gpus_per_node", 1)) > 1:
+        from ..train_exec import _free_port
+
+        child_env["MASTER_ADDR"] = "127.0.0.1"
+        child_env["MASTER_PORT"] = str(_free_port())
     child_cmd = [
         sys.executable,
         "-I",
@@ -1654,5 +1875,18 @@ if __name__ == "__main__":
         except (OSError, RuntimeError, ImportError, ConfigError, ExecutionError, ValidationError) as exc:
             traceback.print_exc(file=sys.stderr)
             print(f"geoarches main_hydra runner failed: {exc}", file=sys.stderr)
+            sys.exit(1)
+    if os.environ.get("AIMIP_GEOARCHES_RUN_DIR") and os.environ.get("AIMIP_GEOARCHES_SEGMENT"):
+        try:
+            sys.exit(
+                _run_hydra_child(
+                    os.environ["AIMIP_GEOARCHES_RUN_DIR"],
+                    int(os.environ["AIMIP_GEOARCHES_SEGMENT"]),
+                    sys.argv[1:],
+                )
+            )
+        except (OSError, RuntimeError, ImportError, ConfigError, ExecutionError, ValidationError) as exc:
+            traceback.print_exc(file=sys.stderr)
+            print(f"geoarches main_hydra worker failed: {exc}", file=sys.stderr)
             sys.exit(1)
     sys.exit("Usage: python -m aimip.train_backends.geoarches --train <run_dir> <segment>")
