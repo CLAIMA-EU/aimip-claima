@@ -2400,6 +2400,9 @@ def test_geoarches_multigpu_single_coordinator_and_slurm_env_scope(
             "MASTER_PORT": str(train_exec._free_port()),
             "AIMIP_GEOARCHES_RUN_DIR": str(ddp_run),
             "AIMIP_GEOARCHES_SEGMENT": "1",
+            # The child process does not see the monkeypatched allowed roots; allow the test runs dir
+            # explicitly so the test does not depend on where the temp directory lives.
+            "AIMIP_RUN_ROOTS": str(exec_env["runs_dir"]),
             "TEST_EXPECTED_OVERRIDES": json.dumps(overrides),
             "TEST_EXP_DIR": str(exp_dir),
             "TEST_SPAWN_LOG": str(spawn_log),
