@@ -18,7 +18,7 @@ the fine-tuned and the original model for that year and compare both with ERA5.
 
 Each pack holds 3 NetCDF files, one per year, about 13.5 GB each. The data is 6-hourly ERA5 on the ACE2-ERA5 grid
 (1° Gaussian, 8 layers) and contains all 56 fields the model reads or predicts, so a pack goes into `--data` as it
-is. No Levante access? Ask the organisers for the download links.
+is. No Levante access? Download the packs by link: [`DATA-LINKS.md`](DATA-LINKS.md) (valid until 17 December 2026).
 
 **You need:**
 

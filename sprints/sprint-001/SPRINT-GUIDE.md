@@ -222,7 +222,8 @@ while read f u; do curl -fL --retry 5 -o "$f" "$u"; done < era5-ace2-2000-2002.u
 sha256sum -c SHA256SUMS
 ```
 
-`<pack>.urls` is the link list you received from the organisers: one line per file, file name then link.
+`<pack>.urls` is the link list in [`links/`](links/) (one line per file, file name then link); all links and a ready
+command are in [`DATA-LINKS.md`](DATA-LINKS.md).
 
 Then install aimip-claima on your machine ([installation](https://github.com/CLAIMA-EU/aimip-claima/blob/main/docs/installation.md))
 and use `--data <run root>/data/<pack>` in step 2. Machines without internet on the cluster (MareNostrum 5) need
