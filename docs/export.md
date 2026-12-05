@@ -15,7 +15,8 @@ complete, so a store at `<out>` is always whole. An existing store is replaced o
 
 | option | |
 |---|---|
-| `--regrid healpix:<level>` | HEALPix, nested order, `12·4^level` cells (level 6: 49 152 cells, about 0.9°) |
+| `--regrid healpix:<level>` | HEALPix, nested order, `12·4^level` cells (level 6: 49 152 cells, about 0.9°), plus every coarser zoom |
+| `--min-zoom <n>` | coarsest HEALPix zoom to write (default 0, the full pyramid) |
 | `--regrid latlon:<degrees>` | regular cell-centred lat-lon grid; the resolution must divide 180 |
 | `--method linear\|nearest` | interpolation for `--regrid` (default `linear`) |
 | `--no-native` | write only the regridded copies |
@@ -24,18 +25,27 @@ complete, so a store at `<out>` is always whole. An existing store is replaced o
 ## Layout
 
 ```
-aimip-runs.zarr/                                   root: attribute aimip:datasets lists every dataset
-  <run>/                                           attributes aimip:model, aimip:argv
-    <component>/<product>/                         atmosphere or ocean / mean_predictions, levels, thetao, precip
-      native/                                      the run's own grid
-      healpix_<level>/                             if requested
-      latlon_<deg>/                                if requested (latlon_0p25 for 0.25°)
+aimip-runs.zarr/                                   root: aimip:layout, aimip:datasets (catalog of every group)
+  <grid>_<timestep>_<cellmethod>_<realm>/          e.g. z6_P1M_mean_atm, native_P1M_point_atm, ll1_P1M_mean_ocean
+    <model>/                                       that model's variables (ace2-era5/TMP2m, ...)
 ```
 
-One group per output file: `monthly_mean_predictions.nc` becomes `mean_predictions`, `monthly_levels.nc` becomes
-`levels`, and so on. Targets, restarts and diagnostics are not exported. The groups stay separate because the
-models use different grids (1° Gaussian, 1°, 1.5°, 0.25°, 2.5°×1.25°) and different variable names; the regridded
-copies share a grid, but the variable names are still each model's own.
+| part | values |
+|---|---|
+| `<grid>` | `native` (the model's own grid), `z<level>` (HEALPix zoom), `ll<deg>` (lat-lon, `ll0p25` for 0.25°) |
+| `<timestep>` | ISO 8601 output interval; every model's export is monthly, `P1M` |
+| `<cellmethod>` | `mean` (monthly means), or `point` for variables whose `cell_methods` says `time: point` (md-1.5's monthly states) |
+| `<realm>` | `atm` or `ocean` |
+
+With `--regrid healpix:6` the store holds zooms `z6` down to `z0` side by side, so a reader picks a resolution by
+group name, all models included. Each coarser zoom is the mean of the four nested child cells (NaN-ignoring, so
+coastal ocean cells keep a value when one child is ocean); HEALPix cells have equal area, so global means are the
+same at every zoom.
+
+All output files of a run that fall into one group are merged: `monthly_mean_predictions.nc`, `monthly_levels.nc`,
+`monthly_thetao.nc` and `monthly_precip.nc` of a model end up as variables of one `<model>` group. Targets,
+restarts and diagnostics are not exported. Two runs of the same model cannot go into one store; export them
+separately. Variable names are each model's own (`TMP2m`, `tas`, `t2m`).
 
 In every group:
 
@@ -44,12 +54,12 @@ In every group:
 - `lat` runs south to north, `lon` from 0 to 360.
 - `counts`, `valid_time` and `init_time` are dropped; `sample` (ensemble member) is kept.
 - Arrays are chunked one month and one member (and one level) per chunk, compressed with zstd.
-- Attributes record the run: `aimip:model`, `aimip:family`, `aimip:start_time`, `aimip:steps`, `aimip:members`,
-  `aimip:seed`, `aimip:checkpoint_sha256`, `aimip:aimip_version`, `aimip:source_file`.
+- Attributes record the run: `aimip:model`, `aimip:run`, `aimip:argv`, `aimip:family`, `aimip:start_time`,
+  `aimip:steps`, `aimip:members`, `aimip:seed`, `aimip:checkpoint_sha256`, `aimip:aimip_version`.
 
 ## GeoZarr
 
-`native/` and `latlon_*/` groups follow the GeoZarr conventions ([minispec](https://eopf-explorer.github.io/data-model/geozarr-minispec/)):
+`native_*` and `ll*` groups follow the GeoZarr conventions ([minispec](https://eopf-explorer.github.io/data-model/geozarr-minispec/)):
 they declare the `proj:` and `spatial:` conventions in `zarr_conventions` and set
 
 - `proj:code` = `EPSG:4326`,
@@ -59,13 +69,14 @@ they declare the `proj:` and `spatial:` conventions in `zarr_conventions` and se
 - `spatial:transform` (affine, row 0 is the southernmost row) for regular grids only. The ACE2 / SamudrACE
   family uses Gaussian latitudes, which no affine transform describes; their positions are in the `lat` array.
 
-`healpix_*/` groups are not rasters, so they carry no `spatial:` attributes. Their `cell` coordinate holds the
+`z<level>` groups are not rasters, so they carry no `spatial:` attributes. Their `cell` coordinate holds the
 nested cell ids with the attributes `grid_name = healpix`, `level`, `indexing_scheme = nested`, which
-[xdggs](https://xdggs.readthedocs.io) reads; `lat` and `lon` hold the cell centres.
+[xdggs](https://xdggs.readthedocs.io) reads, and a `crs` variable (`grid_mapping_name = healpix`, `healpix_nside`,
+`healpix_order = nest`) that the data variables name in `grid_mapping`; `lat` and `lon` hold the cell centres.
 
 ```python
 import xarray as xr
-ds = xr.open_zarr("aimip-runs.zarr", group="t-ace2-era5/atmosphere/mean_predictions/healpix_6", consolidated=False)
+ds = xr.open_zarr("aimip-runs.zarr", group="z6_P1M_mean_atm/ace2-era5", consolidated=False)
 ```
 
 ## Regridding
@@ -78,8 +89,9 @@ over land; with `linear`, cells next to the coast that touch land become NaN too
 
 ## Not done yet
 
-- **Multiscales.** Each grid is a single resolution. The layout leaves room for a GeoZarr `multiscales` pyramid
-  (for HEALPix the coarser levels are means over four child cells).
+- **GeoZarr `multiscales` attributes** for the HEALPix pyramid: the zooms are sibling groups named by zoom, which
+  that convention does not describe; GeoZarr has no DGGS convention yet.
+- **Other time steps** (daily, 6-hourly output): `<timestep>` is ready for them, the export reads monthly files only.
 - **Conservative regridding** for fluxes and precipitation.
 - **Common variable names.** Each model keeps its own names (`TMP2m`, `tas`, `t2m`).
 - **Appending** runs to an existing store; today the store is written in one go.

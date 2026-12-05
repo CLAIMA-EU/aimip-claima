@@ -57,7 +57,8 @@ def test_healpix_centres_level0_and_counts() -> None:
 def test_parse_regrid() -> None:
     assert export_zarr.parse_regrid("healpix:6") == ("healpix", 6)
     assert export_zarr.parse_regrid("latlon:0.25") == ("latlon", 0.25)
-    assert export_zarr.regrid_group_name("latlon", 0.25) == "latlon_0p25"
+    assert export_zarr.grid_label("latlon", 0.25) == "ll0p25"
+    assert export_zarr.grid_label("healpix", 6) == "z6"
     for bad in ("healpix:20", "latlon:0.7", "gaussian:1"):
         with pytest.raises(ConfigError):
             export_zarr.parse_regrid(bad)
@@ -76,43 +77,69 @@ def test_geozarr_attrs_regular_and_gaussian() -> None:
     assert "spatial:transform" not in gauss
 
 
-def test_export_writes_one_store_with_native_and_regridded_groups(tmp_path: pathlib.Path) -> None:
+def test_export_layout_grid_timestep_cellmethod_realm_then_model(tmp_path: pathlib.Path) -> None:
     runs = tmp_path / "runs"
     _run(runs, "t-a")
     _run(runs, "t-b", ocean=True, descending=True, nlat=36, nlon=72, calendar="noleap")
     _run(runs, "t-failed", rc=1)
-    out = tmp_path / "all.zarr"
-    res = export_zarr.export_runs([str(runs)], str(out), regrids=["healpix:3", "latlon:10"])
+    pt = runs / "t-a" / "monthly_mean_predictions.nc"  # add a point-in-time variable and a pressure-level file
+    ds = xr.load_dataset(pt, decode_times=False)
+    ds["snap"] = ds["tas"].assign_attrs(cell_methods="time: point")
+    pt.unlink()
+    ds.to_netcdf(pt)
+    lv = ds[["counts", "valid_time"]].assign(ta=ds["tas"].expand_dims(level=[500, 850], axis=2))
+    lv.to_netcdf(runs / "t-a" / "monthly_levels.nc")
 
-    assert [c["group"] for c in res["datasets"]] == ["t-a/atmosphere/mean_predictions", "t-b/ocean/mean_predictions"]
+    out = tmp_path / "all.zarr"
+    res = export_zarr.export_runs([str(runs)], str(out), regrids=["healpix:3", "latlon:10"], min_zoom=1)
+
+    assert sorted({c["group"].split("/")[0] for c in res["datasets"]}) == sorted(
+        f"{g}_P1M_{cm}_{realm}" for g in ("native", "ll10", "z3", "z2", "z1")
+        for cm, realm in (("mean", "atm"), ("point", "atm"), ("mean", "ocean"))
+    )
     assert res["skipped"] == [{"run": "t-failed", "reason": "not finished successfully (rc=1)"}]
     assert json.loads((out / "zarr.json").read_text())["zarr_format"] == 3
     root = zarr.open_group(str(out), mode="r")
-    assert len(root.attrs["aimip:datasets"]) == 2
+    assert root.attrs["aimip:layout"] == "<grid>_<timestep>_<cellmethod>_<realm>/<model>"
+    assert len(root.attrs["aimip:datasets"]) == len(res["datasets"])
 
-    nat = xr.open_zarr(out, group="t-b/ocean/mean_predictions/native", consolidated=False)
-    assert float(nat.lat[0]) < float(nat.lat[-1])  # flipped to ascending
-    assert set(nat.data_vars) == {"tas"}
-    assert str(nat.time.values[0])[:10] == "2000-01-01" and nat.time.dtype == object  # noleap -> cftime, first day
-    assert zarr.open_group(str(out), mode="r")["t-b/ocean/mean_predictions/native"].attrs["aimip:model"] == "b"
+    nat = xr.open_zarr(out, group="native_P1M_mean_atm/a", consolidated=False)
+    assert set(nat.data_vars) == {"tas", "ta"} and nat.sizes["level"] == 2  # two files merged
+    assert set(xr.open_zarr(out, group="native_P1M_point_atm/a", consolidated=False).data_vars) == {"snap"}
+    attrs = root["native_P1M_mean_atm/a"].attrs
+    assert attrs["proj:code"] == "EPSG:4326" and attrs["aimip:model"] == "a" and attrs["aimip:run"] == "t-a"
 
-    hp = xr.open_zarr(out, group="t-a/atmosphere/mean_predictions/healpix_3", consolidated=False)
-    assert hp.tas.dims == ("sample", "time", "cell") and hp.sizes["cell"] == 12 * 4**3
-    assert hp.cell.attrs == {"grid_name": "healpix", "level": 3, "indexing_scheme": "nested",
+    oce = xr.open_zarr(out, group="native_P1M_mean_ocean/b", consolidated=False)
+    assert float(oce.lat[0]) < float(oce.lat[-1])  # flipped to ascending
+    assert str(oce.time.values[0])[:10] == "2000-01-01" and oce.time.dtype == object  # noleap -> cftime, first day
+
+    z3 = xr.open_zarr(out, group="z3_P1M_mean_atm/a", consolidated=False)
+    assert z3.tas.dims == ("sample", "time", "cell") and z3.sizes["cell"] == 12 * 4**3
+    assert z3.cell.attrs == {"grid_name": "healpix", "level": 3, "indexing_scheme": "nested",
                              "long_name": "HEALPix cell id"}
-    # Interior cells keep the uniform 280 K; only the southernmost row was 250 K.
-    assert np.allclose(hp.tas.where(hp.lat > -70).dropna("cell"), 280.0)
+    assert z3.crs.attrs["healpix_nside"] == 8 and z3.tas.attrs["grid_mapping"] == "crs"
+    assert np.allclose(z3.tas.where(z3.lat > -70).dropna("cell"), 280.0)  # only the southernmost row was 250 K
+    z1 = xr.open_zarr(out, group="z1_P1M_mean_atm/a", consolidated=False)
+    assert z1.sizes["cell"] == 48 and not (out / "z0_P1M_mean_atm").exists()
+    np.testing.assert_allclose(z1.tas.values, z3.tas.values.reshape(1, 2, 48, 16).mean(-1), rtol=1e-6)
 
-    ll = xr.open_zarr(out, group="t-a/atmosphere/mean_predictions/latlon_10", consolidated=False)
-    assert ll.sizes == {"sample": 1, "time": 2, "lat": 18, "lon": 36}
-    ll_attrs = zarr.open_group(str(out), mode="r")["t-a/atmosphere/mean_predictions/latlon_10"].attrs
-    assert ll_attrs["spatial:transform"] == [10.0, 0.0, 0.0, 0.0, 10.0, -90.0]
-    a_nat = xr.open_zarr(out, group="t-a/atmosphere/mean_predictions/native", consolidated=False)
-    np.testing.assert_allclose(ll.tas.values, a_nat.tas.values)  # same 10-degree grid: identity
+    ll = xr.open_zarr(out, group="ll10_P1M_mean_atm/a", consolidated=False)
+    np.testing.assert_allclose(ll.tas.values, nat.tas.values)  # same 10-degree grid: identity
+    assert root["ll10_P1M_mean_atm/a"].attrs["spatial:transform"] == [10.0, 0.0, 0.0, 0.0, 10.0, -90.0]
 
     with pytest.raises(ConfigError, match="exists"):
         export_zarr.export_runs([str(runs / "t-a")], str(out))
-    res2 = export_zarr.export_runs([str(runs / "t-a")], str(out), overwrite=True, include_native=False,
+    res2 = export_zarr.export_runs([str(runs / "t-b")], str(out), overwrite=True, include_native=False,
                                    regrids=["healpix:1"])
-    assert res2["datasets"][0]["grids"] == ["healpix_1"]
+    assert [c["group"] for c in res2["datasets"]] == ["z1_P1M_mean_ocean/b", "z0_P1M_mean_ocean/b"]
     assert not (tmp_path / "all.zarr.partial").exists()
+
+
+def test_export_refuses_two_runs_of_one_model(tmp_path: pathlib.Path) -> None:
+    _run(tmp_path / "r", "t-a")
+    second = _run(tmp_path / "r2", "t-a2")
+    m = json.loads((second / "aimip-manifest.json").read_text())
+    m["registry_entry"]["name"] = "a"
+    (second / "aimip-manifest.json").write_text(json.dumps(m))
+    with pytest.raises(ConfigError, match="both a"):
+        export_zarr.export_runs([str(tmp_path / "r"), str(second)], str(tmp_path / "x.zarr"))

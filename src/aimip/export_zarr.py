@@ -2,15 +2,15 @@
 
 Layout of the store::
 
-    <out>.zarr/                                   root group: catalog of every dataset
-      <run>/<component>/<product>/                dataset group (one per output file)
-        native/                                   the run's own grid, GeoZarr proj: + spatial:
-        latlon_<deg>/                             optional regular lat-lon grid, GeoZarr proj: + spatial:
-        healpix_<level>/                          optional HEALPix nested grid (xdggs ``cell_ids`` attributes)
+    <out>.zarr/                                    root group: attribute aimip:datasets catalogs every group
+      <grid>_<timestep>_<cellmethod>_<realm>/      e.g. z6_P1M_mean_atm, native_P1M_point_atm, ll1_P1M_mean_ocean
+        <model>/                                   one model's variables on that grid
 
-``<component>`` is ``atmosphere`` or ``ocean``; ``<product>`` is the file name without ``monthly_`` and ``.nc``
-(``mean_predictions``, ``levels``, ``thetao``, ``precip``). Grids differ between models, so each dataset keeps its
-own coordinates; a regridded child gives every run the same grid.
+``<grid>`` is ``native`` (the model's own grid), ``z<level>`` (HEALPix nested; ``--regrid healpix:<level>`` writes
+every zoom from <level> down to ``--min-zoom``, each coarser zoom the mean of four finer cells) or ``ll<deg>``
+(regular lat-lon, ``ll0p25`` for 0.25 degrees). ``<timestep>`` is the ISO 8601 output interval (``P1M``),
+``<cellmethod>`` is ``mean`` or ``point`` (from each variable's ``cell_methods``), ``<realm>`` is ``atm`` or ``ocean``.
+All output files of a run that belong to one group (monthly means, pressure levels, ocean depths) are merged.
 """
 
 from __future__ import annotations
@@ -68,10 +68,12 @@ def parse_regrid(spec: str) -> tuple[str, float | int]:
     raise ConfigError(f"--regrid {spec!r}: expected healpix:<level> or latlon:<degrees>")
 
 
-def regrid_group_name(kind: str, param: float | int) -> str:
+def grid_label(kind: str, param: float | int | None) -> str:
+    if kind == "native":
+        return "native"
     if kind == "healpix":
-        return f"healpix_{int(param)}"
-    return "latlon_" + f"{float(param):g}".replace(".", "p")
+        return f"z{int(param)}"
+    return "ll" + f"{float(param):g}".replace(".", "p")
 
 
 def _compact_bits(v: np.ndarray) -> np.ndarray:
@@ -276,13 +278,7 @@ def regrid(ds: Any, kind: str, param: float | int, method: str) -> Any:
         tlat, tlon = healpix_centers(level)
         tdims: tuple[str, ...] = ("cell",)
         tshape: tuple[int, ...] = (tlat.size,)
-        coords: dict[str, Any] = {
-            "cell": ("cell", np.arange(tlat.size, dtype=np.int64), {
-                "grid_name": "healpix", "level": level, "indexing_scheme": "nested", "long_name": "HEALPix cell id",
-            }),
-            "lat": ("cell", tlat, {"standard_name": "latitude", "units": "degrees_north"}),
-            "lon": ("cell", tlon, {"standard_name": "longitude", "units": "degrees_east"}),
-        }
+        coords: dict[str, Any] = _healpix_coords(level)
     else:
         deg = float(param)
         glat = np.arange(-90 + deg / 2, 90, deg)
@@ -302,8 +298,44 @@ def regrid(ds: Any, kind: str, param: float | int, method: str) -> Any:
                 out[name] = da
             continue
         vals = _interp_latlon(np.asarray(da.values), lat, lon, tlat, tlon, method)
-        out[name] = (da.dims[:-2] + tdims, vals.reshape(vals.shape[:-1] + tshape), dict(da.attrs))
+        attrs = dict(da.attrs)
+        if kind == "healpix":
+            attrs["grid_mapping"] = "crs"
+        out[name] = (da.dims[:-2] + tdims, vals.reshape(vals.shape[:-1] + tshape), attrs)
     out.attrs["aimip_regrid"] = f"{kind}:{param:g} ({method} from {lat.size}x{lon.size} lat-lon)"
+    return out
+
+
+def _healpix_coords(level: int) -> dict[str, Any]:
+    lat, lon = healpix_centers(level)
+    return {
+        "cell": ("cell", np.arange(lat.size, dtype=np.int64), {
+            "grid_name": "healpix", "level": level, "indexing_scheme": "nested", "long_name": "HEALPix cell id",
+        }),
+        "lat": ("cell", lat, {"standard_name": "latitude", "units": "degrees_north"}),
+        "lon": ("cell", lon, {"standard_name": "longitude", "units": "degrees_east"}),
+        "crs": ((), 0, {"grid_mapping_name": "healpix", "healpix_nside": 1 << level, "healpix_order": "nest"}),
+    }
+
+
+def coarsen_healpix(ds: Any) -> Any:
+    """One zoom coarser: each parent cell is the NaN-ignoring mean of its four nested children."""
+    import warnings
+
+    import xarray as xr
+
+    level = int(ds["cell"].attrs["level"]) - 1
+    keep = {k: v for k, v in ds.coords.items() if "cell" not in v.dims and k != "crs"}
+    out = xr.Dataset(coords={**keep, **_healpix_coords(level)}, attrs=dict(ds.attrs))
+    for name, da in ds.data_vars.items():
+        if "cell" not in da.dims:
+            out[name] = da
+            continue
+        v = np.asarray(da.values)
+        v = v.reshape(v.shape[:-1] + (v.shape[-1] // 4, 4))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            out[name] = (da.dims, np.nanmean(v, axis=-1).astype(da.dtype), dict(da.attrs))
     return out
 
 
@@ -321,12 +353,53 @@ def _chunks(ds: Any) -> dict[str, dict[str, Any]]:
 # -------------------------------------------------------------------------------------------- export
 
 
-def _provenance(manifest: dict[str, Any], src: str) -> dict[str, Any]:
+def _provenance(manifest: dict[str, Any], run: str) -> dict[str, Any]:
     reg = manifest.get("registry_entry") or {}
     keys = ("aimip_version", "start_time", "end_time", "steps", "members", "seed", "checkpoint_sha256", "forcing_set")
     prov = {k: manifest[k] for k in keys if manifest.get(k) is not None}
-    prov.update(model=reg.get("name"), family=reg.get("family") or manifest.get("family"), source_file=src)
+    prov.update(model=reg.get("name"), family=reg.get("family") or manifest.get("family"), run=run, argv=manifest.get("argv"))
     return {f"aimip:{k}": v for k, v in prov.items() if v is not None}
+
+
+def _realm(component: str) -> str:
+    return "ocean" if component == "ocean" else "atm"
+
+
+def _cell_method(da: Any) -> str:
+    return "point" if "time: point" in str(da.attrs.get("cell_methods", "")) else "mean"
+
+
+def _timestep(ds: Any) -> str:
+    """ISO 8601 interval of the output; every export source today is monthly."""
+    return "P1M"
+
+
+def run_datasets(run_dir: str) -> dict[tuple[str, str, str], Any]:
+    """{(realm, timestep, cell_method): normalised dataset} for one run, its output files merged."""
+    import xarray as xr
+
+    parts: dict[tuple[str, str, str], list[Any]] = {}
+    for component, product, path in run_products(run_dir):
+        with xr.open_dataset(path, decode_times=False) as raw:
+            ds = normalize(raw.load())
+        ds.attrs = {k: v for k, v in ds.attrs.items() if not k.startswith(("spatial:", "proj:", "zarr_conventions"))}
+        for cm in ("mean", "point"):
+            names = [n for n, da in ds.data_vars.items() if _cell_method(da) == cm]
+            if names:
+                parts.setdefault((_realm(component), _timestep(ds), cm), []).append((product, ds[names]))
+    out = {}
+    for key, items in parts.items():
+        seen: dict[str, str] = {}
+        for product, ds in items:
+            for n in ds.data_vars:
+                if n in seen:
+                    raise ValidationError(f"{run_dir}: variable {n!r} is in both {seen[n]} and {product}")
+                seen[n] = product
+        try:
+            out[key] = xr.merge([ds for _, ds in items], join="exact", combine_attrs="drop_conflicts")
+        except ValueError as exc:
+            raise ValidationError(f"{run_dir}: output files of {key[0]} do not share a grid and times: {exc}") from exc
+    return out
 
 
 def export_runs(
@@ -336,11 +409,11 @@ def export_runs(
     regrids: Iterable[str] = (),
     method: str = "linear",
     include_native: bool = True,
+    min_zoom: int = 0,
     overwrite: bool = False,
     progress: Any = None,
 ) -> dict[str, Any]:
     """Write every finished run under *targets* into the Zarr v3 store *out*; return a catalog dict."""
-    import xarray as xr
     import zarr
 
     if method not in ("linear", "nearest"):
@@ -348,6 +421,9 @@ def export_runs(
     grids = [parse_regrid(s) for s in regrids]
     if not include_native and not grids:
         raise ConfigError("--no-native needs at least one --regrid")
+    for kind, param in grids:
+        if kind == "healpix" and not 0 <= min_zoom <= int(param):
+            raise ConfigError(f"--min-zoom {min_zoom} must be between 0 and the HEALPix level {param}")
     out = os.path.abspath(out)
     if os.path.exists(out) and not overwrite:
         raise ConfigError(f"{out} exists (use --overwrite)")
@@ -357,49 +433,48 @@ def export_runs(
     shutil.rmtree(tmp, ignore_errors=True)
     catalog: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
-    run_names: set[str] = set()
+    models: dict[str, str] = {}
     for run_dir in runs:
         manifest = _manifest(run_dir) or {}
-        name = os.path.basename(run_dir.rstrip(os.sep))
+        run = os.path.basename(run_dir.rstrip(os.sep))
         if manifest.get("rc") != 0:
-            skipped.append({"run": name, "reason": f"not finished successfully (rc={manifest.get('rc')})"})
+            skipped.append({"run": run, "reason": f"not finished successfully (rc={manifest.get('rc')})"})
             continue
-        if name in run_names:
-            raise ConfigError(f"two runs are both named {name!r}; export them separately")
-        run_names.add(name)
-        products = run_products(run_dir)
-        if not products:
-            skipped.append({"run": name, "reason": "no monthly_*.nc prediction files"})
+        model = (manifest.get("registry_entry") or {}).get("name") or run
+        if model in models:
+            raise ConfigError(f"runs {models[model]} and {run} are both {model}; export them to separate stores")
+        datasets = run_datasets(run_dir)
+        if not datasets:
+            skipped.append({"run": run, "reason": "no monthly_*.nc prediction files"})
             continue
-        for component, product, path in products:
-            group = f"{name}/{component}/{product}"
-            if progress:
-                progress(f"export: {group}")
-            with xr.open_dataset(path, decode_times=False) as raw:
-                ds = normalize(raw.load())
-            prov = _provenance(manifest, os.path.relpath(path, run_dir))
-            written = []
-            levels = ([("native", None, None)] if include_native else []) + [
-                (regrid_group_name(k, p), k, p) for k, p in grids
-            ]
-            for sub, kind, param in levels:
-                part = ds if kind is None else regrid(ds, kind, param, method)
-                if kind != "healpix":
+        models[model] = run
+        prov = _provenance(manifest, run)
+        for (realm, step, cm), ds in sorted(datasets.items()):
+            def write(part: Any, label: str) -> None:
+                group = f"{label}_{step}_{cm}_{realm}/{model}"
+                if progress:
+                    progress(f"export: {group}")
+                part = part.copy()
+                if "cell" not in part.dims:
                     part.attrs.update(geozarr_attrs(part["lat"].values, part["lon"].values))
                 part.attrs.update(prov)
-                part.to_zarr(tmp, group=f"{group}/{sub}", mode="w", zarr_format=3, consolidated=False,
-                             encoding=_chunks(part))
-                written.append(sub)
-            catalog.append({
-                "group": group,
-                "model": prov.get("aimip:model"),
-                "component": component,
-                "product": product,
-                "grids": written,
-                "native_shape": [int(ds["lat"].size), int(ds["lon"].size)],
-                "variables": sorted(ds.data_vars),
-                "time": [str(t)[:10] for t in ds["time"].values] if "time" in ds.coords else [],
-            })
+                part.to_zarr(tmp, group=group, mode="w", zarr_format=3, consolidated=False, encoding=_chunks(part))
+                catalog.append({
+                    "group": group, "model": model, "run": run, "grid": label, "timestep": step,
+                    "cell_method": cm, "realm": realm, "variables": sorted(part.data_vars),
+                    "shape": [int(part.sizes[d]) for d in (("cell",) if "cell" in part.dims else ("lat", "lon"))],
+                    "time": [str(t)[:10] for t in part["time"].values] if "time" in part.coords else [],
+                })
+
+            if include_native:
+                write(ds, "native")
+            for kind, param in grids:
+                part = regrid(ds, kind, param, method)
+                write(part, grid_label(kind, param))
+                if kind == "healpix":
+                    for _ in range(int(param) - min_zoom):
+                        part = coarsen_healpix(part)
+                        write(part, grid_label("healpix", int(part["cell"].attrs["level"])))
     if not catalog:
         shutil.rmtree(tmp, ignore_errors=True)
         raise ValidationError("no finished runs with prediction files to export", allowed=[s["run"] for s in skipped])
@@ -407,13 +482,10 @@ def export_runs(
     root = zarr.open_group(tmp, mode="a", zarr_format=3)
     root.attrs.update({
         "title": "aimip-claima simulation outputs",
-        "aimip:datasets": [{k: c[k] for k in ("group", "model", "component", "product", "grids")} for c in catalog],
+        "aimip:layout": "<grid>_<timestep>_<cellmethod>_<realm>/<model>",
+        "aimip:datasets": [{k: c[k] for k in ("group", "model", "run", "grid", "timestep", "cell_method", "realm")}
+                           for c in catalog],
     })
-    for run in sorted(run_names):
-        if run in root:
-            m = _manifest(next(r for r in runs if os.path.basename(r.rstrip(os.sep)) == run)) or {}
-            root[run].attrs.update({"aimip:model": (m.get("registry_entry") or {}).get("name"),
-                                    "aimip:argv": m.get("argv")})
     if os.path.exists(out):
         shutil.rmtree(out)
     os.replace(tmp, out)

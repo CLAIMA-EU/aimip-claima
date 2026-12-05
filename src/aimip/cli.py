@@ -1194,6 +1194,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         regrids=args.regrid,
         method=args.method,
         include_native=args.native,
+        min_zoom=args.min_zoom,
         overwrite=args.overwrite,
         progress=None if args.json else (lambda msg: print(msg, file=sys.stderr)),
     )
@@ -1201,7 +1202,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         return _emit_json_ok(res)
     print(f"Wrote {res['out']}: {len(res['datasets'])} dataset(s)")
     for c in res["datasets"]:
-        print(f"  {c['group']:<55} {'x'.join(map(str, c['native_shape'])):>9}  {len(c['variables']):>3} vars  {','.join(c['grids'])}")
+        print(f"  {c['group']:<45} {'x'.join(map(str, c['shape'])):>9}  {len(c['variables']):>3} vars")
     for s in res["skipped"]:
         print(f"  skipped {s['run']}: {s['reason']}")
     return 0
@@ -1962,6 +1963,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_export.add_argument(
         "--method", choices=("linear", "nearest"), default="linear", help="Interpolation for --regrid (default linear)."
+    )
+    p_export.add_argument(
+        "--min-zoom", dest="min_zoom", type=int, default=0,
+        help="Coarsest HEALPix zoom written below each healpix:<level> (default 0: the full pyramid).",
     )
     p_export.add_argument("--no-native", dest="native", action="store_false", help="Skip the native-grid copy.")
     p_export.add_argument("--overwrite", action="store_true", help="Replace an existing store.")
