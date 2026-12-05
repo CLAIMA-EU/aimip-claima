@@ -142,6 +142,7 @@ MareNostrum 5 and LUMI-G. Project directories on those machines are group-writab
 | [training.md](docs/training.md) | fine-tuning and training (`aimip train`), LoRA, site profiles, smoke tests |
 | [training-parity.md](docs/training-parity.md) | comparison of `aimip train` against each model's author trainer |
 | [training-partner-test.md](docs/training-partner-test.md) | installing and running `aimip train` on MareNostrum 5 and LUMI-G |
+| [export.md](docs/export.md) | all runs in one Zarr v3 / GeoZarr store, optionally on HEALPix or a common lat-lon grid |
 | [troubleshooting.md](docs/troubleshooting.md) | error messages and what to do |
 | [slurm-and-paths.md](docs/slurm-and-paths.md) | job scripts, wall time, run directories, path rules |
 | [console.md](docs/console.md), [agent.md](docs/agent.md) | approvals, the assistant, the MCP server, the web interface |

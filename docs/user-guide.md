@@ -495,6 +495,7 @@ A monthly file of `ace2-era5` takes about 16 MB per member and month.
 | `aimip submit <name>` | start a prepared run |
 | `aimip watch <name>`, `aimip status <name>`, `aimip logs <name>`, `aimip ls` | follow runs |
 | `aimip summary <name>` | global-mean monthly values of a run |
+| `aimip export <runs> --out <store.zarr>` | runs in one Zarr v3 / GeoZarr store, optionally on HEALPix ([export.md](export.md)) |
 | `aimip cancel <name>` | stop a queued or running job |
 | `aimip ic list -m <model>`, `aimip ic spin …`, `aimip collect …` | initial states: list them, spin new ones up, collect them into one file |
 | `aimip fetch -m <model>`, `aimip setup --models all` | download models in advance |
