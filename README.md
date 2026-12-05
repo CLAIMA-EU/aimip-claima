@@ -156,6 +156,9 @@ MareNostrum 5 and LUMI-G. Project directories on those machines are group-writab
 - **Newest GPUs (Blackwell: B100/B200, RTX 50 series) and ARM GPU nodes:** `camulator` and `spherical-dyffusion` run in
   their own environment pinned to PyTorch 2.4.1 for CUDA 12.1, which has no build for these GPUs or for ARM. Run these
   two models on an A100 or H100 node; all other models use the main environment (PyTorch for CUDA 13).
+- **NVIDIA GB10 (Blackwell, ARM):** 20 of the 22 models ran in native mode (`ace2-era5` matched the reference number);
+  `camulator` and `spherical-dyffusion` do not, for the reason above. Three ACE models need one extra
+  `aimip fetch … --accept-derived`; see [installation.md](docs/installation.md#special-situations).
 - **GPU memory:** the models were run on 80 GB GPUs. On cards with 16–24 GB the ACE and ArchesWeather models are
   expected to fit; the larger models (for example `cbottle-3d`, DLESyM at 0.25° output) may not.
 - **No internet on the machine:** the DLESyM models and `samudra-om4` download starting data whenever a run is
