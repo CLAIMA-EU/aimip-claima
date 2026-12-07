@@ -1,0 +1,156 @@
+{
+  "aimip_version": "1.4.0.dev0",
+  "allocation_bound_device_hours": 1.92,
+  "backend": "fme",
+  "calendar": "proleptic_gregorian",
+  "created_utc": "2026-12-06T02:59:38Z",
+  "data": {
+    "train": {
+      "engine": "netcdf4",
+      "file_pattern": "*.nc",
+      "kind": "user",
+      "listing": {
+        "content_hashed": false,
+        "entries": [
+          [
+            "data.nc",
+            24053848155
+          ]
+        ],
+        "list_sha256": "b232efc8a65aaafccc1ab57b20d8b71b08b4a238bd1a840b425791457a9226b2"
+      },
+      "path": "<RUN_ROOT>/g08-data-ace2-som/train",
+      "subset": null
+    },
+    "valid": {
+      "engine": "netcdf4",
+      "file_pattern": "*.nc",
+      "kind": "user",
+      "listing": {
+        "content_hashed": false,
+        "entries": [
+          [
+            "data.nc",
+            3608141403
+          ]
+        ],
+        "list_sha256": "fc20d145cd873e8f31c71ff3d4b8f1d07df85bbad01ea19bacf104ce12991d8c"
+      },
+      "path": "<RUN_ROOT>/g08-data-ace2-som/valid",
+      "subset": null
+    }
+  },
+  "digest": "73227b11e91008e7cd6ba2c4ff573c5564a70f0086b7e115a7264808dfa6a6df",
+  "estimate": {
+    "basis": "not measured"
+  },
+  "files": {
+    "train-config.yaml": "3e19ab43f2205516bc20384b9451c354ddc4acb87f6dc64c6a896deb096af096",
+    "train.sbatch": "f26c6c9abeeabf958de2aaa14b87cfedc7489f29e4315c32ed8b44eb2828a93f"
+  },
+  "fme_module": "fme.ace.train",
+  "fme_version": "2026.5.1",
+  "image_sha256": "native",
+  "init": {
+    "checkpoint_path": "<PREFIX>/data/models/ace2-som/ace2_som_ckpt.tar",
+    "checkpoint_sha256": "b191174e45ac16d86f3a5ccfa99b8952866ec6482b19e08edbd0f05114f5f9ab",
+    "checkpoint_source": "published",
+    "mode": "checkpoint",
+    "published_checkpoint_sha256": "b191174e45ac16d86f3a5ccfa99b8952866ec6482b19e08edbd0f05114f5f9ab"
+  },
+  "lora": null,
+  "model": "ace2-som",
+  "network": "SphericalFourierNeuralOperatorNet + slab ocean",
+  "registry_inputs": {
+    "data_dir": null,
+    "playground_dir": null,
+    "registry_path": null
+  },
+  "resources": {
+    "account": "<ACCOUNT>",
+    "charged_devices_per_node": 1,
+    "constraint": "",
+    "container": {
+      "extra_binds": [],
+      "gpu_flag": "--nv",
+      "unpack_once_per_node": false
+    },
+    "cpus_per_task": 20,
+    "device_select": "slurm_bind",
+    "exclusive": false,
+    "gpu_model": "H100-64GB",
+    "gpu_request": "gres",
+    "gpus_per_node": 1,
+    "gres": "gpu:1",
+    "hint_nomultithread": true,
+    "image_variant": "cuda-x86_64",
+    "job_name": "g08dlong",
+    "mem": "",
+    "nodes": 1,
+    "partition": "",
+    "qos": "acc_ehpc",
+    "reservation": "",
+    "segments": 1,
+    "signal_grace_seconds": 120,
+    "site": "mn5",
+    "time": "01:55:00",
+    "wrapper": "<PREFIX>/bin/aimip"
+  },
+  "run_dir": "<RUN_ROOT>/g08-ace2-som-long",
+  "schedule": {
+    "amp": false,
+    "batch_size": 2,
+    "batches_per_epoch": null,
+    "checkpoint_every_n_batches": 500,
+    "ema_decay": 0.999,
+    "epochs": 4,
+    "evaluate_before_training": false,
+    "log_train_every_n_batches": 50,
+    "loss": "MSE",
+    "loss_kwargs": {},
+    "loss_weights": {
+      "DLWRFsfc": 2.0,
+      "DSWRFsfc": 2.0,
+      "PRATEsfc": 0.5,
+      "Q2m": 0.5,
+      "TMP850": 5.0,
+      "ULWRFsfc": 5.0,
+      "USWRFsfc": 2.0,
+      "USWRFtoa": 2.0,
+      "air_temperature_0": 0.5,
+      "air_temperature_1": 0.5,
+      "eastward_wind_0": 0.5,
+      "h500": 10.0,
+      "northward_wind_0": 0.5,
+      "specific_total_water_0": 0.5,
+      "specific_total_water_1": 0.25,
+      "specific_total_water_2": 0.5,
+      "tendency_of_total_water_path_due_to_advection": 0.5
+    },
+    "lr": 1e-05,
+    "n_forward_steps": 2,
+    "num_data_workers": 4,
+    "optimizer": "AdamW",
+    "optimizer_kwargs": {
+      "fused": true,
+      "weight_decay": 0.01
+    },
+    "seed": 0,
+    "segment_epochs": 4,
+    "train_evaluation_samples": 1000,
+    "train_time_buffer": 0,
+    "use_gradient_accumulation": false,
+    "valid_stride": null,
+    "validate_using_ema": true,
+    "validation_batch_size": 4
+  },
+  "schema": "aimip-train-plan v1",
+  "site_profile": {
+    "path": "<TRAIN_SITE_JSON>",
+    "sha256": "597a51b35f4afcc239dab8278fa9115e19bf4366eb1622056977958649514868",
+    "verified_on_machine": false
+  },
+  "smoke": false,
+  "smoke_ic": null,
+  "timestep_hours": 6
+}

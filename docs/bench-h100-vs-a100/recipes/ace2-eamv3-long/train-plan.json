@@ -1,0 +1,126 @@
+{
+  "aimip_version": "1.4.0.dev0",
+  "allocation_bound_device_hours": 1.92,
+  "backend": "fme",
+  "calendar": "noleap",
+  "created_utc": "2026-12-06T05:49:35Z",
+  "data": {
+    "train": {
+      "engine": "netcdf4",
+      "file_pattern": "*.nc",
+      "kind": "user",
+      "listing": {
+        "content_hashed": false,
+        "entries": [
+          [
+            "data.nc",
+            20321353663
+          ]
+        ],
+        "list_sha256": "19d0834de22f732f99bdf0c435f5534dea821ae9f08fe201db3013921198033c"
+      },
+      "path": "<RUN_ROOT>/g08-data-ace2-eamv3/train",
+      "subset": null
+    },
+    "valid": {
+      "engine": "netcdf4",
+      "file_pattern": "*.nc",
+      "kind": "user",
+      "listing": {
+        "content_hashed": false,
+        "entries": [
+          [
+            "data.nc",
+            3048254911
+          ]
+        ],
+        "list_sha256": "19fa5b6fff686cd559ab2cbd4f3c7255bc6ad050530ba90220306aa8f32f6068"
+      },
+      "path": "<RUN_ROOT>/g08-data-ace2-eamv3/valid",
+      "subset": null
+    }
+  },
+  "digest": "8720c2203a84dfdbbdf2579cd5f924250f9f632779afef4b42b1d6bdc5be54b9",
+  "estimate": {
+    "basis": "not measured"
+  },
+  "files": {
+    "train-config.yaml": "fd713096770f321f8254d50722546533470087b6042b58f7ab60a62f09152341",
+    "train.sbatch": "eb2e19cfae64d2a773e79ff5786c2fb9aec5ae8c15dd90a46fb2a0e7851ecb25"
+  },
+  "fme_module": "fme.ace.train",
+  "fme_version": "2026.5.1",
+  "image_sha256": "native",
+  "init": {
+    "checkpoint_path": "<PREFIX>/data/models/ace2-eamv3/ace2_EAMv3_ckpt.tar",
+    "checkpoint_sha256": "99c0bc44966394aab2a7bc91241893a115c163b57965af1717c5ac0e9bbf0e06",
+    "checkpoint_source": "published",
+    "mode": "checkpoint",
+    "published_checkpoint_sha256": "99c0bc44966394aab2a7bc91241893a115c163b57965af1717c5ac0e9bbf0e06"
+  },
+  "lora": null,
+  "model": "ace2-eamv3",
+  "network": "SphericalFourierNeuralOperatorNet",
+  "registry_inputs": {
+    "data_dir": null,
+    "playground_dir": null,
+    "registry_path": null
+  },
+  "resources": {
+    "account": "<ACCOUNT>",
+    "charged_devices_per_node": 1,
+    "constraint": "",
+    "container": {
+      "extra_binds": [],
+      "gpu_flag": "--nv",
+      "unpack_once_per_node": false
+    },
+    "cpus_per_task": 20,
+    "device_select": "slurm_bind",
+    "exclusive": false,
+    "gpu_model": "H100-64GB",
+    "gpu_request": "gres",
+    "gpus_per_node": 1,
+    "gres": "gpu:1",
+    "hint_nomultithread": true,
+    "image_variant": "cuda-x86_64",
+    "job_name": "g08dlong",
+    "mem": "",
+    "nodes": 1,
+    "partition": "",
+    "qos": "acc_ehpc",
+    "reservation": "",
+    "segments": 1,
+    "signal_grace_seconds": 120,
+    "site": "mn5",
+    "time": "01:55:00",
+    "wrapper": "<PREFIX>/bin/aimip"
+  },
+  "run_dir": "<RUN_ROOT>/g08-ace2-eamv3-long",
+  "schedule": {
+    "amp": false,
+    "batch_size": 2,
+    "batches_per_epoch": null,
+    "checkpoint_every_n_batches": 500,
+    "epochs": 4,
+    "log_train_every_n_batches": 50,
+    "loss": "MSE",
+    "loss_kwargs": "fme defaults (authors' kwargs not verified)",
+    "lr": 1e-05,
+    "n_forward_steps": 2,
+    "num_data_workers": 4,
+    "optimizer": "AdamW",
+    "seed": 0,
+    "segment_epochs": 4,
+    "train_evaluation_samples": 1000
+  },
+  "schema": "aimip-train-plan v1",
+  "site_profile": {
+    "path": "<TRAIN_SITE_JSON>",
+    "sha256": "597a51b35f4afcc239dab8278fa9115e19bf4366eb1622056977958649514868",
+    "verified_on_machine": false
+  },
+  "smoke": false,
+  "smoke_ic": null,
+  "timestep_hours": 6
+}

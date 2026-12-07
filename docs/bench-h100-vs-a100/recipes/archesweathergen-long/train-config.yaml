@@ -1,0 +1,32 @@
+# aimip-train config for archesweathergen; generated, do not edit: the job checks these bytes against train-plan.json
+config_sha256: b709dfafd82b08f64fcae92e6eae15e9598d463c940b6deff33e5abdbda51ca3
+config_yaml: <PREFIX>/data/models/archesweather/aimip-archesweathergen/config.yaml
+data_root: <PREFIX>/data
+experiment: aimip_archesweathergen
+forcing_file: <PREFIX>/data/inputs/archesweather/ERA5-0.25deg-monthly-mean-forcing-1978-2024_regridded_conservative_2025_11_03.nc
+forcing_stats_file: <PREFIX>/data/models/archesweather/stats/ERA5-0.25deg-monthly-mean-forcing-1978-2013_regridded_conservative_norm_stats.nc
+gen_dir: <PREFIX>/data/models/archesweather/aimip-archesweathergen
+geoarches_code_dir: <PREFIX>/geoarches
+geoarches_is_override: false
+geoarches_tree_files: 88
+geoarches_tree_sha256: 0bac016742260e3213e6ee1d2e03c93c16182e523c317d0acb709493114f8688
+ic_file: <PREFIX>/data/inputs/archesweather/era5_1978_00h_sliced.nc
+init_mode: checkpoint
+kind: gen
+model: archesweathergen
+norm_stats_file: <PREFIX>/data/models/archesweather/stats/daily_averaged_aimip_norm_stats.nc
+recipe_differences:
+- aimip_value: null
+  authors_default: data/outputs/deterministic/aimip-archesweather-m4
+  classification: u
+  key: dataloader.dataset.pred_path
+  reason: Compute 4-seed Mx4 deterministic predictions on the fly under 16-mixed (diffusion.py:185-189;
+    permitted by archesweathergen-aimip.yaml:18) rather than reading precomputed predictions
+    from pred_path (era5pred-aimip.yaml:5).
+residual_stats_file: <PREFIX>/data/models/archesweather/stats/residual_std_aimip_213852624.nc
+seed_dirs:
+- <PREFIX>/data/models/archesweather/aimip-archesweather-m-seed0
+- <PREFIX>/data/models/archesweather/aimip-archesweather-m-seed1
+- <PREFIX>/data/models/archesweather/aimip-archesweather-m-seed2
+- <PREFIX>/data/models/archesweather/aimip-archesweather-m-seed3
+train_model_dir: <PREFIX>/data/models/archesweather/aimip-archesweathergen

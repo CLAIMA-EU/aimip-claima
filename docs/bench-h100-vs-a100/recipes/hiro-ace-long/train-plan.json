@@ -1,0 +1,184 @@
+{
+  "aimip_version": "1.4.0.dev0",
+  "allocation_bound_device_hours": 1.92,
+  "backend": "fme",
+  "calendar": "julian",
+  "created_utc": "2026-12-06T07:08:46Z",
+  "data": {
+    "train": {
+      "engine": "netcdf4",
+      "file_pattern": "*.nc",
+      "kind": "user",
+      "listing": {
+        "content_hashed": false,
+        "entries": [
+          [
+            "data.nc",
+            2068490268
+          ]
+        ],
+        "list_sha256": "5f5add2d6ce912ecbd54e5741d294e51f4cee96b4d3eb5e50a50c08f5ef8a957"
+      },
+      "path": "<RUN_ROOT>/g08-data-ace2s-shield-plus/train",
+      "subset": null
+    },
+    "valid": {
+      "engine": "netcdf4",
+      "file_pattern": "*.nc",
+      "kind": "user",
+      "listing": {
+        "content_hashed": false,
+        "entries": [
+          [
+            "data.nc",
+            886538268
+          ]
+        ],
+        "list_sha256": "0f50345bb40a9735be8b1e4fadccf02046d5dc98e41aae8c6ac139da53c21926"
+      },
+      "path": "<RUN_ROOT>/g08-data-ace2s-shield-plus/valid",
+      "subset": null
+    }
+  },
+  "digest": "c6773271670db142a42b1b2faa48a7b41fb151a390771af8445ed1d9d08321f2",
+  "estimate": {
+    "basis": "not measured"
+  },
+  "files": {
+    "train-config.yaml": "32ffbf280942c383ecfd132fdd5cc529d3dc7472dd1496b81e89f5731a181fe0",
+    "train.sbatch": "2faa8e185cbeccba8a4546c469cdc0cacc7aa965cc32aa1abb0fff8c0d59de23"
+  },
+  "fme_module": "fme.ace.train",
+  "fme_version": "2026.5.1",
+  "image_sha256": "native",
+  "init": {
+    "checkpoint_path": "<PREFIX>/data/models/hiro-ace/ACE2S.ckpt",
+    "checkpoint_sha256": "0b39d182074c02c92d6700088dfe5f6f1ae9488d50eb4a260564121ec2dcbf0e",
+    "checkpoint_source": "published",
+    "mode": "checkpoint",
+    "published_checkpoint_sha256": "0b39d182074c02c92d6700088dfe5f6f1ae9488d50eb4a260564121ec2dcbf0e"
+  },
+  "lora": null,
+  "model": "hiro-ace",
+  "network": "NoiseConditionedSFNO",
+  "registry_inputs": {
+    "data_dir": null,
+    "playground_dir": null,
+    "registry_path": null
+  },
+  "resources": {
+    "account": "<ACCOUNT>",
+    "charged_devices_per_node": 1,
+    "constraint": "",
+    "container": {
+      "extra_binds": [],
+      "gpu_flag": "--nv",
+      "unpack_once_per_node": false
+    },
+    "cpus_per_task": 20,
+    "device_select": "slurm_bind",
+    "exclusive": false,
+    "gpu_model": "H100-64GB",
+    "gpu_request": "gres",
+    "gpus_per_node": 1,
+    "gres": "gpu:1",
+    "hint_nomultithread": true,
+    "image_variant": "cuda-x86_64",
+    "job_name": "g08flong",
+    "mem": "",
+    "nodes": 1,
+    "partition": "",
+    "qos": "acc_ehpc",
+    "reservation": "",
+    "segments": 1,
+    "signal_grace_seconds": 120,
+    "site": "mn5",
+    "time": "01:55:00",
+    "wrapper": "<PREFIX>/bin/aimip"
+  },
+  "run_dir": "<RUN_ROOT>/g08-hiro-ace-long",
+  "schedule": {
+    "amp": false,
+    "batch_size": 1,
+    "batches_per_epoch": null,
+    "checkpoint_every_n_batches": 500,
+    "ema_decay": 0.999,
+    "epochs": 14,
+    "evaluate_before_training": false,
+    "forward_outcomes": [
+      {
+        "probability": 0.6,
+        "steps": 1
+      },
+      {
+        "probability": 0.2,
+        "steps": 2
+      },
+      {
+        "probability": 0.1,
+        "steps": 4
+      },
+      {
+        "probability": 0.05,
+        "steps": 12
+      },
+      {
+        "probability": 0.05,
+        "steps": 20
+      }
+    ],
+    "log_train_every_n_batches": 50,
+    "loss": "EnsembleLoss",
+    "loss_kwargs": {
+      "crps_weight": 0.9,
+      "energy_score_weight": 0.1
+    },
+    "loss_weights": {
+      "DLWRFsfc": 2.0,
+      "DSWRFsfc": 2.0,
+      "PRATEsfc": 0.5,
+      "PRESsfc": 3.0,
+      "Q2m": 0.5,
+      "TMP850": 5.0,
+      "ULWRFsfc": 5.0,
+      "USWRFsfc": 2.0,
+      "USWRFtoa": 2.0,
+      "air_temperature_0": 0.5,
+      "air_temperature_1": 0.5,
+      "eastward_wind_0": 0.5,
+      "h500": 10.0,
+      "northward_wind_0": 0.5,
+      "specific_total_water_0": 0.5,
+      "specific_total_water_1": 0.25,
+      "specific_total_water_2": 0.5,
+      "tendency_of_total_water_path_due_to_advection": 0.5
+    },
+    "lr": 1e-05,
+    "n_ensemble": 2,
+    "n_forward_steps": 20,
+    "num_data_workers": 4,
+    "optimize_last_step_only": true,
+    "optimizer": "AdamW",
+    "optimizer_kwargs": {
+      "fused": true,
+      "weight_decay": 0.01
+    },
+    "seed": 0,
+    "segment_epochs": 14,
+    "train_evaluation_samples": 1000,
+    "train_time_buffer": 1,
+    "use_gradient_accumulation": true,
+    "valid_stride": null,
+    "validate_using_ema": true,
+    "validation_batch_size": 8
+  },
+  "schema": "aimip-train-plan v1",
+  "site_profile": {
+    "path": "<TRAIN_SITE_JSON>",
+    "sha256": "597a51b35f4afcc239dab8278fa9115e19bf4366eb1622056977958649514868",
+    "verified_on_machine": false
+  },
+  "smoke": false,
+  "smoke_ic": null,
+  "timestep_hours": 6
+}

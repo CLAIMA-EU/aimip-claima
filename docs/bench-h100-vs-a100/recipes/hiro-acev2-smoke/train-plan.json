@@ -1,0 +1,144 @@
+{
+  "aimip_version": "1.4.0.dev0",
+  "allocation_bound_device_hours": 1.0,
+  "backend": "fme",
+  "calendar": "julian",
+  "created_utc": "2026-12-06T18:01:06Z",
+  "data": {
+    "train": {
+      "engine": "netcdf4",
+      "file_pattern": "*.nc",
+      "kind": "synthetic",
+      "n_time": 24,
+      "path": "<RUN_ROOT>/g08j-smoke-hiro-acev2/smoke-data/train",
+      "subset": null
+    },
+    "valid": {
+      "engine": "netcdf4",
+      "file_pattern": "*.nc",
+      "kind": "synthetic",
+      "n_time": 12,
+      "path": "<RUN_ROOT>/g08j-smoke-hiro-acev2/smoke-data/valid",
+      "subset": null
+    }
+  },
+  "digest": "1fc279e6842d55f3a5ddd2e6e772718ac1171fa0c99d6813d9fa6f6702d64d96",
+  "estimate": {
+    "basis": "Weighted CRPS + energy-score FP32 smoke on one A100-80GB: 56.8 GB peak; wall time for this configuration is unmeasured here."
+  },
+  "files": {
+    "train-config.yaml": "14481782344d6a04d996762a1280408a0992683816346568a94c036f571a134d",
+    "train.sbatch": "8d304dc74cb497bfe9c2861c2ead917b3fe0c5f4f2e617cf8d7061c1148fe90f"
+  },
+  "fme_module": "fme.ace.train",
+  "fme_version": "2026.10.0",
+  "image_sha256": "native",
+  "init": {
+    "checkpoint_path": "<PREFIX>/data/models/hiro-acev2/ACE2S-X-SHiELD.ckpt",
+    "checkpoint_sha256": "121bcce0d03de915c7964aff6619e11e32fd6d0780fc9ca0b654f88c6535729f",
+    "checkpoint_source": "published",
+    "mode": "checkpoint",
+    "published_checkpoint_sha256": "121bcce0d03de915c7964aff6619e11e32fd6d0780fc9ca0b654f88c6535729f"
+  },
+  "lora": null,
+  "model": "hiro-acev2",
+  "network": "NoiseConditionedSFNO",
+  "registry_inputs": {
+    "data_dir": null,
+    "playground_dir": null,
+    "registry_path": null
+  },
+  "resources": {
+    "account": "<ACCOUNT>",
+    "charged_devices_per_node": 1,
+    "constraint": "",
+    "container": {
+      "extra_binds": [],
+      "gpu_flag": "--nv",
+      "unpack_once_per_node": false
+    },
+    "cpus_per_task": 20,
+    "device_select": "slurm_bind",
+    "exclusive": false,
+    "gpu_model": "H100-64GB",
+    "gpu_request": "gres",
+    "gpus_per_node": 1,
+    "gres": "gpu:1",
+    "hint_nomultithread": true,
+    "image_variant": "cuda-x86_64",
+    "job_name": "g08jsmoke",
+    "mem": "",
+    "nodes": 1,
+    "partition": "",
+    "qos": "acc_ehpc",
+    "reservation": "",
+    "segments": 2,
+    "signal_grace_seconds": 120,
+    "site": "mn5",
+    "time": "00:30:00",
+    "wrapper": "<PREFIX>/bin/aimip"
+  },
+  "run_dir": "<RUN_ROOT>/g08j-smoke-hiro-acev2",
+  "schedule": {
+    "amp": false,
+    "batch_size": 1,
+    "batches_per_epoch": 5,
+    "checkpoint_every_n_batches": 5,
+    "ema_decay": 0.999,
+    "epochs": 2,
+    "evaluate_before_training": true,
+    "log_train_every_n_batches": 1,
+    "loss": "EnsembleLoss",
+    "loss_kwargs": {
+      "crps_weight": 0.9,
+      "energy_score_weight": 0.1
+    },
+    "loss_weights": {
+      "DLWRFsfc": 2.0,
+      "DSWRFsfc": 2.0,
+      "PRATEsfc": 5.0,
+      "PRESsfc": 3.0,
+      "Q2m": 0.5,
+      "TMP850": 5.0,
+      "ULWRFsfc": 5.0,
+      "USWRFsfc": 2.0,
+      "USWRFtoa": 2.0,
+      "air_temperature_0": 0.5,
+      "air_temperature_1": 0.5,
+      "eastward_wind_0": 0.5,
+      "h500": 10.0,
+      "northward_wind_0": 0.5,
+      "specific_total_water_0": 0.5,
+      "specific_total_water_1": 0.25,
+      "specific_total_water_2": 0.5,
+      "tendency_of_total_water_path_due_to_advection": 0.5
+    },
+    "lr": 0.0001,
+    "n_ensemble": 2,
+    "n_forward_steps": 1,
+    "num_data_workers": 0,
+    "optimize_last_step_only": true,
+    "optimizer": "AdamW",
+    "optimizer_kwargs": {
+      "fused": true,
+      "weight_decay": 0.01
+    },
+    "seed": 0,
+    "segment_epochs": 1,
+    "train_evaluation_samples": 1,
+    "train_time_buffer": 0,
+    "use_gradient_accumulation": true,
+    "valid_stride": null,
+    "validate_using_ema": true,
+    "validation_batch_size": 1
+  },
+  "schema": "aimip-train-plan v1",
+  "site_profile": {
+    "path": "<TRAIN_SITE_JSON>",
+    "sha256": "597a51b35f4afcc239dab8278fa9115e19bf4366eb1622056977958649514868",
+    "verified_on_machine": false
+  },
+  "smoke": true,
+  "smoke_ic": "<PREFIX>/data/inputs/hiro-acev2/ic/ic_2014.nc",
+  "timestep_hours": 6
+}

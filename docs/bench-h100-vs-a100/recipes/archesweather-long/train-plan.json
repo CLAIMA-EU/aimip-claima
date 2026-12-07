@@ -1,0 +1,155 @@
+{
+  "aimip_version": "1.4.0.dev0",
+  "allocation_bound_device_hours": 1.92,
+  "backend": "geoarches",
+  "backend_extra": {
+    "config_sha256": "21ab309dd844f03b0d4089b24ad9fbfd5618390b39c2dd35ae442c8af9402862",
+    "config_yaml": "<PREFIX>/data/models/archesweather/aimip-archesweather-m-seed0/config.yaml",
+    "data_root": "<PREFIX>/data",
+    "experiment": "aimip_archesweather",
+    "forcing_file": "<PREFIX>/data/inputs/archesweather/ERA5-0.25deg-monthly-mean-forcing-1978-2024_regridded_conservative_2025_11_03.nc",
+    "forcing_stats_file": "<PREFIX>/data/models/archesweather/stats/ERA5-0.25deg-monthly-mean-forcing-1978-2013_regridded_conservative_norm_stats.nc",
+    "gen_dir": null,
+    "geoarches_code_dir": "<PREFIX>/geoarches",
+    "geoarches_is_override": false,
+    "geoarches_tree_files": 88,
+    "geoarches_tree_sha256": "0bac016742260e3213e6ee1d2e03c93c16182e523c317d0acb709493114f8688",
+    "ic_file": "<PREFIX>/data/inputs/archesweather/era5_1978_00h_sliced.nc",
+    "init_mode": "checkpoint",
+    "kind": "mx4",
+    "model": "archesweather",
+    "norm_stats_file": "<PREFIX>/data/models/archesweather/stats/daily_averaged_aimip_norm_stats.nc",
+    "recipe_differences": [],
+    "residual_stats_file": null,
+    "seed_dirs": [
+      "<PREFIX>/data/models/archesweather/aimip-archesweather-m-seed0",
+      "<PREFIX>/data/models/archesweather/aimip-archesweather-m-seed1",
+      "<PREFIX>/data/models/archesweather/aimip-archesweather-m-seed2",
+      "<PREFIX>/data/models/archesweather/aimip-archesweather-m-seed3"
+    ],
+    "train_model_dir": "<PREFIX>/data/models/archesweather/aimip-archesweather-m-seed0"
+  },
+  "calendar": "proleptic_gregorian",
+  "created_utc": "2026-12-06T02:59:58Z",
+  "data": {
+    "train": {
+      "engine": "netcdf4",
+      "file_pattern": "*.nc",
+      "kind": "user",
+      "listing": {
+        "content_hashed": false,
+        "entries": [
+          [
+            "era5_1990.nc",
+            22069016988
+          ]
+        ],
+        "list_sha256": "5424f607d2952824d21301c0a2b5bdabdd7fba65f871c9bb4d64875d407082b5"
+      },
+      "path": "<RUN_ROOT>/g08-data-aw/split-train",
+      "subset": null
+    },
+    "valid": {
+      "engine": "netcdf4",
+      "file_pattern": "*.nc",
+      "kind": "user",
+      "listing": {
+        "content_hashed": false,
+        "entries": [
+          [
+            "era5_2014.nc",
+            262823964
+          ]
+        ],
+        "list_sha256": "27371b565f934bdc4423e87062852ca03f81c60d9b9fbad8b96b33a7b46b9704"
+      },
+      "path": "<RUN_ROOT>/g08-data-aw/split-valid",
+      "subset": null
+    }
+  },
+  "digest": "aaa952ec162e6d90ac79b118e5ed586c0e146342bba6aceffdcc95d53c845e94",
+  "estimate": {
+    "basis": "not measured"
+  },
+  "files": {
+    "train-config.yaml": "360047dcee71da39747e746b402706bc2bfc369f1066a578bff33ef7494b8975",
+    "train.sbatch": "2b3399e2f2c9496e663b8e05a7e8df07e7cf30abde74aaf0a010953d8fecd5c7"
+  },
+  "fme_module": null,
+  "fme_version": "2026.5.1",
+  "image_sha256": "native",
+  "init": {
+    "checkpoint_path": "<PREFIX>/data/models/archesweather/aimip-archesweather-m-seed0/checkpoint.ckpt",
+    "checkpoint_sha256": "e9e51af0a0b5ec95e3c5b5135b7e3eadda1fb9732c10ea4657c9c8d7d780e73f",
+    "checkpoint_source": "published",
+    "mode": "checkpoint",
+    "published_checkpoint_sha256": "e9e51af0a0b5ec95e3c5b5135b7e3eadda1fb9732c10ea4657c9c8d7d780e73f"
+  },
+  "lora": null,
+  "model": "archesweather",
+  "network": "ArchesWeather-M (3D Swin atmospheric forecast module)",
+  "registry_inputs": {
+    "data_dir": null,
+    "playground_dir": null,
+    "registry_path": null
+  },
+  "resources": {
+    "account": "<ACCOUNT>",
+    "charged_devices_per_node": 1,
+    "constraint": "",
+    "container": {
+      "extra_binds": [],
+      "gpu_flag": "--nv",
+      "unpack_once_per_node": false
+    },
+    "cpus_per_task": 20,
+    "device_select": "slurm_bind",
+    "exclusive": false,
+    "gpu_model": "H100-64GB",
+    "gpu_request": "gres",
+    "gpus_per_node": 1,
+    "gres": "gpu:1",
+    "hint_nomultithread": true,
+    "image_variant": "cuda-x86_64",
+    "job_name": "g08elong",
+    "mem": "",
+    "nodes": 1,
+    "partition": "",
+    "qos": "acc_ehpc",
+    "reservation": "",
+    "segments": 1,
+    "signal_grace_seconds": 120,
+    "site": "mn5",
+    "time": "01:55:00",
+    "wrapper": "<PREFIX>/bin/aimip"
+  },
+  "run_dir": "<RUN_ROOT>/g08-archesweather-long",
+  "schedule": {
+    "amp": false,
+    "batch_size": 1,
+    "batches_per_epoch": 1000,
+    "checkpoint_every_n_batches": 1000,
+    "epochs": 7,
+    "log_train_every_n_batches": 50,
+    "loss": "geoarches.main_hydra (experiment=aimip_archesweather)",
+    "loss_kwargs": "fme defaults (authors' kwargs not verified)",
+    "lr": 1e-05,
+    "n_forward_steps": 2,
+    "num_data_workers": 8,
+    "optimizer": "AdamW + cosine warmup (geoarches ForecastModuleWithCond)",
+    "seed": 0,
+    "segment_epochs": 7,
+    "train_evaluation_samples": 1000
+  },
+  "schema": "aimip-train-plan v1",
+  "site_profile": {
+    "path": "<TRAIN_SITE_JSON>",
+    "sha256": "597a51b35f4afcc239dab8278fa9115e19bf4366eb1622056977958649514868",
+    "verified_on_machine": false
+  },
+  "smoke": false,
+  "smoke_ic": null,
+  "timestep_hours": 24,
+  "trainer_pin": "INRIA/geoarches@4d0c77a1cd48f3cbc0dc1b367a20abec495c2196",
+  "venv": "venv-emu"
+}

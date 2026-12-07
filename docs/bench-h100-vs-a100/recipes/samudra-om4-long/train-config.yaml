@@ -1,0 +1,149 @@
+# aimip-train config for samudra-om4; generated, do not edit: the job checks these bytes against train-plan.json
+boundary_variables:
+- tauuo
+- tauvo
+- hfds
+- hfds_anomalies
+data_root: null
+days_per_step: 5
+depths_m:
+- 2.5
+- 10.0
+- 22.5
+- 40.0
+- 65.0
+- 105.0
+- 165.0
+- 250.0
+- 375.0
+- 550.0
+- 775.0
+- 1050.0
+- 1400.0
+- 1850.0
+- 2400.0
+- 3100.0
+- 4000.0
+- 5000.0
+- 6000.0
+dilations:
+- 1
+- 2
+- 4
+- 8
+grid_yx:
+- 180
+- 360
+history: 2
+input_format: OM4 five-day Julian NetCDF / 2024 train_3D.py Zarr (OM4 + OM4_means
+  + OM4_stds + OM4_wetmask + Grid_New.nc)
+loss: sum of channel-mean MSE across predicted pairs
+max_grad_norm: 1.0
+optimizer: Adam
+output_channels: 154
+precision: fp32
+release_overrides:
+  batch_size: 4
+  epochs: 70
+  hist: 1
+  rand_seed: 15
+  region: global_3D
+  scheduler: true
+  unet.ch_width:
+  - 157
+  - 200
+  - 250
+  - 300
+  - 400
+samudra_code_dir: <PREFIX>/data/train-references/samudra-om4/source
+samudra_config_path: <PREFIX>/data/train-references/samudra-om4/source/configs/exp/train_unet_global_3D_all_hfds_anom_1975.yaml
+samudra_config_sha256: a3f0b8c7afb750c7544d9c63b35b99b6a763dc68c64d98a3797d95ece7746f48
+samudra_data_dir: null
+scheduler: CosineAnnealingWarmRestarts
+state_variables:
+- uo_lev_2_5
+- uo_lev_10_0
+- uo_lev_22_5
+- uo_lev_40_0
+- uo_lev_65_0
+- uo_lev_105_0
+- uo_lev_165_0
+- uo_lev_250_0
+- uo_lev_375_0
+- uo_lev_550_0
+- uo_lev_775_0
+- uo_lev_1050_0
+- uo_lev_1400_0
+- uo_lev_1850_0
+- uo_lev_2400_0
+- uo_lev_3100_0
+- uo_lev_4000_0
+- uo_lev_5000_0
+- uo_lev_6000_0
+- vo_lev_2_5
+- vo_lev_10_0
+- vo_lev_22_5
+- vo_lev_40_0
+- vo_lev_65_0
+- vo_lev_105_0
+- vo_lev_165_0
+- vo_lev_250_0
+- vo_lev_375_0
+- vo_lev_550_0
+- vo_lev_775_0
+- vo_lev_1050_0
+- vo_lev_1400_0
+- vo_lev_1850_0
+- vo_lev_2400_0
+- vo_lev_3100_0
+- vo_lev_4000_0
+- vo_lev_5000_0
+- vo_lev_6000_0
+- thetao_lev_2_5
+- thetao_lev_10_0
+- thetao_lev_22_5
+- thetao_lev_40_0
+- thetao_lev_65_0
+- thetao_lev_105_0
+- thetao_lev_165_0
+- thetao_lev_250_0
+- thetao_lev_375_0
+- thetao_lev_550_0
+- thetao_lev_775_0
+- thetao_lev_1050_0
+- thetao_lev_1400_0
+- thetao_lev_1850_0
+- thetao_lev_2400_0
+- thetao_lev_3100_0
+- thetao_lev_4000_0
+- thetao_lev_5000_0
+- thetao_lev_6000_0
+- so_lev_2_5
+- so_lev_10_0
+- so_lev_22_5
+- so_lev_40_0
+- so_lev_65_0
+- so_lev_105_0
+- so_lev_165_0
+- so_lev_250_0
+- so_lev_375_0
+- so_lev_550_0
+- so_lev_775_0
+- so_lev_1050_0
+- so_lev_1400_0
+- so_lev_1850_0
+- so_lev_2400_0
+- so_lev_3100_0
+- so_lev_4000_0
+- so_lev_5000_0
+- so_lev_6000_0
+- zos
+train_drop_last: true
+trainer_pin: M2LInES/Samudra@85474ae697f42a9902f714bfd0a72cf077a53ff9 (src/train_3D.py:Trainer)
+validation_forward_steps: 2
+widths:
+- 158
+- 200
+- 250
+- 300
+- 400

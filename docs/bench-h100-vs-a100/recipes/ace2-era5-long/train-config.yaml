@@ -1,0 +1,68 @@
+# aimip-train config for ace2-era5; generated, do not edit: the job checks these bytes against train-plan.json
+checkpoint_every_n_batches: 500
+ema:
+  decay: 0.999
+evaluate_before_training: false
+experiment_dir: <RUN_ROOT>/g08-ace2-era5-long/train
+inference: null
+log_train_every_n_batches: 50
+logging:
+  log_to_file: true
+  log_to_screen: true
+  log_to_wandb: false
+max_epochs: 4
+optimization:
+  enable_automatic_mixed_precision: false
+  kwargs:
+    fused: true
+    weight_decay: 0.01
+  lr: 1.0e-05
+  optimizer_type: AdamW
+  use_gradient_accumulation: true
+save_checkpoint: true
+seed: 0
+segment_epochs: 4
+stepper:
+  checkpoint_path: <PREFIX>/data/models/ace2-era5/ace2_era5_ckpt.tar
+stepper_training:
+  loss:
+    kwargs: {}
+    type: MSE
+    weights:
+      DLWRFsfc: 2.0
+      DSWRFsfc: 2.0
+      PRATEsfc: 0.5
+      ULWRFsfc: 5.0
+      USWRFsfc: 2.0
+      USWRFtoa: 2.0
+      air_temperature_0: 0.5
+      air_temperature_1: 0.5
+      eastward_wind_0: 0.5
+      northward_wind_0: 0.5
+      specific_total_water_0: 0.5
+      specific_total_water_1: 0.25
+      specific_total_water_2: 0.5
+      tendency_of_total_water_path_due_to_advection: 0.5
+  n_forward_steps: 2
+  parameter_init:
+    weights_path: <PREFIX>/data/models/ace2-era5/ace2_era5_ckpt.tar
+train_evaluation_samples: 1000
+train_loader:
+  batch_size: 2
+  dataset:
+    data_path: <RUN_ROOT>/g08-data-ace2-era5/train
+    engine: netcdf4
+    file_pattern: '*.nc'
+  num_data_workers: 4
+  prefetch_factor: 4
+validate_using_ema: true
+validation_loader:
+  batch_size: 16
+  dataset:
+    data_path: <RUN_ROOT>/g08-data-ace2-era5/valid
+    engine: netcdf4
+    file_pattern: '*.nc'
+    subset:
+      step: 3
+  num_data_workers: 4
+  prefetch_factor: 4
