@@ -25,20 +25,26 @@ complete, so a store at `<out>` is always whole. An existing store is replaced o
 ## Layout
 
 ```
-aimip-runs.zarr/                                   root: aimip:layout, aimip:datasets (catalog of every group)
-  <grid>_<timestep>_<cellmethod>_<realm>/          e.g. z6_P1M_mean_atm, native_P1M_point_atm, ll1_P1M_mean_ocean
-    <model>/                                       that model's variables (ace2-era5/TMP2m, ...)
+aimip-runs.zarr/
+  P1M_mean/                 monthly means; multiscales attribute listing z6 ... z0
+    z6/<model>/<vars>       HEALPix zoom 6, e.g. P1M_mean/z6/ace2-era5/TMP2m
+    ...
+    z0/<model>/<vars>
+    ll1/<model>/<vars>      --regrid latlon:1
+    native_atm/<model>/     the model's own grid
+    native_ocean/<model>/
+  P1M_point/                variables whose cell_methods says time: point (md-1.5's monthly states)
+    ...
 ```
 
 | part | values |
 |---|---|
-| `<grid>` | `native` (the model's own grid), `z<level>` (HEALPix zoom), `ll<deg>` (lat-lon, `ll0p25` for 0.25°) |
-| `<timestep>` | ISO 8601 output interval; every model's export is monthly, `P1M` |
-| `<cellmethod>` | `mean` (monthly means), or `point` for variables whose `cell_methods` says `time: point` (md-1.5's monthly states) |
-| `<realm>` | `atm` or `ocean` |
+| `<timestep>_<cellmethod>` | ISO 8601 output interval (every export is monthly today, `P1M`) and `mean` or `point` |
+| grid | `z<level>` (HEALPix zoom), `ll<deg>` (lat-lon, `ll0p25` for 0.25°), `native_atm` / `native_ocean` |
+| `<model>` | the registry name (`ace2-era5`, `samudra-om4`) |
 
-With `--regrid healpix:6` the store holds zooms `z6` down to `z0` side by side, so a reader picks a resolution by
-group name, all models included. Each coarser zoom is the mean of the four nested child cells (NaN-ignoring, so
+On HEALPix and lat-lon grids a model's atmosphere and ocean variables sit in one group; on the native grid they stay
+apart because the grids can differ. Each coarser zoom is the mean of the four nested child cells (NaN-ignoring, so
 coastal ocean cells keep a value when one child is ocean); HEALPix cells have equal area, so global means are the
 same at every zoom.
 
@@ -47,15 +53,28 @@ All output files of a run that fall into one group are merged: `monthly_mean_pre
 restarts and diagnostics are not exported. Two runs of the same model cannot go into one store; export them
 separately. Variable names are each model's own (`TMP2m`, `tas`, `t2m`).
 
-In every group:
+Arrays follow the layout hiopy writes for ICON's HEALPix output:
 
-- `time` is the first day of each month, in the model's calendar (`noleap` runs keep cftime dates; the ACE2 models
-  and md-1.5 label months by their middle in their own files).
-- `lat` runs south to north, `lon` from 0 to 360.
-- `counts`, `valid_time` and `init_time` are dropped; `sample` (ensemble member) is kept.
-- Arrays are chunked one month and one member (and one level) per chunk, compressed with zstd.
-- Attributes record the run: `aimip:model`, `aimip:run`, `aimip:argv`, `aimip:family`, `aimip:start_time`,
+- dimensions `(time, [pressure | depth], cell)` or `(time, …, lat, lon)`; `sample` (ensemble member) only for runs
+  with more than one member;
+- `time` in seconds since 1950-01-01, the first day of each month, in the model's calendar, with `iso8601_dt`;
+- pressure levels as `pressure` in Pa, surface first; `lat` south to north, `lon` from 0 to 360;
+- `counts`, `valid_time` and `init_time` are dropped;
+- float32, one chunk (and shard) per month and member, blosc zstd, NaN as fill value, `cell_methods = time: <cm>`;
+- consolidated metadata at the root and in each `<timestep>_<cellmethod>` group;
+- group attributes record the run: `aimip:model`, `aimip:run`, `aimip:argv`, `aimip:family`, `aimip:start_time`,
   `aimip:steps`, `aimip:members`, `aimip:seed`, `aimip:checkpoint_sha256`, `aimip:aimip_version`.
+
+```python
+import xarray as xr
+ds = xr.open_zarr("aimip-runs.zarr", group="P1M_mean/z6/ace2-era5")
+```
+
+## Viewing in gridlook
+
+[gridlook](https://github.com/d70-t/gridlook) reads one `multiscales` pyramid per URL. Open a subtree,
+`…/aimip-runs.zarr/P1M_mean`, to get the HEALPix zooms as levels and every model's variables. Opened at the store
+root, gridlook lists every subtree but offers levels only for the first.
 
 ## GeoZarr
 
@@ -69,15 +88,13 @@ they declare the `proj:` and `spatial:` conventions in `zarr_conventions` and se
 - `spatial:transform` (affine, row 0 is the southernmost row) for regular grids only. The ACE2 / SamudrACE
   family uses Gaussian latitudes, which no affine transform describes; their positions are in the `lat` array.
 
-`z<level>` groups are not rasters, so they carry no `spatial:` attributes. Their `cell` coordinate holds the
-nested cell ids with the attributes `grid_name = healpix`, `level`, `indexing_scheme = nested`, which
-[xdggs](https://xdggs.readthedocs.io) reads, and a `crs` variable (`grid_mapping_name = healpix`, `healpix_nside`,
-`healpix_order = nest`) that the data variables name in `grid_mapping`; `lat` and `lon` hold the cell centres.
-
-```python
-import xarray as xr
-ds = xr.open_zarr("aimip-runs.zarr", group="z6_P1M_mean_atm/ace2-era5", consolidated=False)
-```
+With a HEALPix regrid each `<timestep>_<cellmethod>` group declares the
+[`multiscales`](https://github.com/zarr-conventions/multiscales) convention: `z<level>` is the first asset and each
+coarser zoom is `derived_from` the next finer one with scale 4 and `resampling_method = mean`. Each `z<level>` group
+carries `dggs = {name: healpix, refinement_level, indexing_scheme: nested}`. HEALPix groups are not rasters, so they
+have no `spatial:` attributes: `cell` holds the nested cell ids (`standard_name = healpix_index`), and a `crs`
+variable (`grid_mapping_name = healpix`, `refinement_level`, `indexing_scheme = nested`) is named by every data
+variable in `grid_mapping`.
 
 ## Regridding
 
@@ -89,9 +106,9 @@ over land; with `linear`, cells next to the coast that touch land become NaN too
 
 ## Not done yet
 
-- **GeoZarr `multiscales` attributes** for the HEALPix pyramid: the zooms are sibling groups named by zoom, which
-  that convention does not describe; GeoZarr has no DGGS convention yet.
-- **Other time steps** (daily, 6-hourly output): `<timestep>` is ready for them, the export reads monthly files only.
+- **A GeoZarr DGGS convention** for HEALPix; the `dggs` and `crs` attributes follow xdggs and hiopy until one exists.
+- **Other time steps** (daily, 6-hourly `--output` files): each would become its own `<timestep>_<cellmethod>`
+  subtree; the export reads monthly files only.
 - **Conservative regridding** for fluxes and precipitation.
 - **Common variable names.** Each model keeps its own names (`TMP2m`, `tas`, `t2m`).
 - **Appending** runs to an existing store; today the store is written in one go.

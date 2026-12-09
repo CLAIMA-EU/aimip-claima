@@ -77,7 +77,7 @@ def test_geozarr_attrs_regular_and_gaussian() -> None:
     assert "spatial:transform" not in gauss
 
 
-def test_export_layout_grid_timestep_cellmethod_realm_then_model(tmp_path: pathlib.Path) -> None:
+def test_export_layout_timestep_cellmethod_then_grid_then_model(tmp_path: pathlib.Path) -> None:
     runs = tmp_path / "runs"
     _run(runs, "t-a")
     _run(runs, "t-b", ocean=True, descending=True, nlat=36, nlon=72, calendar="noleap")
@@ -93,45 +93,54 @@ def test_export_layout_grid_timestep_cellmethod_realm_then_model(tmp_path: pathl
     out = tmp_path / "all.zarr"
     res = export_zarr.export_runs([str(runs)], str(out), regrids=["healpix:3", "latlon:10"], min_zoom=1)
 
-    assert sorted({c["group"].split("/")[0] for c in res["datasets"]}) == sorted(
-        f"{g}_P1M_{cm}_{realm}" for g in ("native", "ll10", "z3", "z2", "z1")
-        for cm, realm in (("mean", "atm"), ("point", "atm"), ("mean", "ocean"))
-    )
+    assert res["groups"] == ["P1M_mean", "P1M_point"]
+    assert {c["group"] for c in res["datasets"]} == {
+        *(f"P1M_mean/{g}/{m}" for g in ("z3", "z2", "z1", "ll10") for m in ("a", "b")),
+        "P1M_mean/native_atm/a", "P1M_mean/native_ocean/b",
+        *(f"P1M_point/{g}/a" for g in ("z3", "z2", "z1", "ll10", "native_atm")),
+    }
     assert res["skipped"] == [{"run": "t-failed", "reason": "not finished successfully (rc=1)"}]
-    assert json.loads((out / "zarr.json").read_text())["zarr_format"] == 3
+    root_meta = json.loads((out / "zarr.json").read_text())
+    assert root_meta["zarr_format"] == 3 and "consolidated_metadata" in root_meta
+    assert "consolidated_metadata" in json.loads((out / "P1M_mean" / "zarr.json").read_text())
     root = zarr.open_group(str(out), mode="r")
-    assert root.attrs["aimip:layout"] == "<grid>_<timestep>_<cellmethod>_<realm>/<model>"
-    assert len(root.attrs["aimip:datasets"]) == len(res["datasets"])
+    ms = root["P1M_mean"].attrs["multiscales"]["layout"]
+    assert [m["asset"] for m in ms] == ["z3", "z2", "z1"] and ms[1]["derived_from"] == "z3"
+    assert root["P1M_mean/z2"].attrs["dggs"] == {"name": "healpix", "refinement_level": 2, "indexing_scheme": "nested"}
 
-    nat = xr.open_zarr(out, group="native_P1M_mean_atm/a", consolidated=False)
-    assert set(nat.data_vars) == {"tas", "ta"} and nat.sizes["level"] == 2  # two files merged
-    assert set(xr.open_zarr(out, group="native_P1M_point_atm/a", consolidated=False).data_vars) == {"snap"}
-    attrs = root["native_P1M_mean_atm/a"].attrs
+    nat = xr.open_zarr(out, group="P1M_mean/native_atm/a")
+    assert set(nat.data_vars) == {"tas", "ta"}  # two files merged; single member: no sample dimension
+    assert nat.ta.dims == ("time", "pressure", "lat", "lon") and list(nat.pressure.values) == [85000, 50000]
+    assert set(xr.open_zarr(out, group="P1M_point/native_atm/a").data_vars) == {"snap"}
+    assert root["P1M_point/native_atm/a/snap"].attrs["cell_methods"] == "time: point"
+    attrs = root["P1M_mean/native_atm/a"].attrs
     assert attrs["proj:code"] == "EPSG:4326" and attrs["aimip:model"] == "a" and attrs["aimip:run"] == "t-a"
 
-    oce = xr.open_zarr(out, group="native_P1M_mean_ocean/b", consolidated=False)
+    oce = xr.open_zarr(out, group="P1M_mean/native_ocean/b")
     assert float(oce.lat[0]) < float(oce.lat[-1])  # flipped to ascending
-    assert str(oce.time.values[0])[:10] == "2000-01-01" and oce.time.dtype == object  # noleap -> cftime, first day
+    assert str(oce.time.values[0])[:10] == "2000-01-01" and oce.time.attrs.get("calendar", "noleap") == "noleap"
 
-    z3 = xr.open_zarr(out, group="z3_P1M_mean_atm/a", consolidated=False)
-    assert z3.tas.dims == ("sample", "time", "cell") and z3.sizes["cell"] == 12 * 4**3
-    assert z3.cell.attrs == {"grid_name": "healpix", "level": 3, "indexing_scheme": "nested",
-                             "long_name": "HEALPix cell id"}
-    assert z3.crs.attrs["healpix_nside"] == 8 and z3.tas.attrs["grid_mapping"] == "crs"
-    assert np.allclose(z3.tas.where(z3.lat > -70).dropna("cell"), 280.0)  # only the southernmost row was 250 K
-    z1 = xr.open_zarr(out, group="z1_P1M_mean_atm/a", consolidated=False)
-    assert z1.sizes["cell"] == 48 and not (out / "z0_P1M_mean_atm").exists()
-    np.testing.assert_allclose(z1.tas.values, z3.tas.values.reshape(1, 2, 48, 16).mean(-1), rtol=1e-6)
+    z3 = xr.open_zarr(out, group="P1M_mean/z3/a")
+    assert z3.tas.dims == ("time", "cell") and z3.sizes["cell"] == 12 * 4**3
+    assert z3.cell.attrs["standard_name"] == "healpix_index"
+    assert z3.crs.attrs["refinement_level"] == 3 and z3.crs.attrs["indexing_scheme"] == "nested"
+    assert z3.tas.attrs["grid_mapping"] == "crs"
+    lat, _ = export_zarr.healpix_centers(3)
+    assert np.allclose(z3.tas.values[:, lat > -70], 280.0)  # only the southernmost row was 250 K
+    z1 = xr.open_zarr(out, group="P1M_mean/z1/a")
+    assert z1.sizes["cell"] == 48 and "z0" not in root["P1M_mean"]
+    np.testing.assert_allclose(z1.tas.values, z3.tas.values.reshape(2, 48, 16).mean(-1), rtol=1e-6)
+    assert set(xr.open_zarr(out, group="P1M_mean/z3/b").data_vars) == {"tas"}
 
-    ll = xr.open_zarr(out, group="ll10_P1M_mean_atm/a", consolidated=False)
+    ll = xr.open_zarr(out, group="P1M_mean/ll10/a")
     np.testing.assert_allclose(ll.tas.values, nat.tas.values)  # same 10-degree grid: identity
-    assert root["ll10_P1M_mean_atm/a"].attrs["spatial:transform"] == [10.0, 0.0, 0.0, 0.0, 10.0, -90.0]
+    assert root["P1M_mean/ll10/a"].attrs["spatial:transform"] == [10.0, 0.0, 0.0, 0.0, 10.0, -90.0]
 
     with pytest.raises(ConfigError, match="exists"):
         export_zarr.export_runs([str(runs / "t-a")], str(out))
     res2 = export_zarr.export_runs([str(runs / "t-b")], str(out), overwrite=True, include_native=False,
                                    regrids=["healpix:1"])
-    assert [c["group"] for c in res2["datasets"]] == ["z1_P1M_mean_ocean/b", "z0_P1M_mean_ocean/b"]
+    assert [c["group"] for c in res2["datasets"]] == ["P1M_mean/z1/b", "P1M_mean/z0/b"]
     assert not (tmp_path / "all.zarr.partial").exists()
 
 

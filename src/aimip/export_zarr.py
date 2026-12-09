@@ -1,16 +1,24 @@
 """Export finished runs into one Zarr v3 store with GeoZarr metadata, optionally regridded to HEALPix or lat-lon.
 
-Layout of the store::
+Layout: one subtree per output interval and cell method, the grid below it, then one group per model::
 
-    <out>.zarr/                                    root group: attribute aimip:datasets catalogs every group
-      <grid>_<timestep>_<cellmethod>_<realm>/      e.g. z6_P1M_mean_atm, native_P1M_point_atm, ll1_P1M_mean_ocean
-        <model>/                                   one model's variables on that grid
+    <out>.zarr/
+      P1M_mean/                 multiscales: z6 ... z0 (with --regrid healpix:<level>)
+        z6/<model>/<vars>       HEALPix zoom 6 (nested), down to --min-zoom
+        ...
+        ll1/<model>/<vars>      --regrid latlon:<degrees>
+        native_atm/<model>/     the model's own grid; atmosphere and ocean grids can differ there
+        native_ocean/<model>/
+      P1M_point/                variables with ``cell_methods: time: point``
+        ...
 
-``<grid>`` is ``native`` (the model's own grid), ``z<level>`` (HEALPix nested; ``--regrid healpix:<level>`` writes
-every zoom from <level> down to ``--min-zoom``, each coarser zoom the mean of four finer cells) or ``ll<deg>``
-(regular lat-lon, ``ll0p25`` for 0.25 degrees). ``<timestep>`` is the ISO 8601 output interval (``P1M``),
-``<cellmethod>`` is ``mean`` or ``point`` (from each variable's ``cell_methods``), ``<realm>`` is ``atm`` or ``ocean``.
-All output files of a run that belong to one group (monthly means, pressure levels, ocean depths) are merged.
+Subtree names are ``<timestep>_<cellmethod>``: ISO 8601 output interval (``P1M``) and ``mean`` or ``point`` (from
+each variable's ``cell_methods``). With a HEALPix regrid each subtree carries a ``multiscales`` attribute listing its
+zooms, so viewers such as gridlook offer them as levels when opened at ``<out>.zarr/<timestep>_<cellmethod>``. On
+HEALPix and lat-lon grids a model's atmosphere and ocean variables share a group. Arrays have dimensions
+``(time, [pressure | depth], cell)`` (or ``lat, lon``), ``sample`` only for runs with more than one member, a ``crs``
+variable of shape ``[1]``, ``time`` in seconds since 1950-01-01, sharded blosc chunks (the layout hiopy writes for
+ICON), and the store has consolidated metadata at its root and at each subtree.
 """
 
 from __future__ import annotations
@@ -339,18 +347,94 @@ def coarsen_healpix(ds: Any) -> Any:
     return out
 
 
-def _chunks(ds: Any) -> dict[str, dict[str, Any]]:
-    enc = {}
-    for name, da in ds.data_vars.items():
-        chunks = tuple(
-            1 if d in ("sample", "time", "level", "depth") else min(s, 262144 if d == "cell" else s)
-            for d, s in zip(da.dims, da.shape)
-        )
-        enc[name] = {"chunks": chunks}
-    return enc
+_SECONDS_EPOCH = "seconds since 1950-01-01T00:00:00.000000"
 
 
-# -------------------------------------------------------------------------------------------- export
+def _hiopy_form(ds: Any) -> Any:
+    """Drop a single-member ``sample``; pressure levels become ``pressure`` in Pa, surface first."""
+    if "sample" in ds.dims and ds.sizes["sample"] == 1:
+        ds = ds.isel(sample=0, drop=True)
+    if "level" in ds.dims:
+        units = str(ds["level"].attrs.get("units", "hPa")).lower()
+        factor = 100.0 if units in ("hpa", "mbar", "mb") else 1.0
+        ds = ds.sortby("level", ascending=False)
+        pa = np.round(ds["level"].values.astype(np.float64) * factor).astype(np.int64)
+        ds = ds.rename(level="pressure").assign_coords(pressure=("pressure", pa))
+    return ds
+
+
+def _time_seconds(t: Any) -> tuple[np.ndarray, str]:
+    """Seconds since 1950-01-01 and the calendar of a decoded time coordinate."""
+    if np.issubdtype(t.dtype, np.datetime64):
+        secs = (t.values.astype("datetime64[s]") - np.datetime64("1950-01-01", "s")).astype(np.int64)
+        return secs, "proleptic_gregorian"
+    import cftime
+
+    cal = t.values.flat[0].calendar
+    return np.asarray(cftime.date2num(list(t.values), "seconds since 1950-01-01 00:00:00", calendar=cal), dtype=np.int64), cal
+
+
+def _json_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
+    keep = ("units", "long_name", "standard_name", "comment", "description")
+    return {k: (v.item() if hasattr(v, "item") else v) for k, v in attrs.items() if k in keep}
+
+
+def write_group(root: Any, name: str, ds: Any, *, cell_method: str, timestep: str, attrs: dict[str, Any]) -> None:
+    """Write *ds* as group *name* of the open Zarr v3 group *root* in hiopy's array layout."""
+    from zarr.codecs import BloscCodec, ZstdCodec
+
+    zstd = ZstdCodec(level=0, checksum=False)
+    blosc = BloscCodec(typesize=4, cname="zstd", clevel=6, shuffle="shuffle")
+    healpix = "cell" in ds.dims
+    gattrs = {**attrs, "Conventions": "CF-1.13"}
+    if not healpix:
+        gattrs.update(geozarr_attrs(ds["lat"].values, ds["lon"].values))
+    g = root.create_group(name, attributes=gattrs)
+
+    def coord(cname: str, values: np.ndarray, cattrs: dict[str, Any]) -> None:
+        values = np.asarray(values)
+        a = g.create_array(cname, shape=values.shape, dtype=values.dtype, chunks=values.shape, compressors=zstd,
+                           fill_value=0, dimension_names=[cname],
+                           attributes={"_ARRAY_DIMENSIONS": [cname], **cattrs})
+        a[...] = values
+
+    if healpix:
+        level = int(ds["cell"].attrs["level"])
+        coord("cell", np.arange(ds.sizes["cell"], dtype=np.int64), {"standard_name": "healpix_index"})
+        crs_attrs = {"grid_mapping_name": "healpix", "refinement_level": level, "indexing_scheme": "nested"}
+    else:
+        coord("lat", ds["lat"].values.astype(np.float64),
+              {"standard_name": "latitude", "units": "degrees_north", "axis": "Y"})
+        coord("lon", ds["lon"].values.astype(np.float64),
+              {"standard_name": "longitude", "units": "degrees_east", "axis": "X"})
+        crs_attrs = {"grid_mapping_name": "latitude_longitude"}
+    crs = g.create_array("crs", shape=(1,), dtype="float32", chunks=(1,), compressors=zstd, fill_value=0.0,
+                         dimension_names=["crs"], attributes={"_ARRAY_DIMENSIONS": ["crs"], **crs_attrs})
+    crs[...] = np.zeros(1, dtype=np.float32)
+    if "time" in ds.coords:
+        secs, cal = _time_seconds(ds["time"])
+        coord("time", secs, {"standard_name": "time", "axis": "T", "calendar": cal, "units": _SECONDS_EPOCH,
+                             "iso8601_dt": timestep})
+    if "pressure" in ds.dims:
+        coord("pressure", ds["pressure"].values, {"standard_name": "air_pressure", "units": "Pa", "axis": "Z",
+                                                  "positive": "up"})
+    if "depth" in ds.dims:
+        coord("depth", ds["depth"].values.astype(np.float64),
+              {"standard_name": "depth", "units": str(ds["depth"].attrs.get("units", "m")), "axis": "Z",
+               "positive": "down"})
+    if "sample" in ds.dims:
+        coord("sample", np.arange(ds.sizes["sample"], dtype=np.int64), {"long_name": "ensemble member"})
+
+    for vname, da in ds.data_vars.items():
+        dims = list(da.dims)
+        chunk = tuple(1 if d in ("sample", "time") else (min(n, 196608) if d == "cell" else n)
+                      for d, n in zip(dims, da.shape))
+        a = g.create_array(vname, shape=da.shape, dtype="float32", chunks=chunk, shards=chunk, compressors=blosc,
+                           fill_value=np.nan, dimension_names=dims,
+                           attributes={"_ARRAY_DIMENSIONS": dims, "grid_mapping": "crs",
+                                       "cell_methods": f"time: {cell_method}", "_FillValue": "AAAAAAAA+H8=",
+                                       **_json_attrs(da.attrs)})
+        a[...] = np.asarray(da.values, dtype=np.float32)
 
 
 def _provenance(manifest: dict[str, Any], run: str) -> dict[str, Any]:
@@ -402,6 +486,39 @@ def run_datasets(run_dir: str) -> dict[tuple[str, str, str], Any]:
     return out
 
 
+def _merge_realms(parts: dict[str, Any], what: str) -> Any:
+    """Atmosphere and ocean of one model on a shared grid, as one dataset."""
+    import xarray as xr
+
+    seen: dict[str, str] = {}
+    for realm, ds in parts.items():
+        for n in ds.data_vars:
+            if n in seen:
+                raise ValidationError(f"{what}: variable {n!r} is in both {seen[n]} and {realm}")
+            seen[n] = realm
+    try:
+        return xr.merge(list(parts.values()), join="exact", combine_attrs="drop_conflicts")
+    except ValueError as exc:
+        raise ValidationError(f"{what}: atmosphere and ocean do not share times: {exc}") from exc
+
+
+MULTISCALES_CONVENTION = {
+    "uuid": "d35379db-88df-4056-af3a-620245f8e347",
+    "schema_url": "https://raw.githubusercontent.com/zarr-conventions/multiscales/refs/tags/v1/schema.json",
+    "spec_url": "https://github.com/zarr-conventions/multiscales/blob/v1/README.md",
+    "name": "multiscales",
+    "description": "Multiscale layout of zarr datasets",
+}
+
+
+def multiscales_attrs(top: int, bottom: int) -> dict[str, Any]:
+    """``multiscales`` attributes for HEALPix zoom groups ``z<top>`` ... ``z<bottom>``, each the mean of its children."""
+    layout: list[dict[str, Any]] = [{"asset": f"z{top}"}]
+    layout += [{"asset": f"z{z}", "derived_from": f"z{z + 1}", "transform": {"scale": [4.0], "translation": [0.0]},
+                "resampling_method": "mean"} for z in range(top - 1, bottom - 1, -1)]
+    return {"zarr_conventions": [MULTISCALES_CONVENTION], "multiscales": {"layout": layout}}
+
+
 def export_runs(
     targets: Sequence[str],
     out: str,
@@ -413,7 +530,7 @@ def export_runs(
     overwrite: bool = False,
     progress: Any = None,
 ) -> dict[str, Any]:
-    """Write every finished run under *targets* into the Zarr v3 store *out*; return a catalog dict."""
+    """Write every finished run under *targets* into the Zarr v3 store *out*."""
     import zarr
 
     if method not in ("linear", "nearest"):
@@ -424,14 +541,14 @@ def export_runs(
     for kind, param in grids:
         if kind == "healpix" and not 0 <= min_zoom <= int(param):
             raise ConfigError(f"--min-zoom {min_zoom} must be between 0 and the HEALPix level {param}")
+    if sum(k == "healpix" for k, _ in grids) > 1:
+        raise ConfigError("give one --regrid healpix:<level>; the coarser zooms are written with it")
     out = os.path.abspath(out)
     if os.path.exists(out) and not overwrite:
         raise ConfigError(f"{out} exists (use --overwrite)")
     runs = find_runs(targets)
 
-    tmp = out + ".partial"
-    shutil.rmtree(tmp, ignore_errors=True)
-    catalog: list[dict[str, Any]] = []
+    plans: list[tuple[str, str, str, dict[str, Any]]] = []
     skipped: list[dict[str, str]] = []
     models: dict[str, str] = {}
     for run_dir in runs:
@@ -443,50 +560,74 @@ def export_runs(
         model = (manifest.get("registry_entry") or {}).get("name") or run
         if model in models:
             raise ConfigError(f"runs {models[model]} and {run} are both {model}; export them to separate stores")
-        datasets = run_datasets(run_dir)
-        if not datasets:
+        if not run_products(run_dir):
             skipped.append({"run": run, "reason": "no monthly_*.nc prediction files"})
             continue
         models[model] = run
-        prov = _provenance(manifest, run)
-        for (realm, step, cm), ds in sorted(datasets.items()):
-            def write(part: Any, label: str) -> None:
-                group = f"{label}_{step}_{cm}_{realm}/{model}"
-                if progress:
-                    progress(f"export: {group}")
-                part = part.copy()
-                if "cell" not in part.dims:
-                    part.attrs.update(geozarr_attrs(part["lat"].values, part["lon"].values))
-                part.attrs.update(prov)
-                part.to_zarr(tmp, group=group, mode="w", zarr_format=3, consolidated=False, encoding=_chunks(part))
-                catalog.append({
-                    "group": group, "model": model, "run": run, "grid": label, "timestep": step,
-                    "cell_method": cm, "realm": realm, "variables": sorted(part.data_vars),
-                    "shape": [int(part.sizes[d]) for d in (("cell",) if "cell" in part.dims else ("lat", "lon"))],
-                    "time": [str(t)[:10] for t in part["time"].values] if "time" in part.coords else [],
-                })
+        plans.append((model, run, run_dir, _provenance(manifest, run)))
+    if not plans:
+        raise ValidationError("no finished runs with prediction files to export", allowed=[s["run"] for s in skipped])
 
-            if include_native:
-                write(ds, "native")
-            for kind, param in grids:
-                part = regrid(ds, kind, param, method)
-                write(part, grid_label(kind, param))
+    partial = out + ".partial"
+    shutil.rmtree(partial, ignore_errors=True)
+    root = zarr.open_group(partial, mode="w", zarr_format=3,
+                           attributes={"title": "aimip-claima runs", "Conventions": "CF-1.13"})
+    healpix = next((int(p) for k, p in grids if k == "healpix"), None)
+    subtrees: dict[str, Any] = {}
+    levels: dict[tuple[str, str], Any] = {}
+
+    def subtree(step: str, cm: str) -> Any:
+        name = f"{step}_{cm}"
+        if name not in subtrees:
+            attrs = {"title": f"aimip-claima runs ({name})", "Conventions": "CF-1.13"}
+            if healpix is not None:
+                attrs.update(multiscales_attrs(healpix, min_zoom))
+            subtrees[name] = root.create_group(name, attributes=attrs)
+        return subtrees[name]
+
+    def level(step: str, cm: str, grid: str) -> Any:
+        if (f"{step}_{cm}", grid) not in levels:
+            attrs = {}
+            if grid.startswith("z"):
+                attrs = {"dggs": {"name": "healpix", "refinement_level": int(grid[1:]), "indexing_scheme": "nested"}}
+            levels[(f"{step}_{cm}", grid)] = subtree(step, cm).create_group(grid, attributes=attrs)
+        return levels[(f"{step}_{cm}", grid)]
+
+    catalog: list[dict[str, Any]] = []
+    for model, run, run_dir, prov in plans:
+        datasets = {k: _hiopy_form(v) for k, v in run_datasets(run_dir).items()}
+        by_step: dict[tuple[str, str], dict[str, Any]] = {}
+        for (realm, step, cm), ds in datasets.items():
+            by_step.setdefault((step, cm), {})[realm] = ds
+
+        def put(ds: Any, step: str, cm: str, grid: str) -> None:
+            group = f"{step}_{cm}/{grid}/{model}"
+            if progress:
+                progress(f"export: {group}")
+            write_group(level(step, cm, grid), model, ds, cell_method=cm, timestep=step, attrs=prov)
+            catalog.append({
+                "group": group, "model": model, "run": run, "grid": grid, "timestep": step, "cell_method": cm,
+                "variables": sorted(ds.data_vars),
+                "shape": [int(ds.sizes[d]) for d in (("cell",) if "cell" in ds.dims else ("lat", "lon"))],
+                "time": [str(t)[:10] for t in ds["time"].values] if "time" in ds.coords else [],
+            })
+
+        if include_native:
+            for (realm, step, cm), ds in sorted(datasets.items()):
+                put(ds, step, cm, f"native_{realm}")
+        for kind, param in grids:
+            for (step, cm), parts in sorted(by_step.items()):
+                part = _merge_realms({r: regrid(d, kind, param, method) for r, d in parts.items()}, f"{model} {step}_{cm}")
+                put(part, step, cm, grid_label(kind, param))
                 if kind == "healpix":
                     for _ in range(int(param) - min_zoom):
                         part = coarsen_healpix(part)
-                        write(part, grid_label("healpix", int(part["cell"].attrs["level"])))
-    if not catalog:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise ValidationError("no finished runs with prediction files to export", allowed=[s["run"] for s in skipped])
+                        put(part, step, cm, grid_label("healpix", int(part["cell"].attrs["level"])))
 
-    root = zarr.open_group(tmp, mode="a", zarr_format=3)
-    root.attrs.update({
-        "title": "aimip-claima simulation outputs",
-        "aimip:layout": "<grid>_<timestep>_<cellmethod>_<realm>/<model>",
-        "aimip:datasets": [{k: c[k] for k in ("group", "model", "run", "grid", "timestep", "cell_method", "realm")}
-                           for c in catalog],
-    })
+    for name in subtrees:
+        zarr.consolidate_metadata(partial, path=name)
+    zarr.consolidate_metadata(partial)
     if os.path.exists(out):
         shutil.rmtree(out)
-    os.replace(tmp, out)
-    return {"out": out, "datasets": catalog, "skipped": skipped}
+    os.replace(partial, out)
+    return {"out": out, "groups": sorted(subtrees), "datasets": catalog, "skipped": skipped}
