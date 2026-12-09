@@ -18,6 +18,7 @@ TOP_LEVEL_COMMANDS: tuple[str, ...] = (
     "ls",
     "cancel",
     "summary",
+    "export",
     "doctor",
     "approve",
     "ic",

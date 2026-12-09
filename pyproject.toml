@@ -37,6 +37,8 @@ agent = [
 mcp = ["mcp>=1.26,<2"]
 # Optional server-side PNG plotting for `aimip ui` (falls back to tables when absent).
 ui = ["matplotlib>=3.8"]
+# Optional `aimip export` (Zarr v3 / GeoZarr store of run outputs).
+export = ["zarr>=3"]
 # Offline test suite (`pytest -q`).
 dev = ["pytest>=8.0"]
 

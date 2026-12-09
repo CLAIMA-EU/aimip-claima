@@ -1185,6 +1185,29 @@ def _cmd_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export(args: argparse.Namespace) -> int:
+    from .export_zarr import export_runs
+
+    res = export_runs(
+        args.runs,
+        args.out,
+        regrids=args.regrid,
+        method=args.method,
+        include_native=args.native,
+        min_zoom=args.min_zoom,
+        overwrite=args.overwrite,
+        progress=None if args.json else (lambda msg: print(msg, file=sys.stderr)),
+    )
+    if args.json:
+        return _emit_json_ok(res)
+    print(f"Wrote {res['out']}: {len(res['datasets'])} dataset(s)")
+    for c in res["datasets"]:
+        print(f"  {c['group']:<45} {'x'.join(map(str, c['shape'])):>9}  {len(c['variables']):>3} vars")
+    for s in res["skipped"]:
+        print(f"  skipped {s['run']}: {s['reason']}")
+    return 0
+
+
 def _cmd_summary(args: argparse.Namespace) -> int:
     from .services import summary as svc_summary
 
@@ -1924,6 +1947,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_summary.add_argument("--site-config", dest="site_config", default=None, help="Explicit site.json path.")
     p_summary.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    # 8a. `aimip export`
+    p_export = subparsers.add_parser(
+        "export",
+        help="Write finished runs into one Zarr v3 store with GeoZarr metadata (optionally regridded to HEALPix / lat-lon).",
+    )
+    p_export.add_argument("runs", nargs="+", help="Run directories, or directories holding run directories.")
+    p_export.add_argument("--out", required=True, help="Output store path (e.g. aimip-runs.zarr).")
+    p_export.add_argument(
+        "--regrid",
+        action="append",
+        default=[],
+        metavar="GRID",
+        help="Also write each dataset on GRID: healpix:<level> (nested) or latlon:<degrees>. Repeatable.",
+    )
+    p_export.add_argument(
+        "--method", choices=("linear", "nearest"), default="linear", help="Interpolation for --regrid (default linear)."
+    )
+    p_export.add_argument(
+        "--min-zoom", dest="min_zoom", type=int, default=0,
+        help="Coarsest HEALPix zoom written below each healpix:<level> (default 0: the full pyramid).",
+    )
+    p_export.add_argument("--no-native", dest="native", action="store_false", help="Skip the native-grid copy.")
+    p_export.add_argument("--overwrite", action="store_true", help="Replace an existing store.")
+    p_export.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     # 8b. `aimip doctor`
     p_doctor = subparsers.add_parser(
         "doctor",
@@ -2235,6 +2283,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     return _cmd_ic_spin(args, recorded_argv)
             if args.command == "collect":
                 return _cmd_collect(args)
+            if args.command == "export":
+                return _cmd_export(args)
             if args.command == "run":
                 return _cmd_run(args, recorded_argv)
             if args.command == "submit":
