@@ -48,6 +48,8 @@ from .errors import ConfigError, ValidationError
 from .lora import sha256_file
 from .registry import (
     DATA_PLACEHOLDER,
+    SAMUDRACE2_CM4_FORCING_FILES,
+    SAMUDRACE2_CM4_IC_SLUGS,
     SAMUDRACE_CM4_IC_SLUGS,
     build_default_registry_payload,
     resolve_data_dir,
@@ -69,6 +71,7 @@ CANONICAL_MODELS: tuple[str, ...] = (
     "hiro-acev2",
     "samudrace-cm4",
     "samudrace-e3smv3",
+    "samudrace2-cm4",
     # Emulator environment models (Earth2Studio DLESyM, ArchesClimate-SSP, ArchesWeather, Samudra-OM4, MD-1.5, CAMulator, cBottle-3d, Spherical DYffusion)
     "dlesym-v1.0",
     "dlesym-v1.1",
@@ -95,6 +98,7 @@ HF_REVISIONS: dict[str, str] = {
     "allenai/HiRO-ACEv2": "16bd51b8da79d85c138cc166c93196501616c3bf",
     "allenai/SamudrACE-CM4-piControl": "48567c80676de7db51d270c8c0c5dd61f08c9f39",
     "allenai/SamudrACE-E3SMv3": "b9abeb489154a9f7a4f776180122d64fdcf66cb5",
+    "allenai/SamudrACE2-CM4": "d8fa6d19ed4507fc3716213054904b212d271bed",
     "nvidia/cbottle": "e60ce82b236b953d79d3ead7f43445a3bb8e37d3",
     "salv47/spherical-dyffusion": "56fcb5d995717e91ba770f5ee41e8c3a8cfb00f6",
 }
@@ -627,7 +631,8 @@ def build_artifact_catalog(
                 )
             )
 
-    # 8. Additional fme-family models (`ace2-som`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`)
+    # 8. Additional fme-family models (`ace2-som`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`,
+    # `samudrace2-cm4`)
     extra_fme_ckpt_defs = [
         ("ace2-som", "allenai/ACE2-SOM", "ace2_som_ckpt.tar"),
         ("hiro-acev2", "allenai/HiRO-ACEv2", "ACE2S-X-SHiELD.ckpt"),
@@ -637,6 +642,7 @@ def build_artifact_catalog(
             "samudrACE_CM4_piControl_ckpt.tar",
         ),
         ("samudrace-e3smv3", "allenai/SamudrACE-E3SMv3", "SamudrACE-E3SMv3.tar"),
+        ("samudrace2-cm4", "allenai/SamudrACE2-CM4", "samudrACE2_CM4_ckpt.tar"),
     ]
     for model_name, repo, fname in extra_fme_ckpt_defs:
         _add(
@@ -658,6 +664,9 @@ def build_artifact_catalog(
         ("hiro-acev2", "allenai/HiRO-ACEv2", "ace2s_inference_config_global.yaml"),
         ("samudrace-cm4", "allenai/SamudrACE-CM4-piControl", "inference_config.yaml"),
         ("samudrace-e3smv3", "allenai/SamudrACE-E3SMv3", "inference-config.yaml"),
+        ("samudrace2-cm4", "allenai/SamudrACE2-CM4", "inference_config_piControl.yaml"),
+        ("samudrace2-cm4", "allenai/SamudrACE2-CM4", "inference_config_1pctCO2.yaml"),
+        ("samudrace2-cm4", "allenai/SamudrACE2-CM4", "inference_config_abrupt4xCO2.yaml"),
     ]
     for model_name, repo, fname in extra_fme_ref_yaml_defs:
         _add(
@@ -791,6 +800,26 @@ def build_artifact_catalog(
                 hf_repo="allenai/SamudrACE-E3SMv3",
                 hf_path=f"forcing_data/{forcing_fname}",
                 hf_revision=rev.get("allenai/SamudrACE-E3SMv3", REVISION_TBD),
+            )
+        )
+
+    # 8e. `samudrace2-cm4`: one atmosphere + ocean forcing year per scenario, the 1pctCO2 CO2 series, 3 coupled ICs
+    samudrace2_files = [(f"forcing/{fname}", f"forcing_data/{fname}") for fname in SAMUDRACE2_CM4_FORCING_FILES] + [
+        (f"ic/{slug}/{realm}/initial_condition.nc", f"initial_conditions/{upstream_ts}/{realm}/initial_condition.nc")
+        for upstream_ts, slug in SAMUDRACE2_CM4_IC_SLUGS
+        for realm in ("atmosphere", "ocean")
+    ]
+    for local_rel, upstream_rel in samudrace2_files:
+        _add(
+            ArtifactSpec(
+                rel_path=f"inputs/samudrace2-cm4/{local_rel}",
+                role="output",
+                models_output=("samudrace2-cm4",),
+                models_needed=("samudrace2-cm4",),
+                source_kind="hf",
+                hf_repo="allenai/SamudrACE2-CM4",
+                hf_path=upstream_rel,
+                hf_revision=rev.get("allenai/SamudrACE2-CM4", REVISION_TBD),
             )
         )
 

@@ -28,6 +28,8 @@ from aimip.builders import (
 from aimip.cli import main
 from aimip.errors import ConfigError, ValidationError
 from aimip.registry import (
+    SAMUDRACE2_CM4_FORCING_FILES,
+    SAMUDRACE2_CM4_IC_SLUGS,
     SAMUDRACE_CM4_IC_SLUGS,
     build_default_registry_payload,
     load_registry,
@@ -392,7 +394,8 @@ def _create_synthetic_upstream_mirrors(
         coords={"time": months.values, "latitude": lat_s, "longitude": lon_s},
     ).to_netcdf(str(zen_path), engine="netcdf4")
 
-    # 8. Additional fme-family models (`ace2-som`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`)
+    # 8. Additional fme-family models (`ace2-som`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`,
+    # `samudrace2-cm4`)
     extra_fme_static_blobs = [
         ("allenai/ACE2-SOM", "ace2_som_ckpt.tar", b"FAKE_ACE2_SOM_CKPT_BYTES"),
         ("allenai/ACE2-SOM", "inference_config.yaml", b"n_forward_steps: 4\n"),
@@ -432,6 +435,24 @@ def _create_synthetic_upstream_mirrors(
             "allenai/SamudrACE-E3SMv3",
             "forcing_data/ocean-forcing-1yr.nc",
             b"FAKE_E3SMV3_OCEAN_FORCING",
+        ),
+        ("allenai/SamudrACE2-CM4", "samudrACE2_CM4_ckpt.tar", b"FAKE_SAMUDRACE2_CM4_CKPT_BYTES"),
+        *(
+            ("allenai/SamudrACE2-CM4", f"inference_config_{scen}.yaml", f"# {scen}\n".encode("ascii"))
+            for scen in ("piControl", "1pctCO2", "abrupt4xCO2")
+        ),
+        *(
+            ("allenai/SamudrACE2-CM4", f"forcing_data/{fname}", f"FAKE_CM4V2_{fname}".encode("ascii"))
+            for fname in SAMUDRACE2_CM4_FORCING_FILES
+        ),
+        *(
+            (
+                "allenai/SamudrACE2-CM4",
+                f"initial_conditions/{upstream_ts}/{realm}/initial_condition.nc",
+                f"FAKE_CM4V2_IC_{upstream_ts}_{realm}".encode("ascii"),
+            )
+            for upstream_ts, _slug in SAMUDRACE2_CM4_IC_SLUGS
+            for realm in ("atmosphere", "ocean")
         ),
     ]
     for repo, rel, content in extra_fme_static_blobs:
@@ -1297,8 +1318,8 @@ def test_shipped_aimip_lock_covers_all_models_with_pinned_revisions_and_output_s
         *on_demand_rels,
     }
     assert set(files.keys()) == set(catalog.keys()) | extra_aux
-    assert len(catalog) == 212 + n_emu + 16  # 212 fme + default emu_sources.json + 16 ArchesWeather
-    assert len(files) == 215 + n_emu + len(on_demand_rels) + 16    # + 3 companion checkpoints + on-demand emu assets + 16 ArchesWeather
+    assert len(catalog) == 227 + n_emu + 16  # 227 fme + default emu_sources.json + 16 ArchesWeather
+    assert len(files) == 230 + n_emu + len(on_demand_rels) + 16    # + 3 companion checkpoints + on-demand emu assets + 16 ArchesWeather
 
     hex64_re = re.compile(r"^[0-9a-f]{64}$")
     hex40_re = re.compile(r"^[0-9a-f]{40}$")
@@ -1341,7 +1362,7 @@ def test_shipped_aimip_lock_covers_all_models_with_pinned_revisions_and_output_s
         assert isinstance(aux_entry["size"], int) and aux_entry["size"] > 0
         assert hex40_re.match(aux_entry["source"]["revision"]), aux_rel
 
-    assert output_count == 206 + n_emu + 15   # 206 fme + emu_sources.json + 15 ArchesWeather outputs
+    assert output_count == 221 + n_emu + 15   # 221 fme + emu_sources.json + 15 ArchesWeather outputs
     assert raw_count == 7   # + the ArchesWeather checkpoint zip
     assert files[ZENODO_AIMIP_REL_PATH]["sha256"] == (
         "a52caf3722bc85a58075118fa06f0c6cce5ace279458edda0a2c9d68ec179fb7"

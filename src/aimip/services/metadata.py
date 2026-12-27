@@ -98,6 +98,16 @@ SAMUDRACE_E3SMV3_BIBTEX = """@article{wu2026samudrace_e3smv3,
   url           = {https://arxiv.org/abs/2608.10277}
 }"""
 
+SAMUDRACE2_BIBTEX = """@article{duncan2026samudrace2,
+  title         = {Toward {CMIP}-ready Global Coupled Climate Model Emulation with {SamudrACE2}},
+  author        = {Duncan, James P. C. and Arcomano, Troy and Clark, Spencer K. and Wu, Elynn and Henn, Brian and Kwa, Anna and McGibbon, Jeremy and Perkins, W. Andre and Subel, Adam and Dheeshjith, Surya and Hurlin, William J. and Bushuk, Mitchell and Adcroft, Alistair and Bretherton, Christopher and Zanna, Laure and Watt-Meyer, Oliver},
+  journal       = {arXiv preprint arXiv:2612.27511},
+  eprint        = {2612.27511},
+  archivePrefix = {arXiv},
+  year          = {2026},
+  url           = {https://arxiv.org/abs/2612.27511}
+}"""
+
 DLESYM_BIBTEX = """@article{cresswellclay2025dlesym,
   title   = {A deep learning Earth system model for efficient simulation of the observed climate},
   author  = {Cresswell-Clay, Nathaniel and Liu, Bowen and Durran, Dale and Liu, Zihui and Espinosa, Zachary I. and Moreno, Raul and Karlbauer, Matthias},
@@ -456,6 +466,31 @@ MODEL_CARDS: dict[str, dict[str, Any]] = {
             "aimip run samudrace-e3smv3 --start 0425-01-03T12:00:00 --length 30d --name e3sm-30d",
         ],
         "bibtex": [SAMUDRACE_E3SMV3_BIBTEX, SAMUDRACE_BIBTEX],
+    },
+    "samudrace2-cm4": {
+        "title": "SamudrACE2-CM4 (Ai2 Coupled, fme 2026.12.0)",
+        "task": "coupled",
+        "status": "runs",
+        "verified_on": None,
+        "licence": "Apache-2.0",
+        "upstream_url": "https://huggingface.co/allenai/SamudrACE2-CM4",
+        "grid": "180 x 360 coupled atmosphere-ocean-sea ice (5-day coupling step, noleap)",
+        "outputs": ["atmosphere/TMP2m", "ocean/sst", "ocean/thetao_0", "ocean/ocean_sea_ice_fraction"],
+        "cost_note": FME_COST_NOTE,
+        "limitations": (
+            "Emulator of GFDL CM4.0 (allenai/SamudrACE2-CM4, arXiv:2612.27511) for three idealised CO2 scenarios: "
+            "piControl, 1pctCO2 (at most 139 years) and abrupt4xCO2 (at most 150 years); no historical or SSP "
+            "forcing, no aerosol or volcanic changes. In the authors' 150-year abrupt4xCO2 run the upper 300 m of "
+            "the ocean warm too slowly and 300-2000 m take up too much heat. aimip-claima: runs in fme 2026.12.0 "
+            "overlay; one forcing year is repeated; the control climate is preindustrial, colder than 1995-2014; "
+            "a run beyond the 200 years of the authors' piControl configuration is an extrapolation of ours."
+        ),
+        "examples": [
+            "aimip plan samudrace2-cm4 --start 0244-01-06 --length 10y --members 3 --name cm4v2-ctl",
+            "aimip run samudrace2-cm4 --forcing-set abrupt4xCO2 --start 0301-01-01 --length 10y --name cm4v2-4x",
+            "aimip run samudrace2-cm4 --forcing-set 1pctCO2 --start 0001-01-06 --length 10y --name cm4v2-1pct",
+        ],
+        "bibtex": [SAMUDRACE2_BIBTEX, SAMUDRACE_BIBTEX],
     },
     "dlesym-v1.0": {
         "title": "DLESyM v1.0 (NVIDIA / UW, Earth2Studio)",

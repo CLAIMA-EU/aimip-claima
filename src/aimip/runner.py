@@ -86,6 +86,7 @@ from .registry import (
     DEFAULT_REGISTRY_PATH,
     FME_OVERLAYS,
     FME_VERSIONS_WITH_CONFIG_SEED,
+    FME_VERSIONS_WITH_REPEATS,
     PACKAGE_DEFAULT_REGISTRY_PATH,
     ModelSpec,
     get_model,
@@ -1751,6 +1752,8 @@ def build_coupled_inference_config(
     atmos_forcing_dir: str,
     atmos_file_pattern: str | None = None,
     atmos_n_repeats: int | None = None,
+    atmos_series_file_pattern: str | None = None,
+    atmos_constants: Sequence[tuple[str, float]] = (),
     ocean_forcing_dir: str | None = None,
     ocean_file_pattern: str | None = None,
     n_ensemble_per_ic: int = 1,
@@ -1760,7 +1763,11 @@ def build_coupled_inference_config(
     seed: int | None = None,
     fme_version: str = "2026.5.1",
 ) -> dict[str, Any]:
-    """Construct a strict `fme.coupled.inference.InferenceConfig` dictionary."""
+    """Construct a strict `fme.coupled.inference.InferenceConfig` dictionary.
+
+    `atmos_n_repeats` repeats the forcing files in time, the ocean files too if `ocean_forcing_dir` is set.
+    `atmos_series_file_pattern` merges a file covering all repeats (a CO2 series) with the atmosphere files;
+    `atmos_constants` overwrites atmosphere forcing variables by a number."""
     validated_exp = validate_run_path(experiment_dir, label="experiment_dir")
     validated_steps = validate_int_range(
         steps, "n_coupled_steps", min_value=1, max_value=10_000_000
@@ -1787,12 +1794,19 @@ def build_coupled_inference_config(
     atmos_ds: dict[str, Any] = {"data_path": validated_atmos_forcing}
     if atmos_file_pattern is not None:
         atmos_ds["file_pattern"] = atmos_file_pattern
-    if (
-        fme_version == "2026.5.1"
-        and atmos_n_repeats is not None
-        and int(atmos_n_repeats) > 1
-    ):
-        atmos_ds["n_repeats"] = int(atmos_n_repeats)
+    repeats = (
+        {"n_repeats": int(atmos_n_repeats)}
+        if fme_version in FME_VERSIONS_WITH_REPEATS and atmos_n_repeats is not None and int(atmos_n_repeats) > 1
+        else {}
+    )
+    atmos_ds.update(repeats)
+    if atmos_constants:
+        atmos_ds["overwrite"] = {"constant": {str(k): float(v) for k, v in atmos_constants}}
+    if atmos_series_file_pattern is not None:
+        # fme takes the time axis of a merge from its first entry, so the full series goes first.
+        atmos_ds = {
+            "merge": [{"data_path": validated_atmos_forcing, "file_pattern": atmos_series_file_pattern}, atmos_ds]
+        }
 
     forcing_section: dict[str, Any] = {
         "atmosphere": {"dataset": atmos_ds},
@@ -1804,6 +1818,7 @@ def build_coupled_inference_config(
         ocean_ds: dict[str, Any] = {"data_path": validated_ocean_forcing}
         if ocean_file_pattern is not None:
             ocean_ds["file_pattern"] = ocean_file_pattern
+        ocean_ds.update(repeats)
         forcing_section["ocean"] = {"dataset": ocean_ds}
     forcing_section["num_data_workers"] = validated_workers
 
@@ -2475,6 +2490,14 @@ def prepare_run(
         model=model,
         data_dir=resolved_data,
     )
+    series_forcing_files_sha256: dict[str, str] | None = None
+    if selected_set.series_file_pattern is not None:
+        series_forcing_files_sha256 = _hash_and_verify_forcing_files(
+            selected_set.dir,
+            selected_set.series_file_pattern,
+            model=model,
+            data_dir=resolved_data,
+        )
     ocean_forcing_files: list[dict[str, Any]] | None = None
     ocean_forcing_files_sha256: dict[str, str] | None = None
     if selected_set.ocean_dir is not None:
@@ -2564,8 +2587,9 @@ def prepare_run(
             selected_set.repeat_period_hours is not None
             and selected_set.repeat_base_start is not None
         ):
+            # A merged series spans the whole window, and fme wants all merged files on the same times.
             atmos_n_repeats = compute_forcing_n_repeats(
-                end_iso=end_iso,
+                end_iso=end_iso if selected_set.series_file_pattern is None else selected_set.window[1],
                 base_start_iso=selected_set.repeat_base_start,
                 repeat_period_hours=selected_set.repeat_period_hours,
                 calendar=source_ic_info.calendar,
@@ -2583,6 +2607,8 @@ def prepare_run(
             atmos_forcing_dir=selected_set.dir,
             atmos_file_pattern=selected_set.file_pattern,
             atmos_n_repeats=atmos_n_repeats,
+            atmos_series_file_pattern=selected_set.series_file_pattern,
+            atmos_constants=selected_set.constants,
             ocean_forcing_dir=selected_set.ocean_dir,
             ocean_file_pattern=selected_set.ocean_file_pattern,
             n_ensemble_per_ic=ic_res.n_ensemble_per_ic,
@@ -2763,6 +2789,7 @@ def prepare_run(
         "forcing_dir": selected_set.dir,
         "forcing_files": forcing_files,
         "forcing_files_sha256": forcing_files_sha256,
+        "series_forcing_files_sha256": series_forcing_files_sha256,
         "ocean_forcing_dir": selected_set.ocean_dir,
         "ocean_forcing_files": ocean_forcing_files,
         "ocean_forcing_files_sha256": ocean_forcing_files_sha256,
@@ -3268,6 +3295,7 @@ def exec_fme(out_dir: str) -> dict[str, Any]:
     fs_manifest = manifest.get("forcing_set") if isinstance(manifest.get("forcing_set"), dict) else {}
     for dir_key, sha_key, pat_key, label in (
         ("forcing_dir", "forcing_files_sha256", "file_pattern", "forcing"),
+        ("forcing_dir", "series_forcing_files_sha256", "series_file_pattern", "forcing series"),
         ("ocean_forcing_dir", "ocean_forcing_files_sha256", "ocean_file_pattern", "ocean forcing"),
     ):
         raw_fdir = manifest.get(dir_key)

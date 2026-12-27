@@ -37,7 +37,9 @@ SYSTEM = """You assist with aimip-claima (the command is `aimip`), a portable cl
 ace2-era5, ace2-shield, ace2s-shield-plus, ace2-eamv3, hiro-ace (AMIP, 6-hour steps);
 ace2-som (slab ocean, scenarios 1xCO2 and 3xCO2: name the forcing set), ace2s and hiro-acev2
 (2014-2023, stochastic); samudrace-cm4 and samudrace-e3smv3 (coupled atmosphere-ocean, one step
-= 5 days, noleap calendar); dlesym-v1.0, dlesym-v1.1, dlesym-v0-isccp (Earth2Studio DLESyM,
+= 5 days, noleap calendar); samudrace2-cm4 (coupled atmosphere-ocean-sea ice, stochastic, one step = 5 days,
+noleap calendar; forcing sets piControl from 0244-01-06 or 0301-01-01, 1pctCO2 from 0001-01-06, abrupt4xCO2
+from 0301-01-01: name the forcing set); dlesym-v1.0, dlesym-v1.1, dlesym-v0-isccp (Earth2Studio DLESyM,
 coupled, start from ERA5 at any 6-hourly --start 1940-2023, steps are 6 h, no forcing; only
 dlesym-v1.1 takes --members); dlesym-aimip (the AIMIP version: dlesym-v0-isccp with the SST
 prescribed from the AIMIP forcing, --start 1978-10-03 .. 2024-12-28, the authors' members start
