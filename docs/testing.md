@@ -37,8 +37,10 @@ and `archesclimate-ssp` (24 months).
   0244-01-06, 72 coupled steps, one member: two runs with `--seed 0` are bit-identical, monthly means and restarts, and
   `--seed 1` gives a different year. Global means of the 360 days for seeds 0 and 1: 2 m temperature 285.90 and
   285.87 K, net radiation at the top of the atmosphere +0.20 and -0.20 W m-2. A run of 6 steps continued for 6 more
-  without `--seed` ends in the same fields, bit for bit, as one run of 12 steps. `1pctCO2` and `abrupt4xCO2` ran for
-  6 steps with 2 members.
+  without `--seed` ends in the same fields, bit for bit, as one run of 12 steps. `abrupt4xCO2` ran for
+  6 steps with 2 members, across the end of the repeated forcing year. `1pctCO2`: 84 steps in one run and as 72 + 12
+  steps, with the end of the forcing year in the second part, end in the same fields, bit for bit; the CO2 that `fme`
+  reads grows by 1 % a year, from 284.3 ppm to 1122.3 ppm in year 139.
 - The eight uncoupled `fme` models keep `fme`'s default, autotuning on. With it, `ace2-era5` gave
   `TMP2m 285.1578 K` in every install we made, and container and native outputs were bit-identical for
   `ace2-era5` and `hiro-acev2`. This is what we observed, not a guarantee: the same setting made the coupled
