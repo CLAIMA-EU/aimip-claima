@@ -78,6 +78,8 @@ or SSP forcing.
 - `restart.nc` holds the state of the noise generator. A continued run without `--seed` goes on with it and gives the same
   result as one longer run; with `--seed N` the run starts from the same model state with new noise (see
   [user-guide.md](user-guide.md#continuing-a-run)).
+- Choose `--steps` as a multiple of 6 for speed. `fme` opens the forcing files again for every window of at most 6 steps,
+  and the window length must divide the run length: 72 steps are 12 windows, 73 steps are 73.
 - Known limit from the authors' paper (arXiv:2612.27511): in the 150-year `abrupt4xCO2` run the upper 300 m of the ocean
   warm too slowly, and too much heat goes to 300–2000 m.
 

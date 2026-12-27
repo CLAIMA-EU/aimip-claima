@@ -371,8 +371,8 @@ aimip run archesclimate-ssp --start 2015-01-01 --steps 1029 --forcing-set ssp585
 ```bash
 aimip run samudrace-cm4 --start 0311-01-01 --steps 73 --name cm4-y1                     # one model year
 aimip run samudrace-cm4 --start 0312-01-01 --steps 73 --ic /big/disk/aimip-runs/cm4-y1 --name cm4-y2
-aimip run samudrace2-cm4 --start 0244-01-06 --steps 73 --members 3 --seed 1 --name cm4v2-ctl     # control, 3 members
-aimip run samudrace2-cm4 --forcing-set abrupt4xCO2 --start 0301-01-01 --steps 730 --name cm4v2-4x  # 10 years, 4x CO2
+aimip run samudrace2-cm4 --start 0244-01-06 --steps 72 --members 3 --seed 1 --name cm4v2-ctl     # control, 3 members
+aimip run samudrace2-cm4 --forcing-set abrupt4xCO2 --start 0301-01-01 --steps 732 --name cm4v2-4x  # 10 years, 4x CO2
 aimip run dlesym-v1.1 --start 1995-01-01 --length 20y --members 3 --seed 1 --name dlesym-20y
 ```
 
