@@ -299,7 +299,10 @@ aimip run ace2-era5 --start 1989-01-01 --length 10y --ic /big/disk/aimip-runs/er
 aimip submit era5-b
 ```
 
-- For a stochastic model, give each segment a **different** `--seed`; the same seed repeats the same noise.
+- For a stochastic model, give each segment a **different** `--seed`; the same seed repeats the same noise. The restarts
+  of `samudrace2-cm4`, `samudrace-e3smv3` and `hiro-acev2` also hold the state of the noise generator: without `--seed`
+  the segment goes on with it, as one longer run would; `--seed N` or more `--members` start new noise from the
+  same model state.
 - For the coupled SamudrACE models and for ArchesWeather/ArchesWeatherGen, pass the previous run directory:
   `--ic /big/disk/aimip-runs/era5-a`. ArchesWeather segments give the same result as one long run; leave out
   `--members` and `--seed`, they come from the restart.
@@ -368,6 +371,8 @@ aimip run archesclimate-ssp --start 2015-01-01 --steps 1029 --forcing-set ssp585
 ```bash
 aimip run samudrace-cm4 --start 0311-01-01 --steps 73 --name cm4-y1                     # one model year
 aimip run samudrace-cm4 --start 0312-01-01 --steps 73 --ic /big/disk/aimip-runs/cm4-y1 --name cm4-y2
+aimip run samudrace2-cm4 --start 0244-01-06 --steps 73 --members 3 --seed 1 --name cm4v2-ctl     # control, 3 members
+aimip run samudrace2-cm4 --forcing-set abrupt4xCO2 --start 0301-01-01 --steps 730 --name cm4v2-4x  # 10 years, 4x CO2
 aimip run dlesym-v1.1 --start 1995-01-01 --length 20y --members 3 --seed 1 --name dlesym-20y
 ```
 

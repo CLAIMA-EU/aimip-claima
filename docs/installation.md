@@ -143,7 +143,7 @@ The `--site`, `--partition` and `--account` options are the same as in 5a (`--si
 
 | option | models | extra |
 |---|---|---|
-| none | the Ai2 models: the ACE family and SamudrACE | |
+| none | the Ai2 models: the ACE family, SamudrACE and SamudrACE2 | |
 | `--with-emu` | also DLESyM, ArchesClimate-SSP, ArchesWeather and ArchesWeatherGen, Samudra-OM4, MD-1.5, cBottle-3d | needs a C/C++ compiler |
 | `--with-camulator` | also CAMulator | a separate x86_64 environment (needs a C/C++ compiler; PyTorch 2.4.1 for CUDA 12.1 — A100/H100 only, not ARM or Blackwell) |
 | `--with-sdyff` | also Spherical DYffusion | a separate x86_64 environment (needs a C/C++ compiler; PyTorch 2.4.1 for CUDA 12.1 — A100/H100 only, not ARM or Blackwell) |
@@ -224,7 +224,7 @@ model is installed and how much it needs.
 |---|---|
 | `ace2-era5` | 20.5 GiB |
 | `ace2-shield`, `ace2s-shield-plus`, `hiro-ace`, `ace2-eamv3` | checkpoints of 1.7–3.0 GiB each, plus the files their forcing is built from (SHiELD forcing 20.3 GiB, AIMIP SST 4.3 GiB, EAMv3 files 4.3 GiB) |
-| `ace2-som` 8.7 · `ace2s` 7.6 · `hiro-acev2` 8.9 · `samudrace-cm4` 3.1 · `samudrace-e3smv3` 2.5 GiB | |
+| `ace2-som` 8.7 · `ace2s` 7.6 · `hiro-acev2` 8.9 · `samudrace-cm4` 3.1 · `samudrace-e3smv3` 2.5 · `samudrace2-cm4` 2.0 GiB | |
 | `dlesym-v1.0` 0.16 · `dlesym-v1.1` 0.04 · `dlesym-v0-isccp` 0.29 GiB | plus 0.4 GB of ERA5 initial state for each run |
 | `dlesym-aimip` | the `dlesym-v0-isccp` files plus the AIMIP SST forcing (4.3 GiB, shared with the ACE models that use it) |
 | `archesclimate-ssp` | 33.5 GiB (both scenarios) |

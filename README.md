@@ -40,7 +40,7 @@ aimip summary my-first-year                                                  # g
 | family | models | what they are |
 |---|---|---|
 | ACE (Ai2) | `ace2-era5`, `ace2-shield`, `ace2s-shield-plus`, `ace2-eamv3`, `hiro-ace`, `ace2-som`, `ace2s`, `hiro-acev2` | atmosphere emulators trained on ERA5 or on climate models, forced by sea surface temperature; `ace2-som` with a slab ocean |
-| SamudrACE (Ai2) | `samudrace-cm4`, `samudrace-e3smv3` | coupled atmosphere–ocean emulators of GFDL CM4 and E3SMv3 |
+| SamudrACE (Ai2) | `samudrace-cm4`, `samudrace-e3smv3`, `samudrace2-cm4` | coupled atmosphere–ocean emulators of GFDL CM4 and E3SMv3; `samudrace2-cm4` with sea ice and the CO2 scenarios piControl, 1pctCO2 and abrupt4xCO2 |
 | DLESyM (UW / NVIDIA) | `dlesym-v1.0`, `dlesym-v1.1`, `dlesym-v0-isccp`, `dlesym-aimip` | coupled atmosphere–ocean model on a HEALPix grid; `dlesym-aimip` with the AIMIP sea surface temperature |
 | ArchesWeather (INRIA) | `archesweather`, `archesweathergen` | the AIMIP versions: daily atmosphere, deterministic and stochastic |
 | ArchesClimate (INRIA / Mila) | `archesclimate-ssp` | monthly emulator of IPSL-CM6A-LR for SSP scenarios |

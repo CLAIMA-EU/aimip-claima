@@ -15,6 +15,7 @@ with the date windows and initial conditions.
 | `hiro-acev2` | stochastic, ACE2S-X-SHiELD global stage; `fme` 2026.10.0 | 2014–2023 (the training period); julian | `ic_2014.nc`, `ic_2023.nc`, 12 states each | `--members K` |
 | `samudrace-cm4` | **coupled** atmosphere–ocean, deterministic, CM4 preindustrial control | `picontrol-0311`: labels 0311–0410, `picontrol-0151`: 0151-01-06 … 0250-12-27 (one forcing year repeated); noleap | five states 0311 … 0319, one state 0151-01-06 | different initial conditions (`ic spin`) |
 | `samudrace-e3smv3` | **coupled**, stochastic; `fme` 2026.10.0 | one year, 0425-01-03 … 0425-12-29 (**at most 72 steps**); noleap | three states in one file | `--members K` |
+| `samudrace2-cm4` | **coupled** atmosphere–ocean–sea ice, stochastic atmosphere, emulator of GFDL CM4.0; `fme` 2026.12.0 | `piControl` (default) 0244-01-06 … 0450-12-31, `1pctCO2` 0001-01-06 … 0139-12-31, `abrupt4xCO2` 0301-01-01 … 0450-12-31 (one forcing year repeated); noleap | 0244-01-06 and 0301-01-01 for `piControl`, 0001-01-06 for `1pctCO2`, 0301-01-01 for `abrupt4xCO2` | `--members K` |
 | `dlesym-v1.0` | **coupled** atmosphere–ocean (HEALPix-64, output 0.25°), deterministic; Earth2Studio | not forced; any 6-hourly start 1940-01-04 … 2023-12-31 | ERA5 at `--start`, downloaded by `aimip run` | — |
 | `dlesym-v1.1` | coupled, stochastic; adds 6-hour precipitation | as above | as above | `--members K` (noise seed + k) |
 | `dlesym-v0-isccp` | coupled, deterministic | as above | as above | — |
@@ -37,7 +38,7 @@ finer than its step.
 | models | one step | one year |
 |---|---|---|
 | the eight `fme` atmosphere models, `dlesym-*`, `camulator`, `spherical-dyffusion` | 6 hours | 1460 steps (1464 in a leap year with a Gregorian or Julian calendar) |
-| `samudrace-cm4`, `samudrace-e3smv3`, `samudra-om4` | 5 days | 73 steps (`samudra-om4` takes even `--steps >= 2`) |
+| `samudrace-cm4`, `samudrace-e3smv3`, `samudrace2-cm4`, `samudra-om4` | 5 days | 73 steps (`samudra-om4` takes even `--steps >= 2`) |
 | `archesweather`, `archesweathergen` | 1 day (daily-mean states) | 365 or 366 steps (at most 16894: 1978-10-01 … 2024-12-31) |
 | `cbottle-3d` | 1 day (`daily_synoptic`: 00/06/12/18 UTC per day) | 365 or 366 steps |
 | `archesclimate-ssp`, `md-1.5` | 1 month (`md-1.5` outputs one single monthly state per step, `counts = 1`) | 12 steps (`archesclimate-ssp` up to 1029; `md-1.5` up to 556) |
@@ -45,9 +46,9 @@ finer than its step.
 ## Notes per model family
 
 **Ai2 `fme` models.** Checkpoints, initial conditions and forcing come from Hugging Face (`allenai/*`, revisions
-pinned in the lock file). `hiro-acev2` and `samudrace-e3smv3` need `fme` 2026.10.0; both versions are installed and
-each run records the one it imported. For these two the seed is written into the configuration, so a run with the
-same seed repeats exactly.
+pinned in the lock file). `hiro-acev2` and `samudrace-e3smv3` need `fme` 2026.10.0, `samudrace2-cm4` needs 2026.12.0;
+all three versions are installed and each run records the one it imported. For these three the seed is written into the
+configuration, so a run with the same seed repeats exactly.
 
 **Initial conditions of `ace2-eamv3` and `hiro-ace`.** The authors ship no 1994 state, so the 1994-01-01 states are
 model states from another year (EAMv3: 1971-01-01; HiRO: the first state of 2014) with the date changed. The first
@@ -63,6 +64,22 @@ A continued run takes the scenario from the previous run's manifest, and refuses
 **SamudrACE (coupled).** Outputs are in `atmosphere/` and `ocean/` inside the run directory; continue with
 `--ic <previous run directory>`. `samudrace-cm4` is a preindustrial control, about 1 K colder than 1995–2014.
 `samudrace-e3smv3` ships one year of forcing, so a run stops at 72 steps and cannot be continued.
+
+**`samudrace2-cm4`** (SamudrACE2-CM4, coupled) emulates GFDL CM4.0 with sea ice, under three idealised CO2 scenarios:
+`piControl`, `1pctCO2` (CO2 rises 1 % a year) and `abrupt4xCO2` (1137 ppm from the first step). There is no historical
+or SSP forcing.
+- Choose the scenario with `--forcing-set`. The state 0301-01-01 belongs to two scenarios: without `--forcing-set` it
+  starts a control run, so name `abrupt4xCO2` if you want it. A control and an `abrupt4xCO2` run from 0301-01-01 start
+  from the same state and can be compared year by year.
+- The atmosphere takes random noise in every 6-hour step; the ocean model has none. `--members K` makes K members from
+  one state, and the same `--seed` with the same number of members gives the same members again.
+- The authors ran 200 years of `piControl`, 139 of `1pctCO2` and 150 of `abrupt4xCO2`. Our `piControl` window is 207
+  years long, so that a control from 0301-01-01 can be as long as the `abrupt4xCO2` run.
+- `restart.nc` holds the state of the noise generator. A continued run without `--seed` goes on with it and gives the same
+  result as one longer run; with `--seed N` the run starts from the same model state with new noise (see
+  [user-guide.md](user-guide.md#continuing-a-run)).
+- Known limit from the authors' paper (arXiv:2612.27511): in the 150-year `abrupt4xCO2` run the upper 300 m of the ocean
+  warm too slowly, and too much heat goes to 300–2000 m.
 
 **DLESyM** (Earth2Studio). Not forced, so any start with an ERA5 state works; `aimip run` downloads that state from
 the public ARCO-ERA5 bucket (about one minute, 0.4 GB, into the run directory). A run cannot be continued: write the
@@ -158,8 +175,8 @@ arXiv:2512.18224). The 1994–2014 window of `hiro-ace` is therefore outside its
 build from another model's package and a 2014 state given a 1994 date: treat it as an experiment.
 
 The other models use their authors' forcing packages unchanged (`allenai/ACE2-SOM`, `allenai/HiRO-ACE`,
-`allenai/HiRO-ACEv2`, `allenai/SamudrACE-CM4-piControl`, `allenai/SamudrACE-E3SMv3`, `gclyne/ArchesClimate-data`,
-Zenodo 22795233 for ArchesWeather).
+`allenai/HiRO-ACEv2`, `allenai/SamudrACE-CM4-piControl`, `allenai/SamudrACE-E3SMv3`, `allenai/SamudrACE2-CM4`,
+`gclyne/ArchesClimate-data`, Zenodo 22795233 for ArchesWeather).
 Derived forcing files are rebuilt by `aimip setup`/`aimip fetch` on your machine and checked against the lock file.
 
 ## Models not yet here
