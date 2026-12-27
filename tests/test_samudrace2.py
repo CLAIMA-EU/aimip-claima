@@ -1,6 +1,6 @@
 """Offline tests for `samudrace2-cm4` (SamudrACE2-CM4, fme 2026.12.0):
 - the three scenarios (piControl, 1pctCO2, abrupt4xCO2) and their forcing in `config.yaml`
-- members and seeds
+- members and seeds, and continuation with or without the noise generator that fme stores in `restart.nc`
 - `series_file_pattern` and `constants` of a forcing set, and the integrity check of the series file
 - the fme 2026.12.0 overlay
 """
@@ -11,18 +11,21 @@ import json
 import pathlib
 from typing import Any
 
+import numpy as np
 import pytest
 import xarray as xr
 import yaml
 
 from aimip.cli import main
 from aimip.errors import RegistryError
+from aimip.ic import FME_NOISE_STATE_VARIABLE, FME_STATE_PREFIX, _merge_restart_files, inspect_ic_file
 from aimip.registry import build_default_registry_payload, load_registry
 from aimip.setup_data import SetupYearConfig
 from conftest import parse_cli_json
 from test_models_and_fetch import (
     _install_fake_fme_package,
     _populate_extra_fme_data_tree_and_lock,
+    _write_icx3_netcdf,
 )
 
 MODEL = "samudrace2-cm4"
@@ -81,6 +84,38 @@ def _config(out: pathlib.Path) -> dict[str, Any]:
 
 def _manifest(out: pathlib.Path) -> dict[str, Any]:
     return json.loads((out / "aimip-manifest.json").read_text(encoding="utf-8"))
+
+
+def _write_fme_restart(path: pathlib.Path, timestamp: str, var_names: tuple[str, ...], n_samples: int, seed: int) -> None:
+    """A restart as fme 2026.12.0 writes it: no `sample` coordinate, embedded dry-air mass and noise generator."""
+    _write_icx3_netcdf(path, timestamp=timestamp, var_names=var_names, with_sample_coord=False, n_samples=n_samples, seed=seed)
+    with xr.open_dataset(path, engine="netcdf4", decode_times=False) as ds:
+        full = ds.load()
+    mass = f"{FME_STATE_PREFIX}stepper__corrector_state.global_dry_air_mass"
+    state = {
+        mass: xr.DataArray(
+            np.full((n_samples, 1, 1), 98000.0, dtype=np.float32), dims=("sample", f"{mass}_dim1", f"{mass}_dim2")
+        ),
+        f"{FME_STATE_PREFIX}stepper__random_state.present": xr.DataArray(True),
+        FME_NOISE_STATE_VARIABLE: xr.DataArray(
+            np.arange(16, dtype=np.uint8), dims=(f"{FME_NOISE_STATE_VARIABLE}_dim0",)
+        ),
+    }
+    # The state first, as fme may order the variables in any way.
+    out = xr.Dataset({**state, **full.data_vars}, coords=full.coords, attrs={**full.attrs, "_fme_schema_version": 1})
+    out.to_netcdf(path, mode="w", engine="netcdf4")
+
+
+def _finished_run(runs_dir: pathlib.Path, name: str, end: str, *, n_samples: int = 1, scenario: str | None = None) -> pathlib.Path:
+    """A finished run directory with paired restarts; *scenario* writes the manifest entry a continuation reads."""
+    run = runs_dir / name
+    _write_fme_restart(run / "atmosphere" / "restart.nc", end, ("TMP2m", "PRESsfc"), n_samples, 200)
+    _write_fme_restart(run / "ocean" / "restart.nc", end, ("sst", "thetao_0"), n_samples, 201)
+    if scenario is not None:
+        (run / "aimip-manifest.json").write_text(
+            json.dumps({"model": MODEL, "forcing_set": {"name": scenario}}), encoding="utf-8"
+        )
+    return run
 
 
 def test_picontrol_repeats_the_forcing_year_for_atmosphere_and_ocean(fetched, capsys) -> None:
@@ -165,6 +200,66 @@ def test_members_share_the_state_and_get_paired_ic_files(fetched) -> None:
         assert cfg["initial_condition"][realm]["path"] == str(out / f"ic_members_{realm}.nc")
         with xr.open_dataset(out / f"ic_members_{realm}.nc", engine="netcdf4", decode_times=False) as ds:
             assert ds.sizes["sample"] == 4
+
+
+def test_continuation_goes_on_with_the_stored_noise_unless_a_seed_is_given(fetched, capsys) -> None:
+    _data_dir, runs_dir = fetched
+    prev = _finished_run(runs_dir, "prev", "0311-01-01T00:00:00", n_samples=2, scenario="abrupt4xCO2")
+    info = inspect_ic_file(str(prev / "atmosphere" / "restart.nc"))
+    assert info.has_noise_state and info.variable_names == ("TMP2m", "PRESsfc") and info.grid_shape == (4, 8)
+
+    # 1. No --seed: fme reads the restarts themselves; scenario and members come from the previous run.
+    out = runs_dir / "cont"
+    capsys.readouterr()
+    assert _dry_run(out, "0311-01-01T00:00:00", 6, "--ic", str(prev)) == 0
+    assert "Omitting --seed" not in capsys.readouterr().err
+    cfg, man = _config(out), _manifest(out)
+    assert cfg["initial_condition"]["atmosphere"]["path"] == str(prev / "atmosphere" / "restart.nc")
+    assert cfg["initial_condition"]["ocean"]["path"] == str(prev / "ocean" / "restart.nc")
+    assert man["noise_from_restart"] is True and man["seed_warning"] is None
+    assert man["forcing_set"]["name"] == "abrupt4xCO2"
+
+    # 2. --seed: fme would ignore it with the stored generator, so the run gets plain copies of the two states.
+    out = runs_dir / "branch"
+    assert _dry_run(out, "0311-01-01T00:00:00", 6, "--ic", str(prev), "--seed", "5") == 0
+    cfg, man = _config(out), _manifest(out)
+    assert cfg["seed"] == 5 and man["noise_from_restart"] is False
+    for realm, var in (("atmosphere", "TMP2m"), ("ocean", "sst")):
+        copy = out / f"ic_members_{realm}.nc"
+        assert cfg["initial_condition"][realm]["path"] == str(copy)
+        with xr.open_dataset(copy, engine="netcdf4") as new, xr.open_dataset(prev / realm / "restart.nc", engine="netcdf4") as old:
+            assert not [v for v in new.variables if str(v).startswith(FME_STATE_PREFIX)]
+            assert "_fme_schema_version" not in new.attrs
+            np.testing.assert_array_equal(new[var].values, old[var].values)
+
+    # 3. More members than the restart holds: an ensemble that branches from it, also from plain copies.
+    out = runs_dir / "ensemble"
+    assert _dry_run(out, "0311-01-01T00:00:00", 6, "--ic", str(prev), "--members", "6", "--seed", "5") == 0
+    copy = inspect_ic_file(str(out / "ic_members_atmosphere.nc"))
+    assert copy.n_samples == 6 and not copy.has_noise_state and copy.grid_shape == (4, 8)
+
+
+def test_continuation_without_a_known_scenario_is_refused(fetched, capsys) -> None:
+    _data_dir, runs_dir = fetched
+    prev = _finished_run(runs_dir, "orphan", "0311-01-01T00:00:00")
+    capsys.readouterr()
+    assert _dry_run(runs_dir / "cont_orphan", "0311-01-01T00:00:00", 6, "--ic", str(prev)) == 2
+    assert "--forcing-set" in capsys.readouterr().err
+
+
+def test_collected_restarts_are_plain_states(tmp_path: pathlib.Path, allow_tmp_run_root: pathlib.Path) -> None:
+    paths = []
+    for i in range(2):
+        p = allow_tmp_run_root / f"r{i}" / "restart.nc"
+        _write_fme_restart(p, "0311-01-01T00:00:00", ("TMP2m", "PRESsfc"), 1, 300 + i)
+        paths.append(str(p))
+    merged = allow_tmp_run_root / "merged.nc"
+    info = _merge_restart_files(
+        paths, str(merged), expected_iso=None, ref_ic_path=None, ref_calendar=None, ref_units=None
+    )
+    assert info.n_samples == 2 and info.grid_shape == (4, 8) and not info.has_noise_state
+    with xr.open_dataset(merged, engine="netcdf4") as ds:
+        assert set(ds.data_vars) == {"TMP2m", "PRESsfc", "time"} and "_fme_schema_version" not in ds.attrs
 
 
 def test_forcing_set_series_and_constants_are_validated(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:

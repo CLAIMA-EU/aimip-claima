@@ -2517,8 +2517,26 @@ def prepare_run(
 
     makedirs_no_group_other_write(validated_out)
 
+    # A restart of fme >= 2026.10.0 carries the noise generator, and fme prefers it over the seed in the configuration.
+    # Without --seed the run goes on with it (the same as one longer run); with --seed the run gets a plain copy of the
+    # state, so that the new seed takes effect.
+    need_rep = ic_res.replicate_repeats > 1 or ic_res.replicate_sample_slice is not None
+    restart_has_noise = model.stochastic and ic_path is not None and source_ic_info.has_noise_state
+    if restart_has_noise and seed is not None and not need_rep:
+        need_rep = True
+        if ic_res.start_indices is not None:
+            ic_res = dataclasses.replace(
+                ic_res,
+                start_indices=None,
+                replicate_sample_slice=(
+                    int(ic_res.start_indices["first"]),
+                    int(ic_res.start_indices["n_initial_conditions"]),
+                ),
+            )
+    noise_from_restart = restart_has_noise and not need_rep
+
     seed_warning: str | None = None
-    if model.stochastic and ic_path is not None and seed is None:
+    if model.stochastic and ic_path is not None and seed is None and not noise_from_restart:
         seed_warning = (
             "Omitting --seed on a stochastic --ic continuation defaults to seed=0, "
             "which replays the same random noise sequence across segments; pass an "
@@ -2527,7 +2545,6 @@ def prepare_run(
         print(f"aimip warning: {seed_warning}", file=sys.stderr)
 
     source_ic_sha = sha256_file(source_ic_info.path)
-    need_rep = ic_res.replicate_repeats > 1 or ic_res.replicate_sample_slice is not None
     ensemble_note: str | None = None
     effective_ocean_ic_info: ICFileInfo | None = None
     effective_ocean_ic_sha: str | None = None
@@ -2785,6 +2802,7 @@ def prepare_run(
         "seed": resolved_seed,
         "seed_explicit": seed is not None,
         "seed_warning": seed_warning,
+        **({"noise_from_restart": noise_from_restart} if restart_has_noise else {}),
         "forcing_set": selected_set.to_dict(),
         "forcing_dir": selected_set.dir,
         "forcing_files": forcing_files,
