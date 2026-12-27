@@ -187,6 +187,14 @@ The table lists declared package licences only. Some wheels bundle native librar
 | torch_harmonics | 0.8.0 | BSD License |
 | zarrs | 0.2.3 | MIT |
 
+## fme 2026.12.0 overlay `/opt/aimip/overlay-fme-2026.12.0`
+
+| package | version | declared licence |
+|---|---|---|
+| fme | 2026.12.0 | Apache Software License |
+| torch_harmonics | 0.8.0 | BSD License |
+| zarrs | 0.2.3 | MIT |
+
 ## Emulator environment `/opt/aimip/venv-emu` (DLESyM, ArchesClimate-SSP, ArchesWeather)
 
 | package | version | declared licence |

@@ -44,6 +44,7 @@ def _isolate_aimip_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "AIMIP_SCHEDULER",
         "AIMIP_IMAGE_SHA",
         "AIMIP_FME_2026_10_OVERLAY",
+        "AIMIP_FME_2026_12_OVERLAY",
         "AIMIP_EMU_PYTHON",
         "AIMIP_CAMULATOR_PYTHON",
         "AIMIP_SDYFF_PYTHON",

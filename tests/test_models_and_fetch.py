@@ -1040,7 +1040,7 @@ def _install_fake_fme_package(
     *,
     version: str,
 ) -> pathlib.Path:
-    """Create a synthetic `fme` package (`2026.5.1` or `2026.10.0`) supporting both `fme.ace.inference` and `fme.coupled.inference`."""
+    """Create a synthetic `fme` package (`2026.5.1`, `2026.10.0` or `2026.12.0`) supporting both `fme.ace.inference` and `fme.coupled.inference`."""
     pkg = site_root / "fme"
     (pkg / "core").mkdir(parents=True, exist_ok=True)
     (pkg / "ace" / "inference").mkdir(parents=True, exist_ok=True)

@@ -303,6 +303,9 @@ export AIMIP_IMAGE_SHA="native"
 if [ -z "${AIMIP_FME_2026_10_OVERLAY:-}" ] && [ -d "$PREFIX/overlay-fme-2026.10.0" ]; then
   export AIMIP_FME_2026_10_OVERLAY="$PREFIX/overlay-fme-2026.10.0"
 fi
+if [ -z "${AIMIP_FME_2026_12_OVERLAY:-}" ] && [ -d "$PREFIX/overlay-fme-2026.12.0" ]; then
+  export AIMIP_FME_2026_12_OVERLAY="$PREFIX/overlay-fme-2026.12.0"
+fi
 if [ -z "${AIMIP_EMU_PYTHON:-}" ] && [ -x "$PREFIX/venv-emu/bin/python" ]; then
   export AIMIP_EMU_PYTHON="$PREFIX/venv-emu/bin/python"
 fi
@@ -363,6 +366,7 @@ Commands that a full install runs:
   "$PREFIX/venv/bin/pip" install -c "$REPO/container/constraints.txt" -r "$REPO/container/requirements-agent.txt"
   "$PREFIX/venv/bin/pip" install --no-deps "$REPO"
   "$PREFIX/venv/bin/pip" install --no-deps --target "$PREFIX/overlay-fme-2026.10.0" "fme==2026.10.0" "torch_harmonics==0.8.0" "zarrs==0.2.3"
+  "$PREFIX/venv/bin/pip" install --no-deps --target "$PREFIX/overlay-fme-2026.12.0" "fme==2026.12.0" "torch_harmonics==0.8.0" "zarrs==0.2.3"
 EOF
   if [ "$WITH_EMU" = 1 ]; then
     cat <<EOF
@@ -400,10 +404,10 @@ fi
 # Remove any pre-existing launcher/VERSION so a failed install never leaves an active launcher behind.
 rm -f "$PREFIX/bin/aimip" "$PREFIX/bin/aimip.new" "$PREFIX/bin/aimip.tmp" "$PREFIX/VERSION"
 
-# ---- build main venv and fme 2026.10.0 overlay
+# ---- build main venv and the fme 2026.10.0 and 2026.12.0 overlays
 export PYTHONNOUSERSITE=1 PIP_NO_CACHE_DIR=1
 LOG=$PREFIX/build/install-native-$VERSION.log
-echo "install-native: creating $PREFIX/venv and $PREFIX/overlay-fme-2026.10.0 (log $LOG)"
+echo "install-native: creating $PREFIX/venv, $PREFIX/overlay-fme-2026.10.0 and $PREFIX/overlay-fme-2026.12.0 (log $LOG)"
 {
   rm -rf "$PREFIX/venv" \
   && "$PY_BIN" -m venv "$PREFIX/venv" \
@@ -412,8 +416,9 @@ echo "install-native: creating $PREFIX/venv and $PREFIX/overlay-fme-2026.10.0 (l
   && "$PREFIX/venv/bin/pip" install -c "$REPO/container/constraints.txt" "fme==2026.5.1" netCDF4 h5netcdf pyyaml pytest huggingface_hub scipy pandas \
   && "$PREFIX/venv/bin/pip" install -c "$REPO/container/constraints.txt" -r "$REPO/container/requirements-agent.txt" \
   && "$PREFIX/venv/bin/pip" install --no-deps "$REPO" \
-  && rm -rf "$PREFIX/overlay-fme-2026.10.0" \
+  && rm -rf "$PREFIX/overlay-fme-2026.10.0" "$PREFIX/overlay-fme-2026.12.0" \
   && "$PREFIX/venv/bin/pip" install --no-deps --target "$PREFIX/overlay-fme-2026.10.0" "fme==2026.10.0" "torch_harmonics==0.8.0" "zarrs==0.2.3" \
+  && "$PREFIX/venv/bin/pip" install --no-deps --target "$PREFIX/overlay-fme-2026.12.0" "fme==2026.12.0" "torch_harmonics==0.8.0" "zarrs==0.2.3" \
   && "$PREFIX/venv/bin/pip" freeze --all > "$PREFIX/installed-inventory.txt"
 } > "$LOG" 2>&1 || { tail -30 "$LOG" >&2; die "venv build failed (see $LOG)"; }
 
@@ -459,7 +464,7 @@ if [ "$WITH_EMU" = 1 ]; then
   } > "$EMU_LOG" 2>&1 || { rm -rf "$PREFIX/build/cuda-build"; tail -30 "$EMU_LOG" >&2; die "venv-emu build failed (see $EMU_LOG); fix the error above or rerun without --with-emu to install the other models"; }
 fi
 
-ensure_world_readable "$PREFIX/venv" "$PREFIX/overlay-fme-2026.10.0"
+ensure_world_readable "$PREFIX/venv" "$PREFIX/overlay-fme-2026.10.0" "$PREFIX/overlay-fme-2026.12.0"
 [ "$WITH_EMU" = 1 ] && ensure_world_readable "$PREFIX/venv-emu" "$PREFIX/geoarches" "$PREFIX/variant.json"
 
 # ---- optional isolated CAMulator venv (torch 2.4.1 + torch_harmonics 0.7.2 + numpy 1.26.4; exact == version pins in
@@ -538,15 +543,17 @@ assert torch.__version__.split("+")[0] == "2.14.0", f"torch {torch.__version__} 
 print("AIMIP_NATIVE_OK", torch.__version__, fme.__version__, aimip.__version__)
 ' "$VERSION" "$PREFIX/venv" || die "import/version check failed"
 
-"$PREFIX/venv/bin/python" -I -c '
+for OVERLAY_VERSION in 2026.10.0 2026.12.0; do
+  "$PREFIX/venv/bin/python" -I -c '
 import os, sys
-ov = os.path.realpath(sys.argv[1])
+ov, want = os.path.realpath(sys.argv[1]), sys.argv[2]
 sys.path.insert(0, ov)
 import fme, fme.coupled.inference
 assert os.path.realpath(fme.__file__).startswith(ov + os.sep), f"overlay fme imported from {fme.__file__}, expected {ov}"
-assert fme.__version__ == "2026.10.0", f"overlay fme {fme.__version__} != 2026.10.0"
+assert fme.__version__ == want, f"overlay fme {fme.__version__} != {want}"
 print("AIMIP_OVERLAY_OK", fme.__version__)
-' "$PREFIX/overlay-fme-2026.10.0" || die "overlay check failed"
+' "$PREFIX/overlay-fme-$OVERLAY_VERSION" "$OVERLAY_VERSION" || die "overlay check failed ($OVERLAY_VERSION)"
+done
 
 if [ "$WITH_EMU" = 1 ]; then
   "$PREFIX/venv-emu/bin/python" -I -c '

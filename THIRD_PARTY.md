@@ -9,7 +9,7 @@ Every Python package with its version and declared licence, generated from the b
 | Component | Source | Licence |
 | --- | --- | --- |
 | Base OS and Python 3.12 (`python:3.12.11-bookworm`) | Docker Official Images / Debian / Python Software Foundation | PSF-2.0 and Debian component licences |
-| `fme` (`2026.5.1` and `2026.10.0` overlay) | Allen Institute for AI (`ai2cm/ace`) | Apache-2.0 |
+| `fme` (`2026.5.1`, and `2026.10.0` and `2026.12.0` overlays) | Allen Institute for AI (`ai2cm/ace`) | Apache-2.0 |
 | `earth2studio` (`8fa7acb28b082e83a0718e8d2ed137fd375a11fe`, optional emulator env) | NVIDIA (`NVIDIA/earth2studio`) | Apache-2.0 |
 | `nvidia-physicsnemo` (`1dacf8d691bb0ab987e8832debacab2dbe0043bb`, optional emulator env) | NVIDIA (`NVIDIA/physicsnemo`) | Apache-2.0 |
 | `earth2grid` (`11dcf1b0787a7eb6a8497a3a5a5e1fdcc31232d3`, incl. `healpixpad_cuda` kernel, optional emulator env) | NVIDIA (`NVlabs/earth2grid`) | Apache-2.0 |

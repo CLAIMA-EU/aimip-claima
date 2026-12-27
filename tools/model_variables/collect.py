@@ -9,7 +9,8 @@ Sources, per family:
 - fme (ACE, SamudrACE): `in_names` / `out_names` of each stepper in the checkpoint's `data.pkl` (read from the local
   file under --data if present, otherwise with HTTP range requests from the pinned Hugging Face revision in
   aimip.lock: only the zip directory and the small pickle are downloaded); `derived` = the names in fme's
-  registries of derived quantities, which fme writes when their inputs exist;
+  registries of derived quantities, which fme writes when their inputs exist (read from the fme version the model runs
+  in, if its overlay is installed next to this environment or named by its AIMIP_FME_*_OVERLAY variable);
 - e2s-dlesym: the package config.yaml (atmosphere, ocean; v1.1 adds precipitation);
 - arches (ArchesClimate-SSP): the model config.yaml (surface and level variables) plus the ocean `thetao`;
 - geoarches, md, camulator, cbottle, sdyff, samudra: the names their writers use (aimip modules).
@@ -21,6 +22,7 @@ import io
 import json
 import os
 import pickle
+import subprocess
 import sys
 import urllib.request
 import zipfile
@@ -29,7 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(REPO, "src"))
 
-from aimip.registry import build_default_registry_payload  # noqa: E402
+from aimip.registry import FME_OVERLAYS, build_default_registry_payload  # noqa: E402
 from aimip.setup_data import CANONICAL_MODELS, load_lock_file  # noqa: E402
 
 UA = {"User-Agent": "python-urllib"}
@@ -139,17 +141,35 @@ def fme_entry(model: dict, lock: dict, data_dir: str | None, derived: dict) -> d
             "variables": names, "derived": [d for d in der if d not in names]}
 
 
-def fme_derived() -> dict:
-    from fme.core import derived_variables as dv
+_DERIVED_CODE = """
+import json, sys
+sys.path[:0] = sys.argv[1:]
+from fme.core import derived_variables as dv
+out = {"atmosphere": sorted(dv._DERIVED_VARIABLE_REGISTRY), "ocean": []}
+try:
+    from fme.core import ocean_derived_variables as odv
+    out["ocean"] = sorted(odv._OCEAN_DERIVED_VARIABLE_REGISTRY)
+except ImportError:
+    pass
+print("DERIVED " + json.dumps(out))
+"""
 
-    out = {"atmosphere": sorted(dv._DERIVED_VARIABLE_REGISTRY.keys()), "ocean": []}
-    try:
-        from fme.core import ocean_derived_variables as odv
 
-        out["ocean"] = sorted(odv._OCEAN_DERIVED_VARIABLE_REGISTRY.keys())
-    except ImportError:
-        pass
-    return out
+def fme_derived(version: str, cache: dict = {}) -> dict:
+    """The derived quantities of one fme version, read in a process of its own."""
+    if version not in cache:
+        overlay = None
+        if version in FME_OVERLAYS:
+            env_name, dirname = FME_OVERLAYS[version]
+            overlay = os.environ.get(env_name) or os.path.join(os.path.dirname(sys.prefix), dirname)
+            if not os.path.isdir(overlay):
+                print(f"  no overlay for fme {version}: using the derived quantities of the main environment")
+                overlay = None
+        res = subprocess.run([sys.executable, "-I", "-c", _DERIVED_CODE, *([overlay] if overlay else [])],
+                             check=True, capture_output=True, text=True)
+        line = next(x for x in res.stdout.splitlines() if x.startswith("DERIVED "))
+        cache[version] = json.loads(line[len("DERIVED "):])
+    return cache[version]
 
 
 def _yaml(rel: str, lock: dict, data_dir: str | None) -> dict:
@@ -245,14 +265,13 @@ def main() -> int:
     args = ap.parse_args()
     lock = load_lock_file(os.path.join(REPO, "src", "aimip", "aimip.lock"))["files"]
     models = {m["name"]: m for m in build_default_registry_payload()["models"]}
-    derived = fme_derived()
     out: dict = {}
     for name in CANONICAL_MODELS:
         m = models[name]
         fam = m["family"]
         print(f"{name} ({fam}) ...", flush=True)
         if fam == "fme":
-            entry = fme_entry(m, lock, args.data, derived)
+            entry = fme_entry(m, lock, args.data, fme_derived(m["fme_version"]))
         elif fam == "e2s-dlesym":
             entry = dlesym_entry(m, lock, args.data)
         elif fam == "geoarches":

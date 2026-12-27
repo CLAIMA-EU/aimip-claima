@@ -84,6 +84,8 @@ from .ic import (
 from .lora import check_lora_sidecar_base_model, inspect_lora, sha256_file
 from .registry import (
     DEFAULT_REGISTRY_PATH,
+    FME_OVERLAYS,
+    FME_VERSIONS_WITH_CONFIG_SEED,
     PACKAGE_DEFAULT_REGISTRY_PATH,
     ModelSpec,
     get_model,
@@ -127,7 +129,7 @@ MAX_WALLTIME_SECONDS = 12 * 3600
 WALLTIME_SAFETY_FACTOR = 3.0
 
 DEFAULT_PLAYGROUND_FALLBACK = os.path.dirname(DEFAULT_REGISTRY_PATH) or "/opt/aimip"
-DEFAULT_FME_2026_10_OVERLAY = "/opt/aimip/overlay-fme-2026.10.0"
+DEFAULT_FME_OVERLAY_ROOT = "/opt/aimip"
 _OVERLAY_EVICT_PREFIXES: tuple[str, ...] = ("fme", "torch_harmonics", "zarrs")
 
 _SAFE_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -1733,7 +1735,7 @@ def build_inference_config(
         cfg["data_writer"]["files"] = fme_file_writers(outputs)
     # `fme 2026.10.0` adds explicit top-level `seed: int | None` on `InferenceConfig`,
     # whereas `fme 2026.5.1` rejects unknown keys under `dacite(strict=True)`.
-    if fme_version == "2026.10.0" and seed is not None:
+    if fme_version in FME_VERSIONS_WITH_CONFIG_SEED and seed is not None:
         cfg["seed"] = validate_seed(seed)
     return cfg
 
@@ -1836,7 +1838,7 @@ def build_coupled_inference_config(
             "log_to_file": True,
         },
     }
-    if fme_version == "2026.10.0" and seed is not None:
+    if fme_version in FME_VERSIONS_WITH_CONFIG_SEED and seed is not None:
         cfg["seed"] = validate_seed(seed)
     return cfg
 
@@ -2895,7 +2897,7 @@ def _activate_and_verify_fme_runtime(
     model_name: str,
     fme_module: str,
 ) -> tuple[str, str | None, bool]:
-    """Activate `/opt/aimip/overlay-fme-2026.10.0` when `expected_version == '2026.10.0'` and verify imported `fme`.
+    """Activate the overlay of *expected_version* (`registry.FME_OVERLAYS`), if it has one, and verify imported `fme`.
 
     Returns `(imported_version, active_overlay_dir, inserted_sys_path)`.
     """
@@ -2903,24 +2905,25 @@ def _activate_and_verify_fme_runtime(
     active_overlay_dir: str | None = None
     inserted_sys_path = False
 
-    if expected_version == "2026.10.0":
-        env_overlay = os.environ.get("AIMIP_FME_2026_10_OVERLAY", "").strip()
-        default_overlay = DEFAULT_FME_2026_10_OVERLAY
+    if expected_version in FME_OVERLAYS:
+        env_name, dir_name = FME_OVERLAYS[expected_version]
+        env_overlay = os.environ.get(env_name, "").strip()
+        default_overlay = f"{DEFAULT_FME_OVERLAY_ROOT}/{dir_name}"
         if not env_overlay:
             home = os.environ.get("AIMIP_HOME") or os.environ.get("AIMIP_PLAYGROUND")
             if home:
-                cand_overlay = os.path.join(home.rstrip("/"), "overlay-fme-2026.10.0")
+                cand_overlay = os.path.join(home.rstrip("/"), dir_name)
                 if os.path.isdir(cand_overlay):
                     default_overlay = cand_overlay
         overlay_dir = validate_safe_path(
             env_overlay or default_overlay,
-            label="fme 2026.10.0 overlay directory",
+            label=f"fme {expected_version} overlay directory",
         )
         if env_overlay and not os.path.isdir(overlay_dir):
             raise ConfigError(
-                f"Configured AIMIP_FME_2026_10_OVERLAY directory not found: {overlay_dir} "
-                "(fme 2026.10.0 models 'hiro-acev2' and 'samudrace-e3smv3' require the "
-                "fme 2026.10.0 overlay included in the container image and full native installs)."
+                f"Configured {env_name} directory not found: {overlay_dir} "
+                f"(models on fme {expected_version} require the fme {expected_version} overlay "
+                "included in the container image and full native installs)."
             )
         if os.path.isdir(overlay_dir):
             active_overlay_dir = overlay_dir
@@ -2941,11 +2944,10 @@ def _activate_and_verify_fme_runtime(
     imported_version = _detect_imported_fme_version(fme_pkg)
     if imported_version != expected_version:
         overlay_hint = ""
-        if expected_version == "2026.10.0" and active_overlay_dir is None:
+        if expected_version in FME_OVERLAYS and active_overlay_dir is None:
             overlay_hint = (
-                f" (overlay directory {overlay_dir} not found; fme 2026.10.0 models "
-                "'hiro-acev2' and 'samudrace-e3smv3' require the fme 2026.10.0 overlay "
-                "included in the container image and full native installs)"
+                f" (overlay directory {overlay_dir} not found; models on fme {expected_version} require the "
+                f"fme {expected_version} overlay included in the container image and full native installs)"
             )
         if inserted_sys_path and active_overlay_dir:
             if active_overlay_dir in sys.path:
@@ -3107,8 +3109,8 @@ def _require_fme_gpu_device(requested_device_raw: Any, *, model_name: str) -> st
 def exec_fme(out_dir: str) -> dict[str, Any]:
     """Execute `<out>/config.yaml` inside the container with `fme.core.set_seed` and `runpy`.
 
-    Activates `/opt/aimip/overlay-fme-2026.10.0` (or `$AIMIP_FME_2026_10_OVERLAY`) when
-    `registry_entry.fme_version == "2026.10.0"`, strictly verifies the imported `fme`
+    Activates the overlay directory of `registry_entry.fme_version` (`registry.FME_OVERLAYS`: for example
+    `/opt/aimip/overlay-fme-2026.10.0` or `$AIMIP_FME_2026_10_OVERLAY`), strictly verifies the imported `fme`
     version against `registry_entry.fme_version`, provides a harmless git environment
     (`cwd = validated_out`, `GIT_CEILING_DIRECTORIES`, and quiet `git_revision_short_hash`
     wrapper), and records `fme_version_imported`, `started_utc`, `finished`, `rc`, and

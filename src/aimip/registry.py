@@ -43,7 +43,16 @@ ALLOWED_FME_MODULES: tuple[str, ...] = (
     "fme.coupled.inference",
     "aimip.emu_job",
 )
-SUPPORTED_FME_VERSIONS: tuple[str, ...] = ("2026.5.1", "2026.10.0")
+SUPPORTED_FME_VERSIONS: tuple[str, ...] = ("2026.5.1", "2026.10.0", "2026.12.0")
+# Newer fme versions live in overlay directories next to the main environment (which holds 2026.5.1):
+# version -> (environment variable naming the overlay, directory name under the prefix or /opt/aimip).
+FME_OVERLAYS: dict[str, tuple[str, str]] = {
+    "2026.10.0": ("AIMIP_FME_2026_10_OVERLAY", "overlay-fme-2026.10.0"),
+    "2026.12.0": ("AIMIP_FME_2026_12_OVERLAY", "overlay-fme-2026.12.0"),
+}
+# `InferenceConfig.seed` exists from 2026.10.0 on; aimip-claima repeats a forcing year (`n_repeats`) with these versions.
+FME_VERSIONS_WITH_CONFIG_SEED: tuple[str, ...] = ("2026.10.0", "2026.12.0")
+FME_VERSIONS_WITH_REPEATS: tuple[str, ...] = ("2026.5.1", "2026.12.0")
 SUPPORTED_CALENDARS: tuple[str, ...] = (
     "proleptic_gregorian",
     "julian",
