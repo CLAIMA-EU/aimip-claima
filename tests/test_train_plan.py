@@ -878,6 +878,7 @@ def test_plan_validation_rejects_missing_malformed_and_unsupported_models(
         ("neuralgcm-0.7", "private Google modules"),
         ("neuralgcm-2.8", "private Google modules"),
         ("dlesym-v1.1", "CRPS"),
+        ("samudrace2-cm4", "does not support this model yet"),
     ):
         with pytest.raises(ValidationError, match=expected_msg):
             build_train_plan(

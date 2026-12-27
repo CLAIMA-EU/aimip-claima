@@ -377,6 +377,33 @@
       "status": "no-public-recipe",
       "notes": "No authors' coupled training config for the released allenai/SamudrACE-E3SMv3 checkpoints is published: checked 2026-11-28 in the full tree of ai2cm/ace@b6eb1d3b90d342d3673e75f0e4ff5bf79ce9c06d (main; E3SMv3 entries are data-processing configs only, scripts/data_process/configs/E3SMv3-piControl-*.yaml and e3smv3-coupled-atm-1deg.yaml; the one coupled training config, configs/experiments/2025-03-06-coupled-ocean-fraction/coupled-train-config.yaml, reads CM4 piControl data) and in the HF repo file list (three checkpoint tars, inference-config.yaml, forcing and initial conditions, no training YAML)."
     },
+    "samudrace2-cm4": {
+      "source": {
+        "repo": "ai2cm/ace",
+        "ref": "73e41d548706e172f237bbdf97c561ef5b70154f",
+        "archive_sha256": null
+      },
+      "config": {
+        "path": null,
+        "sha256": null
+      },
+      "entry": "refused",
+      "user_keys": [
+        "experiment_dir",
+        "max_epochs",
+        "segment_epochs",
+        "seed",
+        "train_loader/dataset/ocean/data_path",
+        "train_loader/dataset/atmosphere/data_path",
+        "train_loader/batch_size",
+        "train_loader/num_data_workers",
+        "validation_loader/dataset/ocean/data_path",
+        "validation_loader/dataset/atmosphere/data_path",
+        "logging/log_to_wandb"
+      ],
+      "status": "refused",
+      "notes": "Refused in train_plan: aimip train pins fme 2026.5.1 and 2026.10.0, and this model needs fme 2026.12.0 (ai2cm/ace tag v2026.12.0). The Hugging Face repository allenai/SamudrACE2-CM4 holds inference configs only (checked 2026-12-27); the coupled configs in ai2cm/ace configs/baselines/cm4-piControl were not compared with this checkpoint."
+    },
     "archesweather": {
       "source": {
         "repo": "INRIA/geoarches",

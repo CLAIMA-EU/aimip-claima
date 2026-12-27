@@ -27,7 +27,7 @@ These pages describe the development version on `main`. For the latest release, 
 | an NVIDIA GPU: A100, H100, GH200 or newer | `nvidia-smi` on a GPU node |
 | an NVIDIA driver for CUDA 13.0 or newer | `nvidia-smi` shows `CUDA Version: 13.0` (or higher) in its first lines (older CUDA 12.x drivers: see [Special situations](#special-situations)) |
 | a container runtime (Apptainer, Singularity, Docker or Podman), **or** Python 3.12 with `venv` (`python3.12 -m venv --help`) | `apptainer --version`, `singularity --version`, `docker --version`, `podman --version`, `python3.12 --version` |
-| disk space: ~10 GB for the software in container mode (~25 GB while `--build` runs) or ~15–35 GB in native mode, plus the models you use (20 GB for the first test model, ~250 GB / ~230 GiB on disk for all 22 models) | `df -h /big/disk` |
+| disk space: ~10 GB for the software in container mode (~25 GB while `--build` runs) or ~15–35 GB in native mode, plus the models you use (20 GB for the first test model, ~250 GB / ~230 GiB on disk for all 23 models) | `df -h /big/disk` |
 | internet access where you install and where you prepare runs (none at all: see [clusters without internet](#clusters-without-internet-for-example-marenostrum-5)) | `python3 -c "import urllib.request; urllib.request.urlopen('https://huggingface.co')"` |
 | `bash`, `git`, `python3` (3.8 or newer, for the installer itself), `tar`, `sha256sum` | |
 
@@ -49,7 +49,7 @@ Both modes give the same `aimip` command, the same run directories and, in our t
 ## 3. Choose two directories
 
 - **The prefix** holds the software and the model data. Put it on a large disk, not in a home directory with a
-  small quota: all 22 models take about 250 GB (~230 GiB) on disk (~175 GB / ~163 GiB downloaded).
+  small quota: all 23 models take about 250 GB (~230 GiB) on disk (~175 GB / ~163 GiB downloaded).
 - **The run root** is where your runs are written. A ten-year run writes tens of gigabytes. A scratch file system is
   fine, but copy results you want to keep if your site deletes old files there.
 
@@ -214,7 +214,7 @@ every file and prints what it downloads. To download in advance:
 
 ```bash
 aimip fetch -m ace2-era5           # one model
-aimip setup --models all           # all 22 models: ~175 GB (~163 GiB) of downloads, ~250 GB (~230 GiB) on disk
+aimip setup --models all           # all 23 models: ~175 GB (~163 GiB) of downloads, ~250 GB (~230 GiB) on disk
 ```
 
 On clusters that limit work on login nodes, run `aimip setup` in a CPU job if your compute nodes have internet access, or on a login or data-transfer node otherwise. `aimip show <model>` shows whether a
