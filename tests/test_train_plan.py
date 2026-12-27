@@ -2010,6 +2010,8 @@ def test_partner_native_profile_without_overlay_reports_2026_10_requirement(
     monkeypatch.setenv("AIMIP_IMAGE_SHA", "native")
     monkeypatch.delenv("AIMIP_REGISTRY", raising=False)
     monkeypatch.delenv("AIMIP_FME_2026_10_OVERLAY", raising=False)
+    # The container image has the overlay at its default place, and the suite also runs there.
+    monkeypatch.setattr("aimip.runner.DEFAULT_FME_OVERLAY_ROOT", str(tmp_path / "no-overlays"))
 
     site = load_preset("mn5")
     site["slurm"]["account"] = "ehpc01"
