@@ -63,7 +63,7 @@ A continued run takes the scenario from the previous run's manifest, and refuses
 
 **SamudrACE (coupled).** Outputs are in `atmosphere/` and `ocean/` inside the run directory; continue with
 `--ic <previous run directory>`. `samudrace-cm4` is a preindustrial control, about 1 K colder than 1995–2014.
-`samudrace-e3smv3` ships one year of forcing, so a run stops at 72 steps and cannot be continued.
+`samudrace-e3smv3` ships one year of forcing (0425-01-03 … 0425-12-29): a run and its continuations stop after 72 steps in all.
 
 **`samudrace2-cm4`** (SamudrACE2-CM4, coupled) emulates GFDL CM4.0 with sea ice, under three idealised CO2 scenarios:
 `piControl`, `1pctCO2` (CO2 rises 1 % a year) and `abrupt4xCO2` (1137 ppm from the first step). There is no historical

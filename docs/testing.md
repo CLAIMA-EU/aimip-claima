@@ -26,7 +26,13 @@ and `archesclimate-ssp` (24 months).
   both earlier results: a coupled run whose manifest has no `cudnn_benchmark` entry, or has `true`, cannot be
   reproduced bit for bit with the default setting. `AIMIP_CUDNN_BENCHMARK=1` restores `fme`'s behaviour in
   native mode; a container run does not receive this variable. `samudrace-e3smv3` uses the same coupled
-  inference and was not tested.
+  inference; its container and native outputs were not compared.
+- Continued runs of the stochastic models that need `fme` 2026.10.0 or later were checked in native mode on A100 GPUs:
+  `hiro-acev2` (2 members, 8 steps, then 8 more), `samudrace-e3smv3` (2 members, 6 coupled steps, then 6 more) and
+  `samudrace2-cm4` (next item). Continued without `--seed`, a run ends in the same restart fields, bit for bit, as one
+  run over the whole period. `--seed 5` and `--seed 6` give two different continuations, and `--seed 5` twice gives the
+  same one. Three members started from a one-member state differ from each other. Before this version `--seed` had no effect on
+  the continued runs of `hiro-acev2` and `samudrace-e3smv3`: they always went on with the noise state in `restart.nc`.
 - `samudrace2-cm4` (added after 1.3.0) was run in native mode on A100-80GB nodes, not in the container. `piControl` from
   0244-01-06, 72 coupled steps, one member: two runs with `--seed 0` are bit-identical, monthly means and restarts, and
   `--seed 1` gives a different year. Global means of the 360 days for seeds 0 and 1: 2 m temperature 285.90 and
