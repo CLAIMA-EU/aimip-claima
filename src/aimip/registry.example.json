@@ -679,6 +679,118 @@
       "notes": "SamudrACE-E3SMv3 stochastic coupled atmosphere-ocean piControl emulator (Ai2, fme 2026.10.0 overlay, fme.coupled.inference); 120h (5-day) coupled step = 20x6h atmosphere steps, noleap calendar; 1-year native forcing (max 72 coupled steps; fme 2026.10.0 has no n_repeats) + 3-state ICx3 at 0425-01-03T12:00:00."
     },
     {
+      "name": "samudrace2-cm4",
+      "family": "fme",
+      "fme_version": "2026.12.0",
+      "fme_module": "fme.coupled.inference",
+      "calendar": "noleap",
+      "checkpoint": "${DATA}/models/samudrace2-cm4/samudrACE2_CM4_ckpt.tar",
+      "checkpoint_sha256": "b642d79cf41d7459fd2d8e4a1726c0a29dc5bf985525e61ae8c380713de3c820",
+      "ic_files": [
+        "${DATA}/inputs/samudrace2-cm4/ic/0244-01-06T000000/atmosphere/initial_condition.nc",
+        "${DATA}/inputs/samudrace2-cm4/ic/0301-01-01T000000/atmosphere/initial_condition.nc",
+        "${DATA}/inputs/samudrace2-cm4/ic/0001-01-06T000000/atmosphere/initial_condition.nc"
+      ],
+      "ocean_ic_files": [
+        "${DATA}/inputs/samudrace2-cm4/ic/0244-01-06T000000/ocean/initial_condition.nc",
+        "${DATA}/inputs/samudrace2-cm4/ic/0301-01-01T000000/ocean/initial_condition.nc",
+        "${DATA}/inputs/samudrace2-cm4/ic/0001-01-06T000000/ocean/initial_condition.nc"
+      ],
+      "ic_sha256": {
+        "${DATA}/inputs/samudrace2-cm4/ic/0244-01-06T000000/atmosphere/initial_condition.nc": "5ff00fe4c0240529f4b648eceb85088a072c03bd1b9d0a62bf2e9e46ad162dd8",
+        "${DATA}/inputs/samudrace2-cm4/ic/0301-01-01T000000/atmosphere/initial_condition.nc": "fac66c4308995a14df14c268d8bbcbd0de535a56ca2f3c059c9aff963d3fafe1",
+        "${DATA}/inputs/samudrace2-cm4/ic/0001-01-06T000000/atmosphere/initial_condition.nc": "c92cb21777041575976ce643bc2265ca8965c21a9d56ee70a60f1b2f1a6423f0"
+      },
+      "ocean_ic_sha256": {
+        "${DATA}/inputs/samudrace2-cm4/ic/0244-01-06T000000/ocean/initial_condition.nc": "9485790fd7399a08d59ce809a3f649b20e30067320331f7ae10c57d97eed90e9",
+        "${DATA}/inputs/samudrace2-cm4/ic/0301-01-01T000000/ocean/initial_condition.nc": "8b839f9bd5d0b27e3ffde84e523618e5218a494dc8d77d6361fe084becd5382c",
+        "${DATA}/inputs/samudrace2-cm4/ic/0001-01-06T000000/ocean/initial_condition.nc": "fb41332b7333adc8a0485b7e1edc5bc9c6141aaf10fb4649dbf47990ac82f0be"
+      },
+      "forcing_sets": [
+        {
+          "name": "piControl",
+          "dir": "${DATA}/inputs/samudrace2-cm4/forcing",
+          "window": [
+            "0244-01-06T00:00:00",
+            "0451-01-01T00:00:00"
+          ],
+          "file_pattern": "atmosphere_piControl_0244.nc",
+          "ocean_dir": "${DATA}/inputs/samudrace2-cm4/forcing",
+          "ocean_file_pattern": "ocean_piControl_0244.nc",
+          "ic_files": [
+            "${DATA}/inputs/samudrace2-cm4/ic/0244-01-06T000000/atmosphere/initial_condition.nc",
+            "${DATA}/inputs/samudrace2-cm4/ic/0301-01-01T000000/atmosphere/initial_condition.nc"
+          ],
+          "ocean_ic_files": [
+            "${DATA}/inputs/samudrace2-cm4/ic/0244-01-06T000000/ocean/initial_condition.nc",
+            "${DATA}/inputs/samudrace2-cm4/ic/0301-01-01T000000/ocean/initial_condition.nc"
+          ],
+          "repeat_period_hours": 8760,
+          "repeat_base_start": "0244-01-06T00:00:00"
+        },
+        {
+          "name": "1pctCO2",
+          "dir": "${DATA}/inputs/samudrace2-cm4/forcing",
+          "window": [
+            "0001-01-06T00:00:00",
+            "0140-01-01T00:00:00"
+          ],
+          "file_pattern": "atmosphere_1pctCO2_0001.nc",
+          "ocean_dir": "${DATA}/inputs/samudrace2-cm4/forcing",
+          "ocean_file_pattern": "ocean_1pctCO2_0001.nc",
+          "ic_files": [
+            "${DATA}/inputs/samudrace2-cm4/ic/0001-01-06T000000/atmosphere/initial_condition.nc"
+          ],
+          "ocean_ic_files": [
+            "${DATA}/inputs/samudrace2-cm4/ic/0001-01-06T000000/ocean/initial_condition.nc"
+          ],
+          "repeat_period_hours": 8760,
+          "repeat_base_start": "0001-01-06T00:00:00",
+          "series_file_pattern": "carbon_dioxide_1pctCO2_0001-0139.nc"
+        },
+        {
+          "name": "abrupt4xCO2",
+          "dir": "${DATA}/inputs/samudrace2-cm4/forcing",
+          "window": [
+            "0301-01-01T00:00:00",
+            "0451-01-01T00:00:00"
+          ],
+          "file_pattern": "atmosphere_piControl_0244.nc",
+          "ocean_dir": "${DATA}/inputs/samudrace2-cm4/forcing",
+          "ocean_file_pattern": "ocean_piControl_0244.nc",
+          "ic_files": [
+            "${DATA}/inputs/samudrace2-cm4/ic/0301-01-01T000000/atmosphere/initial_condition.nc"
+          ],
+          "ocean_ic_files": [
+            "${DATA}/inputs/samudrace2-cm4/ic/0301-01-01T000000/ocean/initial_condition.nc"
+          ],
+          "repeat_period_hours": 8760,
+          "repeat_base_start": "0244-01-06T00:00:00",
+          "constants": {
+            "carbon_dioxide": 1137.048
+          }
+        }
+      ],
+      "required_files": [
+        "models/samudrace2-cm4/samudrACE2_CM4_ckpt.tar",
+        "inputs/samudrace2-cm4/forcing/atmosphere_piControl_0244.nc",
+        "inputs/samudrace2-cm4/forcing/ocean_piControl_0244.nc",
+        "inputs/samudrace2-cm4/forcing/atmosphere_1pctCO2_0001.nc",
+        "inputs/samudrace2-cm4/forcing/carbon_dioxide_1pctCO2_0001-0139.nc",
+        "inputs/samudrace2-cm4/forcing/ocean_1pctCO2_0001.nc",
+        "inputs/samudrace2-cm4/ic/0244-01-06T000000/atmosphere/initial_condition.nc",
+        "inputs/samudrace2-cm4/ic/0244-01-06T000000/ocean/initial_condition.nc",
+        "inputs/samudrace2-cm4/ic/0301-01-01T000000/atmosphere/initial_condition.nc",
+        "inputs/samudrace2-cm4/ic/0301-01-01T000000/ocean/initial_condition.nc",
+        "inputs/samudrace2-cm4/ic/0001-01-06T000000/atmosphere/initial_condition.nc",
+        "inputs/samudrace2-cm4/ic/0001-01-06T000000/ocean/initial_condition.nc"
+      ],
+      "timestep_hours": 120,
+      "stochastic": true,
+      "default_n_ensemble_per_ic": 1,
+      "notes": "SamudrACE2-CM4 coupled atmosphere-ocean-sea-ice emulator of GFDL CM4.0 (Ai2, fme 2026.12.0 overlay, fme.coupled.inference), stochastic atmosphere, deterministic ocean; 120h (5-day) coupled step = 20x6h atmosphere steps, noleap calendar; scenarios piControl (default), 1pctCO2 (at most 139 years) and abrupt4xCO2 (CO2 1137.048 ppm, at most 150 years); one forcing year repeated via n_repeats."
+    },
+    {
       "name": "dlesym-v1.0",
       "family": "e2s-dlesym",
       "fme_module": "aimip.emu_job",

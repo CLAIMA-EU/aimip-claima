@@ -1,6 +1,7 @@
 """Offline tests for additional fme models, coupled configurations, and fetch-on-first-use:
-- Remaining 5 fme-family models: `ace2-som`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`
-- Dual fme runtime (`2026.5.1` base + `2026.10.0` overlay) and strict `fme.__version__` verification in `exec-fme`
+- Remaining 6 fme-family models: `ace2-som`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`, `samudrace2-cm4`
+  (more on the last one in `test_samudrace2.py`)
+- fme runtimes (`2026.5.1` base + `2026.10.0` and `2026.12.0` overlays) and strict `fme.__version__` verification in `exec-fme`
 - Coupled config builder (`fme.coupled.inference`), paired ocean ICs, `n_repeats`, `ICx3`, coupled spin/collect/restarts
 - Fetch-on-first-use (`aimip fetch -m X`, auto-fetch in `aimip run` & `aimip ic spin`, `--no-fetch`, `fcntl.flock` concurrency)
 - Coupled `status` and `summary` (`Tat2m` + `ocean.sst`)
@@ -28,6 +29,8 @@ from aimip.cli import main
 from aimip.errors import ConfigError, RegistryError, ValidationError
 from aimip.lora import sha256_file
 from aimip.registry import (
+    SAMUDRACE2_CM4_FORCING_FILES,
+    SAMUDRACE2_CM4_IC_SLUGS,
     SAMUDRACE_CM4_IC_SLUGS,
     build_default_registry_payload,
     load_registry,
@@ -149,7 +152,7 @@ def _populate_extra_fme_data_tree_and_lock(
     yc: SetupYearConfig,
     lock_out_path: pathlib.Path,
 ) -> dict[str, Any]:
-    """Create a realistic offline HF mirror + exact `aimip.lock` for the 5 coupled/scenario fme models (`ace2-som`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`)."""
+    """Create a realistic offline HF mirror + exact `aimip.lock` for the 6 coupled/scenario fme models (`ace2-som`, `ace2s`, `hiro-acev2`, `samudrace-cm4`, `samudrace-e3smv3`, `samudrace2-cm4`)."""
     # 1. Checkpoints & non-LFS reference YAMLs
     blobs: list[tuple[str, str, bytes]] = [
         ("allenai/ACE2-SOM", "ace2_som_ckpt.tar", b"CKPT_ACE2_SOM_BYTES"),
@@ -176,6 +179,11 @@ def _populate_extra_fme_data_tree_and_lock(
             "allenai/SamudrACE-E3SMv3",
             "inference-config.yaml",
             b"# samudrace-e3smv3 ref\nn_coupled_steps: 4\n",
+        ),
+        ("allenai/SamudrACE2-CM4", "samudrACE2_CM4_ckpt.tar", b"CKPT_SAMUDRACE2_CM4"),
+        *(
+            ("allenai/SamudrACE2-CM4", f"inference_config_{scen}.yaml", f"# {scen} ref\n".encode("ascii"))
+            for scen in ("piControl", "1pctCO2", "abrupt4xCO2")
         ),
     ]
     for repo, rel, data in blobs:
@@ -276,9 +284,29 @@ def _populate_extra_fme_data_tree_and_lock(
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_bytes(f"FORCING_E3SMV3_{f_name}".encode("ascii"))
 
-    # Build lock file matching `build_artifact_catalog(years=yc)` for the 5 coupled/scenario fme models,
-    # keeping `sha256: null` + `pin_after_first_fetch: True` on the 4 non-LFS reference YAMLs!
-    extra_fme_models = {"ace2-som", "ace2s", "hiro-acev2", "samudrace-cm4", "samudrace-e3smv3"}
+    # 6. `samudrace2-cm4`: three coupled ICs (upstream directory names with `:`), one forcing year per scenario
+    s2_root = hf_mirror / "allenai/SamudrACE2-CM4"
+    for f_name in SAMUDRACE2_CM4_FORCING_FILES:
+        fp = s2_root / "forcing_data" / f_name
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_bytes(f"FORCING_SAMUDRACE2_{f_name}".encode("ascii"))
+    for s_idx, (upstream_ts, _slug) in enumerate(SAMUDRACE2_CM4_IC_SLUGS):
+        for r_idx, (realm, var_names) in enumerate(
+            (("atmosphere", ("TMP2m", "PRESsfc")), ("ocean", ("sst", "thetao_0", "sea_ice_volume")))
+        ):
+            write_fake_ic_netcdf(
+                s2_root / "initial_conditions" / upstream_ts / realm / "initial_condition.nc",
+                [upstream_ts],
+                calendar="noleap",
+                sample_dim="sample",
+                spatial_dims=("lat", "lon"),
+                var_names=var_names,
+                seed=100 + 2 * s_idx + r_idx,
+            )
+
+    # Build lock file matching `build_artifact_catalog(years=yc)` for the 6 coupled/scenario fme models,
+    # keeping `sha256: null` + `pin_after_first_fetch: True` on the non-LFS reference YAMLs!
+    extra_fme_models = {"ace2-som", "ace2s", "hiro-acev2", "samudrace-cm4", "samudrace-e3smv3", "samudrace2-cm4"}
     cat = build_artifact_catalog(years=yc)
     lock_files: dict[str, Any] = {}
     for rel_path, spec in cat.items():
@@ -330,7 +358,7 @@ def test_registry_default_and_lock_contract_for_all_models(
 
     reg = load_registry(data_dir=str(data_dir))
     assert tuple(reg.keys()) == CANONICAL_MODELS
-    assert len(reg) == len(CANONICAL_MODELS) == 22
+    assert len(reg) == len(CANONICAL_MODELS) == 23
 
     expected_meta = {
         "ace2-era5": ("2026.5.1", "fme.ace.inference", "proleptic_gregorian", 6, False),
@@ -343,6 +371,7 @@ def test_registry_default_and_lock_contract_for_all_models(
         "hiro-acev2": ("2026.10.0", "fme.ace.inference", "julian", 6, True),
         "samudrace-cm4": ("2026.5.1", "fme.coupled.inference", "noleap", 120, False),
         "samudrace-e3smv3": ("2026.10.0", "fme.coupled.inference", "noleap", 120, True),
+        "samudrace2-cm4": ("2026.12.0", "fme.coupled.inference", "noleap", 120, True),
     }
     expected_emu = {   # (family, timestep_hours, stochastic, forcing sets)
         "dlesym-v1.0": ("e2s-dlesym", 6, False, ["era5-initial-state"]),
@@ -1040,7 +1069,7 @@ def _install_fake_fme_package(
     *,
     version: str,
 ) -> pathlib.Path:
-    """Create a synthetic `fme` package (`2026.5.1` or `2026.10.0`) supporting both `fme.ace.inference` and `fme.coupled.inference`."""
+    """Create a synthetic `fme` package (`2026.5.1`, `2026.10.0` or `2026.12.0`) supporting both `fme.ace.inference` and `fme.coupled.inference`."""
     pkg = site_root / "fme"
     (pkg / "core").mkdir(parents=True, exist_ok=True)
     (pkg / "ace" / "inference").mkdir(parents=True, exist_ok=True)

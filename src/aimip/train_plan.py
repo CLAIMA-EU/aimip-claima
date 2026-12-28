@@ -127,6 +127,8 @@ def check_train_model_name(model: str) -> None:
                               field="model")
     if model == "dlesym-v1.1":
         raise ValidationError(f"{model}: no public ensemble CRPS training recipe for this release.", field="model")
+    if model == "samudrace2-cm4":
+        raise ValidationError(f"{model}: aimip train does not support this model yet (fme 2026.12.0).", field="model")
 
 
 @contextmanager

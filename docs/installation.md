@@ -27,7 +27,7 @@ These pages describe the development version on `main`. For the latest release, 
 | an NVIDIA GPU: A100, H100, GH200 or newer | `nvidia-smi` on a GPU node |
 | an NVIDIA driver for CUDA 13.0 or newer | `nvidia-smi` shows `CUDA Version: 13.0` (or higher) in its first lines (older CUDA 12.x drivers: see [Special situations](#special-situations)) |
 | a container runtime (Apptainer, Singularity, Docker or Podman), **or** Python 3.12 with `venv` (`python3.12 -m venv --help`) | `apptainer --version`, `singularity --version`, `docker --version`, `podman --version`, `python3.12 --version` |
-| disk space: ~10 GB for the software in container mode (~25 GB while `--build` runs) or ~15–35 GB in native mode, plus the models you use (20 GB for the first test model, ~250 GB / ~230 GiB on disk for all 22 models) | `df -h /big/disk` |
+| disk space: ~10 GB for the software in container mode (~25 GB while `--build` runs) or ~15–35 GB in native mode, plus the models you use (20 GB for the first test model, ~250 GB / ~230 GiB on disk for all 23 models) | `df -h /big/disk` |
 | internet access where you install and where you prepare runs (none at all: see [clusters without internet](#clusters-without-internet-for-example-marenostrum-5)) | `python3 -c "import urllib.request; urllib.request.urlopen('https://huggingface.co')"` |
 | `bash`, `git`, `python3` (3.8 or newer, for the installer itself), `tar`, `sha256sum` | |
 
@@ -49,7 +49,7 @@ Both modes give the same `aimip` command, the same run directories and, in our t
 ## 3. Choose two directories
 
 - **The prefix** holds the software and the model data. Put it on a large disk, not in a home directory with a
-  small quota: all 22 models take about 250 GB (~230 GiB) on disk (~175 GB / ~163 GiB downloaded).
+  small quota: all 23 models take about 250 GB (~230 GiB) on disk (~175 GB / ~163 GiB downloaded).
 - **The run root** is where your runs are written. A ten-year run writes tens of gigabytes. A scratch file system is
   fine, but copy results you want to keep if your site deletes old files there.
 
@@ -143,7 +143,7 @@ The `--site`, `--partition` and `--account` options are the same as in 5a (`--si
 
 | option | models | extra |
 |---|---|---|
-| none | the Ai2 models: the ACE family and SamudrACE | |
+| none | the Ai2 models: the ACE family, SamudrACE and SamudrACE2 | |
 | `--with-emu` | also DLESyM, ArchesClimate-SSP, ArchesWeather and ArchesWeatherGen, Samudra-OM4, MD-1.5, cBottle-3d | needs a C/C++ compiler |
 | `--with-camulator` | also CAMulator | a separate x86_64 environment (needs a C/C++ compiler; PyTorch 2.4.1 for CUDA 12.1 — A100/H100 only, not ARM or Blackwell) |
 | `--with-sdyff` | also Spherical DYffusion | a separate x86_64 environment (needs a C/C++ compiler; PyTorch 2.4.1 for CUDA 12.1 — A100/H100 only, not ARM or Blackwell) |
@@ -214,7 +214,7 @@ every file and prints what it downloads. To download in advance:
 
 ```bash
 aimip fetch -m ace2-era5           # one model
-aimip setup --models all           # all 22 models: ~175 GB (~163 GiB) of downloads, ~250 GB (~230 GiB) on disk
+aimip setup --models all           # all 23 models: ~175 GB (~163 GiB) of downloads, ~250 GB (~230 GiB) on disk
 ```
 
 On clusters that limit work on login nodes, run `aimip setup` in a CPU job if your compute nodes have internet access, or on a login or data-transfer node otherwise. `aimip show <model>` shows whether a
@@ -224,7 +224,7 @@ model is installed and how much it needs.
 |---|---|
 | `ace2-era5` | 20.5 GiB |
 | `ace2-shield`, `ace2s-shield-plus`, `hiro-ace`, `ace2-eamv3` | checkpoints of 1.7–3.0 GiB each, plus the files their forcing is built from (SHiELD forcing 20.3 GiB, AIMIP SST 4.3 GiB, EAMv3 files 4.3 GiB) |
-| `ace2-som` 8.7 · `ace2s` 7.6 · `hiro-acev2` 8.9 · `samudrace-cm4` 3.1 · `samudrace-e3smv3` 2.5 GiB | |
+| `ace2-som` 8.7 · `ace2s` 7.6 · `hiro-acev2` 8.9 · `samudrace-cm4` 3.1 · `samudrace-e3smv3` 2.5 · `samudrace2-cm4` 2.0 GiB | |
 | `dlesym-v1.0` 0.16 · `dlesym-v1.1` 0.04 · `dlesym-v0-isccp` 0.29 GiB | plus 0.4 GB of ERA5 initial state for each run |
 | `dlesym-aimip` | the `dlesym-v0-isccp` files plus the AIMIP SST forcing (4.3 GiB, shared with the ACE models that use it) |
 | `archesclimate-ssp` | 33.5 GiB (both scenarios) |

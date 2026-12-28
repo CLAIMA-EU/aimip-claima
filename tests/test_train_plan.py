@@ -878,6 +878,7 @@ def test_plan_validation_rejects_missing_malformed_and_unsupported_models(
         ("neuralgcm-0.7", "private Google modules"),
         ("neuralgcm-2.8", "private Google modules"),
         ("dlesym-v1.1", "CRPS"),
+        ("samudrace2-cm4", "does not support this model yet"),
     ):
         with pytest.raises(ValidationError, match=expected_msg):
             build_train_plan(
@@ -2009,6 +2010,8 @@ def test_partner_native_profile_without_overlay_reports_2026_10_requirement(
     monkeypatch.setenv("AIMIP_IMAGE_SHA", "native")
     monkeypatch.delenv("AIMIP_REGISTRY", raising=False)
     monkeypatch.delenv("AIMIP_FME_2026_10_OVERLAY", raising=False)
+    # The container image has the overlay at its default place, and the suite also runs there.
+    monkeypatch.setattr("aimip.runner.DEFAULT_FME_OVERLAY_ROOT", str(tmp_path / "no-overlays"))
 
     site = load_preset("mn5")
     site["slurm"]["account"] = "ehpc01"

@@ -51,6 +51,20 @@ if TYPE_CHECKING:
     from .runner import SlurmOptions
 
 
+# fme >= 2026.10.0 embeds in restart.nc what the model carries besides its fields: the noise generator and the reference
+# dry-air mass, under variables with this prefix, marked by a global attribute (fme/ace/data_loading/batch_data.py).
+FME_STATE_PREFIX = "_fme_state__"
+FME_NOISE_STATE_VARIABLE = f"{FME_STATE_PREFIX}stepper__random_state.generator_state"
+FME_STATE_MARKER = "_fme_schema_version"
+
+
+def _without_fme_state(ds: Any) -> Any:
+    """Return *ds* as a plain initial state: fme then seeds the noise from the configuration."""
+    out = ds.drop_vars([name for name in ds.variables if str(name).startswith(FME_STATE_PREFIX)])
+    out.attrs = {k: v for k, v in ds.attrs.items() if k != FME_STATE_MARKER}
+    return out
+
+
 @dataclasses.dataclass(frozen=True)
 class ICFileInfo:
     """Metadata decoded from an fme-compatible initial-condition netCDF file."""
@@ -65,6 +79,7 @@ class ICFileInfo:
     spatial_dims: tuple[str, str] | None
     grid_shape: tuple[int, int] | None
     has_sample_coord: bool = False
+    has_noise_state: bool = False   # an fme restart that carries its noise generator
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +95,7 @@ class ICFileInfo:
             ),
             "grid_shape": list(self.grid_shape) if self.grid_shape is not None else None,
             "has_sample_coord": self.has_sample_coord,
+            "has_noise_state": self.has_noise_state,
         }
 
 
@@ -138,8 +154,9 @@ def inspect_ic_file(path: str) -> ICFileInfo:
             var_names: list[str] = []
             spatial_dims: tuple[str, str] | None = None
             grid_shape: tuple[int, int] | None = None
+            has_noise_state = FME_NOISE_STATE_VARIABLE in ds.data_vars
             for name, da in ds.data_vars.items():
-                if name == "time":
+                if name == "time" or str(name).startswith(FME_STATE_PREFIX):
                     continue
                 if da.ndim == 3 and da.shape[0] == n_samples:
                     var_names.append(str(name))
@@ -182,6 +199,7 @@ def inspect_ic_file(path: str) -> ICFileInfo:
         spatial_dims=spatial_dims,
         grid_shape=grid_shape,
         has_sample_coord=has_sample_coord,
+        has_noise_state=has_noise_state,
     )
 
 
@@ -736,7 +754,7 @@ def _merge_restart_files(
             decode_times=CFDatetimeCoder(use_cftime=True),
             decode_timedelta=False,
         ) as ref_ds:
-            ref_ds.load()
+            ref_ds = _without_fme_state(ref_ds.load())
             ref_sample_dim = str(ref_ds["time"].dims[0])
             if ref_calendar is None and ref_ds["time"].shape[0] > 0:
                 ref_calendar = getattr(ref_ds["time"].values[0], "calendar", None)
@@ -791,7 +809,7 @@ def _merge_restart_files(
             decode_times=CFDatetimeCoder(use_cftime=True),
             decode_timedelta=False,
         ) as ds:
-            loaded = ds.load()
+            loaded = _without_fme_state(ds.load())
             if "time" not in loaded:
                 raise ValidationError(f"Restart file {restart_path} is missing 'time' variable.")
             if loaded["time"].ndim != 1 or loaded["time"].shape[0] != 1:
@@ -1273,6 +1291,9 @@ def replicate_ic_for_ensemble(
     (`fme/ace/registry/stochastic_sfno.py:110-127`) draws independent stochastic
     noise per batch sample (`x.shape[0] == K`) at every step.
 
+    The state that fme embeds in a restart besides the fields (noise generator, dry-air mass) is left out: the copy is a
+    plain initial state and its noise starts from the run's `--seed`.
+
     Preserves all horizontal dimension names (`latitude`/`longitude`, `grid_yt`/`grid_xt`,
     `lat`/`lon`), coordinate values/attrs, scalar auxiliary variables (`ak_*`/`bk_*`),
     and CF calendar/units without writing wallclock timestamps.
@@ -1300,7 +1321,7 @@ def replicate_ic_for_ensemble(
         decode_times=CFDatetimeCoder(use_cftime=True),
         decode_timedelta=False,
     ) as src_ds:
-        loaded = src_ds.load()
+        loaded = _without_fme_state(src_ds.load())
         if "time" not in loaded:
             raise ValidationError(f"IC file {validated_src} has no 'time' variable.")
         time_da = loaded["time"]

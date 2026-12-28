@@ -865,8 +865,8 @@ def test_coupled_models_plans_and_unfetched_hint(
     with pytest.raises(ValueError, match=r"aimip fetch -m ace2s"):
         backend.list_ics("ace2s")
 
-    # Fetch all 5 coupled/scenario fme models and verify coupled nested `data_writer` outputs + spin + collect.
-    assert cli_main(["fetch", "-m", "ace2-som,ace2s,hiro-acev2,samudrace-cm4,samudrace-e3smv3", "--json"]) == 0
+    # Fetch all 6 coupled/scenario fme models and verify coupled nested `data_writer` outputs + spin + collect.
+    assert cli_main(["fetch", "-m", "ace2-som,ace2s,hiro-acev2,samudrace-cm4,samudrace-e3smv3,samudrace2-cm4", "--json"]) == 0
     capsys.readouterr()
 
     som_1x = backend.plan_run("ace2-som", "2032-01-01T00:00:00", 4)
@@ -890,6 +890,10 @@ def test_coupled_models_plans_and_unfetched_hint(
         "ocean": {"monthly": True, "prediction": False},
         "atmosphere": {"monthly": True, "prediction": False},
     }
+
+    cm4v2 = backend.plan_run("samudrace2-cm4", "0301-01-01T00:00:00", 6, members=2, forcing_set="abrupt4xCO2")
+    assert cm4v2["runs"][0]["members"] == 2
+    assert cm4v2["runs"][0]["forcing_set"]["name"] == "abrupt4xCO2"
 
     cm4_spin = backend.plan_spin(
         "samudrace-cm4",

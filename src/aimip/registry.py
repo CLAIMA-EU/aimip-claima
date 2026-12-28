@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import re
 from collections.abc import Sequence
@@ -43,7 +44,16 @@ ALLOWED_FME_MODULES: tuple[str, ...] = (
     "fme.coupled.inference",
     "aimip.emu_job",
 )
-SUPPORTED_FME_VERSIONS: tuple[str, ...] = ("2026.5.1", "2026.10.0")
+SUPPORTED_FME_VERSIONS: tuple[str, ...] = ("2026.5.1", "2026.10.0", "2026.12.0")
+# Newer fme versions live in overlay directories next to the main environment (which holds 2026.5.1):
+# version -> (environment variable naming the overlay, directory name under the prefix or /opt/aimip).
+FME_OVERLAYS: dict[str, tuple[str, str]] = {
+    "2026.10.0": ("AIMIP_FME_2026_10_OVERLAY", "overlay-fme-2026.10.0"),
+    "2026.12.0": ("AIMIP_FME_2026_12_OVERLAY", "overlay-fme-2026.12.0"),
+}
+# `InferenceConfig.seed` exists from 2026.10.0 on; aimip-claima repeats a forcing year (`n_repeats`) with these versions.
+FME_VERSIONS_WITH_CONFIG_SEED: tuple[str, ...] = ("2026.10.0", "2026.12.0")
+FME_VERSIONS_WITH_REPEATS: tuple[str, ...] = ("2026.5.1", "2026.12.0")
 SUPPORTED_CALENDARS: tuple[str, ...] = (
     "proleptic_gregorian",
     "julian",
@@ -55,6 +65,7 @@ SUPPORTED_CALENDARS: tuple[str, ...] = (
 )
 
 _SAFE_FILE_PATTERN_RE = re.compile(r"^[A-Za-z0-9._*+-]+$")
+_FORCING_VARIABLE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 
 REQUIRED_MODEL_KEYS = frozenset(
     {
@@ -120,6 +131,11 @@ MODEL_IC_PROVENANCE: dict[str, str] = {
         "(SamudrACE-E3SMv3-ICx3-train_{atmosphere,ocean}_ic.nc at 0425-01-03T12:00:00) "
         "from allenai/SamudrACE-E3SMv3."
     ),
+    "samudrace2-cm4": (
+        "Paired coupled atmosphere + ocean + sea-ice states from allenai/SamudrACE2-CM4: CM4 piControl states of "
+        "0244-01-06 (piControl) and 0301-01-01 (abrupt4xCO2, also offered as a piControl start) and the CM4 1pctCO2 "
+        "state of 0001-01-06, staged at colon-free local paths."
+    ),
     "dlesym-v1.0": "ERA5 state at --start fetched from ARCO-ERA5 at prepare time (no shipped IC).",
     "dlesym-v1.1": "ERA5 state at --start fetched from ARCO-ERA5 at prepare time (no shipped IC).",
     "dlesym-v0-isccp": "ERA5 state at --start fetched from ARCO-ERA5 at prepare time (no shipped IC).",
@@ -166,6 +182,20 @@ SAMUDRACE_CM4_IC_SLUGS: tuple[tuple[str, str], ...] = (
     ("0151-01-06T00:00:00", "0151-01-06T000000"),
 )
 
+SAMUDRACE2_CM4_IC_SLUGS: tuple[tuple[str, str], ...] = (
+    ("0244-01-06T00:00:00", "0244-01-06T000000"),
+    ("0301-01-01T00:00:00", "0301-01-01T000000"),
+    ("0001-01-06T00:00:00", "0001-01-06T000000"),
+)
+SAMUDRACE2_CM4_FORCING_FILES: tuple[str, ...] = (
+    "atmosphere_piControl_0244.nc",
+    "ocean_piControl_0244.nc",
+    "atmosphere_1pctCO2_0001.nc",
+    "carbon_dioxide_1pctCO2_0001-0139.nc",
+    "ocean_1pctCO2_0001.nc",
+)
+SAMUDRACE2_CM4_4XCO2 = 1137.048  # ppm, 4x the piControl level, as in the authors' inference_config_abrupt4xCO2.yaml
+
 
 def get_model_ic_provenance(model_name: str, notes: str = "") -> str:
     """Return scientific provenance note for a model's shipped initial conditions."""
@@ -204,8 +234,12 @@ class ForcingSet:
     """A contiguous forcing dataset directory covering `window = (first, last)`.
 
     Optional coupled / scenario fields (`file_pattern`, `ocean_dir`, `ocean_file_pattern`,
-    `ic_files`, `ocean_ic_files`, `repeat_period_hours`, `repeat_base_start`) default to
-    `None`/`()` so single-component registries serialize and parse unchanged.
+    `ic_files`, `ocean_ic_files`, `repeat_period_hours`, `repeat_base_start`, `series_file_pattern`,
+    `constants`) default to `None`/`()` so single-component registries serialize and parse unchanged.
+
+    `repeat_*` repeat one forcing year over the run, for the atmosphere and for the ocean files if `ocean_dir` is set.
+    `series_file_pattern` names a file in `dir` that covers the whole window (the CO2 series of 1pctCO2) and is merged
+    over the repeated year. `constants` replaces atmosphere forcing variables by one number (abrupt4xCO2).
     """
 
     name: str
@@ -218,6 +252,8 @@ class ForcingSet:
     ocean_ic_files: tuple[str, ...] = ()
     repeat_period_hours: int | None = None
     repeat_base_start: str | None = None
+    series_file_pattern: str | None = None
+    constants: tuple[tuple[str, float], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -239,6 +275,10 @@ class ForcingSet:
             out["repeat_period_hours"] = self.repeat_period_hours
         if self.repeat_base_start is not None:
             out["repeat_base_start"] = self.repeat_base_start
+        if self.series_file_pattern is not None:
+            out["series_file_pattern"] = self.series_file_pattern
+        if self.constants:
+            out["constants"] = dict(self.constants)
         return out
 
 
@@ -514,6 +554,34 @@ def _parse_forcing_set(
         except ValidationError as exc:
             raise RegistryError(str(exc)) from exc
 
+    series_file_pattern: str | None = None
+    if raw_fs.get("series_file_pattern") is not None:
+        series_file_pattern = _validate_file_pattern(
+            raw_fs["series_file_pattern"], label=f"{label_prefix}.series_file_pattern"
+        )
+        if file_pattern is None or repeat_period_hours is None or repeat_base_start is None:
+            raise RegistryError(
+                f"{label_prefix}: series_file_pattern needs file_pattern, repeat_period_hours and repeat_base_start "
+                "(the forcing year it is merged over)."
+            )
+
+    constants: list[tuple[str, float]] = []
+    if raw_fs.get("constants") is not None:
+        raw_constants = raw_fs["constants"]
+        if not isinstance(raw_constants, dict) or not raw_constants:
+            raise RegistryError(f"{label_prefix}.constants must be a non-empty object when provided.")
+        for var_name, value in raw_constants.items():
+            if not isinstance(var_name, str) or not _FORCING_VARIABLE_RE.match(var_name):
+                raise RegistryError(f"{label_prefix}.constants: invalid variable name {var_name!r}.")
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise RegistryError(f"{label_prefix}.constants[{var_name!r}] must be a finite number.")
+            constants.append((var_name, float(value)))
+
+    if not is_coupled and (series_file_pattern is not None or constants):
+        raise RegistryError(
+            f"{label_prefix}: series_file_pattern and constants are only valid for coupled models."
+        )
+
     return ForcingSet(
         name=fs_name,
         dir=fs_dir,
@@ -525,6 +593,8 @@ def _parse_forcing_set(
         ocean_ic_files=fs_ocean_ic_files,
         repeat_period_hours=repeat_period_hours,
         repeat_base_start=repeat_base_start,
+        series_file_pattern=series_file_pattern,
+        constants=tuple(constants),
     )
 
 
@@ -793,7 +863,7 @@ def build_default_registry_payload(
     *,
     root_placeholder: str = DATA_PLACEHOLDER,
 ) -> dict[str, Any]:
-    """Construct the canonical registry JSON payload (10 fme models + 7 DLESyM/ArchesClimate/ArchesWeather models) with `${DATA}/...` paths and SHA-256s."""
+    """Construct the canonical registry JSON payload (11 fme models + 7 DLESyM/ArchesClimate/ArchesWeather models) with `${DATA}/...` paths and SHA-256s."""
     p = root_placeholder.rstrip("/")
 
     era5_hist_rels = [f"inputs/ace2-era5/amip-hist/forcing_{y}.nc" for y in range(1979, 2015)]
@@ -819,6 +889,29 @@ def build_default_registry_payload(
         for _, slug in SAMUDRACE_CM4_IC_SLUGS
     ]
     cm4_0311_slugs = [slug for ts, slug in SAMUDRACE_CM4_IC_SLUGS if not ts.startswith("0151")]
+
+    cm4v2 = "inputs/samudrace2-cm4"
+    cm4v2_ic_rels = {
+        ts: (f"{cm4v2}/ic/{slug}/atmosphere/initial_condition.nc", f"{cm4v2}/ic/{slug}/ocean/initial_condition.nc")
+        for ts, slug in SAMUDRACE2_CM4_IC_SLUGS
+    }
+
+    def cm4v2_forcing_set(name: str, scenario: str, window: list[str], starts: Sequence[str], **extra: Any) -> dict[str, Any]:
+        """One scenario: the atmosphere and ocean forcing year of *scenario*, repeated from its first time."""
+        label = {"piControl": "0244", "1pctCO2": "0001"}[scenario]
+        return {
+            "name": name,
+            "dir": f"{p}/{cm4v2}/forcing",
+            "window": window,
+            "file_pattern": f"atmosphere_{scenario}_{label}.nc",
+            "ocean_dir": f"{p}/{cm4v2}/forcing",
+            "ocean_file_pattern": f"ocean_{scenario}_{label}.nc",
+            "ic_files": [f"{p}/{cm4v2_ic_rels[ts][0]}" for ts in starts],
+            "ocean_ic_files": [f"{p}/{cm4v2_ic_rels[ts][1]}" for ts in starts],
+            "repeat_period_hours": 8760,
+            "repeat_base_start": f"{label}-01-06T00:00:00",
+            **extra,
+        }
 
     all_entries: list[dict[str, Any]] = [
         {
@@ -1210,6 +1303,52 @@ def build_default_registry_payload(
             "stochastic": True,
             "default_n_ensemble_per_ic": 1,
             "notes": "SamudrACE-E3SMv3 stochastic coupled atmosphere-ocean piControl emulator (Ai2, fme 2026.10.0 overlay, fme.coupled.inference); 120h (5-day) coupled step = 20x6h atmosphere steps, noleap calendar; 1-year native forcing (max 72 coupled steps; fme 2026.10.0 has no n_repeats) + 3-state ICx3 at 0425-01-03T12:00:00.",
+        },
+        {
+            "name": "samudrace2-cm4",
+            "family": "fme",
+            "fme_version": "2026.12.0",
+            "fme_module": "fme.coupled.inference",
+            "calendar": "noleap",
+            "checkpoint": f"{p}/models/samudrace2-cm4/samudrACE2_CM4_ckpt.tar",
+            "checkpoint_sha256": "b642d79cf41d7459fd2d8e4a1726c0a29dc5bf985525e61ae8c380713de3c820",
+            "ic_files": [f"{p}/{atmos}" for atmos, _ in cm4v2_ic_rels.values()],
+            "ocean_ic_files": [f"{p}/{ocean}" for _, ocean in cm4v2_ic_rels.values()],
+            "ic_sha256": {
+                f"{p}/{cm4v2}/ic/0244-01-06T000000/atmosphere/initial_condition.nc": "5ff00fe4c0240529f4b648eceb85088a072c03bd1b9d0a62bf2e9e46ad162dd8",
+                f"{p}/{cm4v2}/ic/0301-01-01T000000/atmosphere/initial_condition.nc": "fac66c4308995a14df14c268d8bbcbd0de535a56ca2f3c059c9aff963d3fafe1",
+                f"{p}/{cm4v2}/ic/0001-01-06T000000/atmosphere/initial_condition.nc": "c92cb21777041575976ce643bc2265ca8965c21a9d56ee70a60f1b2f1a6423f0",
+            },
+            "ocean_ic_sha256": {
+                f"{p}/{cm4v2}/ic/0244-01-06T000000/ocean/initial_condition.nc": "9485790fd7399a08d59ce809a3f649b20e30067320331f7ae10c57d97eed90e9",
+                f"{p}/{cm4v2}/ic/0301-01-01T000000/ocean/initial_condition.nc": "8b839f9bd5d0b27e3ffde84e523618e5218a494dc8d77d6361fe084becd5382c",
+                f"{p}/{cm4v2}/ic/0001-01-06T000000/ocean/initial_condition.nc": "fb41332b7333adc8a0485b7e1edc5bc9c6141aaf10fb4649dbf47990ac82f0be",
+            },
+            # piControl first: it is the default where windows overlap. Its window ends with abrupt4xCO2's, so that a
+            # control of the same length can start from the same 0301 state.
+            "forcing_sets": [
+                cm4v2_forcing_set(
+                    "piControl", "piControl", ["0244-01-06T00:00:00", "0451-01-01T00:00:00"],
+                    ("0244-01-06T00:00:00", "0301-01-01T00:00:00"),
+                ),
+                cm4v2_forcing_set(
+                    "1pctCO2", "1pctCO2", ["0001-01-06T00:00:00", "0140-01-01T00:00:00"], ("0001-01-06T00:00:00",),
+                    series_file_pattern="carbon_dioxide_1pctCO2_0001-0139.nc",
+                ),
+                cm4v2_forcing_set(
+                    "abrupt4xCO2", "piControl", ["0301-01-01T00:00:00", "0451-01-01T00:00:00"], ("0301-01-01T00:00:00",),
+                    constants={"carbon_dioxide": SAMUDRACE2_CM4_4XCO2},
+                ),
+            ],
+            "required_files": [
+                "models/samudrace2-cm4/samudrACE2_CM4_ckpt.tar",
+                *(f"{cm4v2}/forcing/{fname}" for fname in SAMUDRACE2_CM4_FORCING_FILES),
+                *(rel for pair in cm4v2_ic_rels.values() for rel in pair),
+            ],
+            "timestep_hours": 120,
+            "stochastic": True,
+            "default_n_ensemble_per_ic": 1,
+            "notes": "SamudrACE2-CM4 coupled atmosphere-ocean-sea-ice emulator of GFDL CM4.0 (Ai2, fme 2026.12.0 overlay, fme.coupled.inference), stochastic atmosphere, deterministic ocean; 120h (5-day) coupled step = 20x6h atmosphere steps, noleap calendar; scenarios piControl (default), 1pctCO2 (at most 139 years) and abrupt4xCO2 (CO2 1137.048 ppm, at most 150 years); one forcing year repeated via n_repeats.",
         },
     ]
 

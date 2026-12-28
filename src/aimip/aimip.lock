@@ -2345,6 +2345,159 @@
         "revision": "b9abeb489154a9f7a4f776180122d64fdcf66cb5"
       }
     },
+    "models/samudrace2-cm4/samudrACE2_CM4_ckpt.tar": {
+      "size": 1274270091,
+      "sha256": "b642d79cf41d7459fd2d8e4a1726c0a29dc5bf985525e61ae8c380713de3c820",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "samudrACE2_CM4_ckpt.tar",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "models/samudrace2-cm4/inference_config_piControl.yaml": {
+      "size": 1381,
+      "sha256": "628e0f0f0364f5afd3f639bac799084ed6438483b70f7fc79b5db5f0edf0badd",
+      "pin_after_first_fetch": false,
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "inference_config_piControl.yaml",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "models/samudrace2-cm4/inference_config_1pctCO2.yaml": {
+      "size": 1589,
+      "sha256": "132e4473097df355c6ec334030681e2b2c90a85f77c7016e5ad24f940657d105",
+      "pin_after_first_fetch": false,
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "inference_config_1pctCO2.yaml",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "models/samudrace2-cm4/inference_config_abrupt4xCO2.yaml": {
+      "size": 1479,
+      "sha256": "2b256b23cb2ca405715f78eaf9880402e3bed324b829da521e9ef57edd6ae52b",
+      "pin_after_first_fetch": false,
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "inference_config_abrupt4xCO2.yaml",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/forcing/atmosphere_piControl_0244.nc": {
+      "size": 379252369,
+      "sha256": "4b8f8142877bfa768c7cc0e191a8acde7b02d4c3839c4531656168b399140d6d",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "forcing_data/atmosphere_piControl_0244.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/forcing/ocean_piControl_0244.nc": {
+      "size": 8404877,
+      "sha256": "0a8aa5ac4688ab35051b7749c862897e91a6569420b6feb85bae64412c845ab6",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "forcing_data/ocean_piControl_0244.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/forcing/atmosphere_1pctCO2_0001.nc": {
+      "size": 379245584,
+      "sha256": "52673969a6e17ba2b095d4b74afa65c589aba5e2b11451ad14cdcfd2041808f3",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "forcing_data/atmosphere_1pctCO2_0001.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/forcing/carbon_dioxide_1pctCO2_0001-0139.nc": {
+      "size": 2716865,
+      "sha256": "700c7c3051b98bd17b6e590605d6c41f1915c699219a9e223ea139f9b9d9e282",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "forcing_data/carbon_dioxide_1pctCO2_0001-0139.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/forcing/ocean_1pctCO2_0001.nc": {
+      "size": 8403332,
+      "sha256": "97673180242d63df84c07400cdc5e0f29f8be751d331495ee27e8d81e585b7a1",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "forcing_data/ocean_1pctCO2_0001.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/ic/0244-01-06T000000/atmosphere/initial_condition.nc": {
+      "size": 8853667,
+      "sha256": "5ff00fe4c0240529f4b648eceb85088a072c03bd1b9d0a62bf2e9e46ad162dd8",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "initial_conditions/0244-01-06T00:00:00/atmosphere/initial_condition.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/ic/0244-01-06T000000/ocean/initial_condition.nc": {
+      "size": 21620153,
+      "sha256": "9485790fd7399a08d59ce809a3f649b20e30067320331f7ae10c57d97eed90e9",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "initial_conditions/0244-01-06T00:00:00/ocean/initial_condition.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/ic/0301-01-01T000000/atmosphere/initial_condition.nc": {
+      "size": 8911487,
+      "sha256": "fac66c4308995a14df14c268d8bbcbd0de535a56ca2f3c059c9aff963d3fafe1",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "initial_conditions/0301-01-01T00:00:00/atmosphere/initial_condition.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/ic/0301-01-01T000000/ocean/initial_condition.nc": {
+      "size": 21820712,
+      "sha256": "8b839f9bd5d0b27e3ffde84e523618e5218a494dc8d77d6361fe084becd5382c",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "initial_conditions/0301-01-01T00:00:00/ocean/initial_condition.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/ic/0001-01-06T000000/atmosphere/initial_condition.nc": {
+      "size": 8911427,
+      "sha256": "c92cb21777041575976ce643bc2265ca8965c21a9d56ee70a60f1b2f1a6423f0",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "initial_conditions/0001-01-06T00:00:00/atmosphere/initial_condition.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
+    "inputs/samudrace2-cm4/ic/0001-01-06T000000/ocean/initial_condition.nc": {
+      "size": 21818138,
+      "sha256": "fb41332b7333adc8a0485b7e1edc5bc9c6141aaf10fb4649dbf47990ac82f0be",
+      "source": {
+        "kind": "hf",
+        "repo": "allenai/SamudrACE2-CM4",
+        "path": "initial_conditions/0001-01-06T00:00:00/ocean/initial_condition.nc",
+        "revision": "d8fa6d19ed4507fc3716213054904b212d271bed"
+      }
+    },
     "models/samudrace-e3smv3/SamudrACE-E3SMv3-atmosphere.tar": {
       "size": 1826548413,
       "sha256": "166c7dee86bf03801445ae3cb5ed8e875aa5605ff8d80596f5154c1d8bdf2f59",

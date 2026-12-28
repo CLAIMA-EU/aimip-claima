@@ -38,6 +38,7 @@ from ..errors import (
 )
 from ..families import get_family_adapter
 from ..registry import (
+    FME_OVERLAYS,
     ModelSpec,
     get_model,
     get_model_ic_provenance,
@@ -869,8 +870,8 @@ def plan(
         or ""
     ).strip() if model_spec.family != "fme" else None
     fme_overlay = (
-        (os.environ.get("AIMIP_FME_2026_10_OVERLAY") or "").strip()
-        if (model_spec.family == "fme" and model_spec.fme_version == "2026.10.0")
+        (os.environ.get(FME_OVERLAYS[model_spec.fme_version][0]) or "").strip()
+        if (model_spec.family == "fme" and model_spec.fme_version in FME_OVERLAYS)
         else None
     )
     arches_code_override = (
@@ -2732,18 +2733,19 @@ def doctor(
         resolved_pg = resolve_playground_dir(playground_dir)
         if site.runtime == "native":
             fme_ver = get_fme_version()
-            ov_dir = os.environ.get("AIMIP_FME_2026_10_OVERLAY") or (
-                os.path.join(resolved_pg, "overlay-fme-2026.10.0") if resolved_pg else ""
-            )
+            ov_tags = []
+            for ov_version, (ov_env, ov_name) in FME_OVERLAYS.items():
+                ov_dir = os.environ.get(ov_env) or (os.path.join(resolved_pg, ov_name) if resolved_pg else "")
+                ov_ready = "ready" if (ov_dir and os.path.isdir(ov_dir)) else "absent"
+                ov_tags.append(f"overlay-{ov_version.rsplit('.', 1)[0]}={ov_ready}")
             emu_py = os.environ.get("AIMIP_EMU_PYTHON") or (
                 os.path.join(resolved_pg, "venv-emu", "bin", "python") if resolved_pg else ""
             )
-            ov_tag = "ready" if (ov_dir and os.path.isdir(ov_dir)) else "absent"
             emu_tag = "ready" if (emu_py and os.path.isfile(emu_py)) else "optional/absent"
             _add(
                 "runtime",
                 True,
-                f"native Python ({os.sys.version.split()[0]}), fme={fme_ver}, overlay-2026.10={ov_tag}, emu={emu_tag}",
+                f"native Python ({os.sys.version.split()[0]}), fme={fme_ver}, {', '.join(ov_tags)}, emu={emu_tag}",
             )
         else:
             host_rt_ok = os.environ.get("AIMIP_HOST_RUNTIME_OK")

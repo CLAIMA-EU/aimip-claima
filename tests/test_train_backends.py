@@ -640,7 +640,7 @@ def test_train_backend_registry_allowlist_and_refused_models() -> None:
 
     with pytest.raises(ConfigError):
         train_backend("unknown-family")
-    for refused in ("neuralgcm-0.7", "neuralgcm-2.8", "dlesym-v1.1"):
+    for refused in ("neuralgcm-0.7", "neuralgcm-2.8", "dlesym-v1.1", "samudrace2-cm4"):
         with pytest.raises(ValidationError):
             check_train_model_name(refused)
 

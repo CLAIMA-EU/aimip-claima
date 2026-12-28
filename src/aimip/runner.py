@@ -84,6 +84,9 @@ from .ic import (
 from .lora import check_lora_sidecar_base_model, inspect_lora, sha256_file
 from .registry import (
     DEFAULT_REGISTRY_PATH,
+    FME_OVERLAYS,
+    FME_VERSIONS_WITH_CONFIG_SEED,
+    FME_VERSIONS_WITH_REPEATS,
     PACKAGE_DEFAULT_REGISTRY_PATH,
     ModelSpec,
     get_model,
@@ -127,7 +130,7 @@ MAX_WALLTIME_SECONDS = 12 * 3600
 WALLTIME_SAFETY_FACTOR = 3.0
 
 DEFAULT_PLAYGROUND_FALLBACK = os.path.dirname(DEFAULT_REGISTRY_PATH) or "/opt/aimip"
-DEFAULT_FME_2026_10_OVERLAY = "/opt/aimip/overlay-fme-2026.10.0"
+DEFAULT_FME_OVERLAY_ROOT = "/opt/aimip"
 _OVERLAY_EVICT_PREFIXES: tuple[str, ...] = ("fme", "torch_harmonics", "zarrs")
 
 _SAFE_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -1733,7 +1736,7 @@ def build_inference_config(
         cfg["data_writer"]["files"] = fme_file_writers(outputs)
     # `fme 2026.10.0` adds explicit top-level `seed: int | None` on `InferenceConfig`,
     # whereas `fme 2026.5.1` rejects unknown keys under `dacite(strict=True)`.
-    if fme_version == "2026.10.0" and seed is not None:
+    if fme_version in FME_VERSIONS_WITH_CONFIG_SEED and seed is not None:
         cfg["seed"] = validate_seed(seed)
     return cfg
 
@@ -1749,6 +1752,8 @@ def build_coupled_inference_config(
     atmos_forcing_dir: str,
     atmos_file_pattern: str | None = None,
     atmos_n_repeats: int | None = None,
+    atmos_series_file_pattern: str | None = None,
+    atmos_constants: Sequence[tuple[str, float]] = (),
     ocean_forcing_dir: str | None = None,
     ocean_file_pattern: str | None = None,
     n_ensemble_per_ic: int = 1,
@@ -1758,7 +1763,11 @@ def build_coupled_inference_config(
     seed: int | None = None,
     fme_version: str = "2026.5.1",
 ) -> dict[str, Any]:
-    """Construct a strict `fme.coupled.inference.InferenceConfig` dictionary."""
+    """Construct a strict `fme.coupled.inference.InferenceConfig` dictionary.
+
+    `atmos_n_repeats` repeats the forcing files in time, the ocean files too if `ocean_forcing_dir` is set.
+    `atmos_series_file_pattern` merges a file covering all repeats (a CO2 series) with the atmosphere files;
+    `atmos_constants` overwrites atmosphere forcing variables by a number."""
     validated_exp = validate_run_path(experiment_dir, label="experiment_dir")
     validated_steps = validate_int_range(
         steps, "n_coupled_steps", min_value=1, max_value=10_000_000
@@ -1785,12 +1794,19 @@ def build_coupled_inference_config(
     atmos_ds: dict[str, Any] = {"data_path": validated_atmos_forcing}
     if atmos_file_pattern is not None:
         atmos_ds["file_pattern"] = atmos_file_pattern
-    if (
-        fme_version == "2026.5.1"
-        and atmos_n_repeats is not None
-        and int(atmos_n_repeats) > 1
-    ):
-        atmos_ds["n_repeats"] = int(atmos_n_repeats)
+    repeats = (
+        {"n_repeats": int(atmos_n_repeats)}
+        if fme_version in FME_VERSIONS_WITH_REPEATS and atmos_n_repeats is not None and int(atmos_n_repeats) > 1
+        else {}
+    )
+    atmos_ds.update(repeats)
+    if atmos_constants:
+        atmos_ds["overwrite"] = {"constant": {str(k): float(v) for k, v in atmos_constants}}
+    if atmos_series_file_pattern is not None:
+        # fme takes the time axis of a merge from its first entry, so the full series goes first.
+        atmos_ds = {
+            "merge": [{"data_path": validated_atmos_forcing, "file_pattern": atmos_series_file_pattern}, atmos_ds]
+        }
 
     forcing_section: dict[str, Any] = {
         "atmosphere": {"dataset": atmos_ds},
@@ -1802,6 +1818,7 @@ def build_coupled_inference_config(
         ocean_ds: dict[str, Any] = {"data_path": validated_ocean_forcing}
         if ocean_file_pattern is not None:
             ocean_ds["file_pattern"] = ocean_file_pattern
+        ocean_ds.update(repeats)
         forcing_section["ocean"] = {"dataset": ocean_ds}
     forcing_section["num_data_workers"] = validated_workers
 
@@ -1836,7 +1853,7 @@ def build_coupled_inference_config(
             "log_to_file": True,
         },
     }
-    if fme_version == "2026.10.0" and seed is not None:
+    if fme_version in FME_VERSIONS_WITH_CONFIG_SEED and seed is not None:
         cfg["seed"] = validate_seed(seed)
     return cfg
 
@@ -2473,6 +2490,14 @@ def prepare_run(
         model=model,
         data_dir=resolved_data,
     )
+    series_forcing_files_sha256: dict[str, str] | None = None
+    if selected_set.series_file_pattern is not None:
+        series_forcing_files_sha256 = _hash_and_verify_forcing_files(
+            selected_set.dir,
+            selected_set.series_file_pattern,
+            model=model,
+            data_dir=resolved_data,
+        )
     ocean_forcing_files: list[dict[str, Any]] | None = None
     ocean_forcing_files_sha256: dict[str, str] | None = None
     if selected_set.ocean_dir is not None:
@@ -2492,8 +2517,26 @@ def prepare_run(
 
     makedirs_no_group_other_write(validated_out)
 
+    # A restart of fme >= 2026.10.0 carries the noise generator, and fme prefers it over the seed in the configuration.
+    # Without --seed the run goes on with it (the same as one longer run); with --seed the run gets a plain copy of the
+    # state, so that the new seed takes effect.
+    need_rep = ic_res.replicate_repeats > 1 or ic_res.replicate_sample_slice is not None
+    restart_has_noise = model.stochastic and ic_path is not None and source_ic_info.has_noise_state
+    if restart_has_noise and seed is not None and not need_rep:
+        need_rep = True
+        if ic_res.start_indices is not None:
+            ic_res = dataclasses.replace(
+                ic_res,
+                start_indices=None,
+                replicate_sample_slice=(
+                    int(ic_res.start_indices["first"]),
+                    int(ic_res.start_indices["n_initial_conditions"]),
+                ),
+            )
+    noise_from_restart = restart_has_noise and not need_rep
+
     seed_warning: str | None = None
-    if model.stochastic and ic_path is not None and seed is None:
+    if model.stochastic and ic_path is not None and seed is None and not noise_from_restart:
         seed_warning = (
             "Omitting --seed on a stochastic --ic continuation defaults to seed=0, "
             "which replays the same random noise sequence across segments; pass an "
@@ -2502,7 +2545,6 @@ def prepare_run(
         print(f"aimip warning: {seed_warning}", file=sys.stderr)
 
     source_ic_sha = sha256_file(source_ic_info.path)
-    need_rep = ic_res.replicate_repeats > 1 or ic_res.replicate_sample_slice is not None
     ensemble_note: str | None = None
     effective_ocean_ic_info: ICFileInfo | None = None
     effective_ocean_ic_sha: str | None = None
@@ -2562,8 +2604,9 @@ def prepare_run(
             selected_set.repeat_period_hours is not None
             and selected_set.repeat_base_start is not None
         ):
+            # A merged series spans the whole window, and fme wants all merged files on the same times.
             atmos_n_repeats = compute_forcing_n_repeats(
-                end_iso=end_iso,
+                end_iso=end_iso if selected_set.series_file_pattern is None else selected_set.window[1],
                 base_start_iso=selected_set.repeat_base_start,
                 repeat_period_hours=selected_set.repeat_period_hours,
                 calendar=source_ic_info.calendar,
@@ -2581,6 +2624,8 @@ def prepare_run(
             atmos_forcing_dir=selected_set.dir,
             atmos_file_pattern=selected_set.file_pattern,
             atmos_n_repeats=atmos_n_repeats,
+            atmos_series_file_pattern=selected_set.series_file_pattern,
+            atmos_constants=selected_set.constants,
             ocean_forcing_dir=selected_set.ocean_dir,
             ocean_file_pattern=selected_set.ocean_file_pattern,
             n_ensemble_per_ic=ic_res.n_ensemble_per_ic,
@@ -2757,10 +2802,12 @@ def prepare_run(
         "seed": resolved_seed,
         "seed_explicit": seed is not None,
         "seed_warning": seed_warning,
+        **({"noise_from_restart": noise_from_restart} if restart_has_noise else {}),
         "forcing_set": selected_set.to_dict(),
         "forcing_dir": selected_set.dir,
         "forcing_files": forcing_files,
         "forcing_files_sha256": forcing_files_sha256,
+        "series_forcing_files_sha256": series_forcing_files_sha256,
         "ocean_forcing_dir": selected_set.ocean_dir,
         "ocean_forcing_files": ocean_forcing_files,
         "ocean_forcing_files_sha256": ocean_forcing_files_sha256,
@@ -2895,7 +2942,7 @@ def _activate_and_verify_fme_runtime(
     model_name: str,
     fme_module: str,
 ) -> tuple[str, str | None, bool]:
-    """Activate `/opt/aimip/overlay-fme-2026.10.0` when `expected_version == '2026.10.0'` and verify imported `fme`.
+    """Activate the overlay of *expected_version* (`registry.FME_OVERLAYS`), if it has one, and verify imported `fme`.
 
     Returns `(imported_version, active_overlay_dir, inserted_sys_path)`.
     """
@@ -2903,24 +2950,25 @@ def _activate_and_verify_fme_runtime(
     active_overlay_dir: str | None = None
     inserted_sys_path = False
 
-    if expected_version == "2026.10.0":
-        env_overlay = os.environ.get("AIMIP_FME_2026_10_OVERLAY", "").strip()
-        default_overlay = DEFAULT_FME_2026_10_OVERLAY
+    if expected_version in FME_OVERLAYS:
+        env_name, dir_name = FME_OVERLAYS[expected_version]
+        env_overlay = os.environ.get(env_name, "").strip()
+        default_overlay = f"{DEFAULT_FME_OVERLAY_ROOT}/{dir_name}"
         if not env_overlay:
             home = os.environ.get("AIMIP_HOME") or os.environ.get("AIMIP_PLAYGROUND")
             if home:
-                cand_overlay = os.path.join(home.rstrip("/"), "overlay-fme-2026.10.0")
+                cand_overlay = os.path.join(home.rstrip("/"), dir_name)
                 if os.path.isdir(cand_overlay):
                     default_overlay = cand_overlay
         overlay_dir = validate_safe_path(
             env_overlay or default_overlay,
-            label="fme 2026.10.0 overlay directory",
+            label=f"fme {expected_version} overlay directory",
         )
         if env_overlay and not os.path.isdir(overlay_dir):
             raise ConfigError(
-                f"Configured AIMIP_FME_2026_10_OVERLAY directory not found: {overlay_dir} "
-                "(fme 2026.10.0 models 'hiro-acev2' and 'samudrace-e3smv3' require the "
-                "fme 2026.10.0 overlay included in the container image and full native installs)."
+                f"Configured {env_name} directory not found: {overlay_dir} "
+                f"(models on fme {expected_version} require the fme {expected_version} overlay "
+                "included in the container image and full native installs)."
             )
         if os.path.isdir(overlay_dir):
             active_overlay_dir = overlay_dir
@@ -2941,11 +2989,10 @@ def _activate_and_verify_fme_runtime(
     imported_version = _detect_imported_fme_version(fme_pkg)
     if imported_version != expected_version:
         overlay_hint = ""
-        if expected_version == "2026.10.0" and active_overlay_dir is None:
+        if expected_version in FME_OVERLAYS and active_overlay_dir is None:
             overlay_hint = (
-                f" (overlay directory {overlay_dir} not found; fme 2026.10.0 models "
-                "'hiro-acev2' and 'samudrace-e3smv3' require the fme 2026.10.0 overlay "
-                "included in the container image and full native installs)"
+                f" (overlay directory {overlay_dir} not found; models on fme {expected_version} require the "
+                f"fme {expected_version} overlay included in the container image and full native installs)"
             )
         if inserted_sys_path and active_overlay_dir:
             if active_overlay_dir in sys.path:
@@ -3107,8 +3154,8 @@ def _require_fme_gpu_device(requested_device_raw: Any, *, model_name: str) -> st
 def exec_fme(out_dir: str) -> dict[str, Any]:
     """Execute `<out>/config.yaml` inside the container with `fme.core.set_seed` and `runpy`.
 
-    Activates `/opt/aimip/overlay-fme-2026.10.0` (or `$AIMIP_FME_2026_10_OVERLAY`) when
-    `registry_entry.fme_version == "2026.10.0"`, strictly verifies the imported `fme`
+    Activates the overlay directory of `registry_entry.fme_version` (`registry.FME_OVERLAYS`: for example
+    `/opt/aimip/overlay-fme-2026.10.0` or `$AIMIP_FME_2026_10_OVERLAY`), strictly verifies the imported `fme`
     version against `registry_entry.fme_version`, provides a harmless git environment
     (`cwd = validated_out`, `GIT_CEILING_DIRECTORIES`, and quiet `git_revision_short_hash`
     wrapper), and records `fme_version_imported`, `started_utc`, `finished`, `rc`, and
@@ -3266,6 +3313,7 @@ def exec_fme(out_dir: str) -> dict[str, Any]:
     fs_manifest = manifest.get("forcing_set") if isinstance(manifest.get("forcing_set"), dict) else {}
     for dir_key, sha_key, pat_key, label in (
         ("forcing_dir", "forcing_files_sha256", "file_pattern", "forcing"),
+        ("forcing_dir", "series_forcing_files_sha256", "series_file_pattern", "forcing series"),
         ("ocean_forcing_dir", "ocean_forcing_files_sha256", "ocean_file_pattern", "ocean forcing"),
     ):
         raw_fdir = manifest.get(dir_key)

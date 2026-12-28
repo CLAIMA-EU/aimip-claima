@@ -178,6 +178,7 @@ def test_all_canonical_models_plan_through_services_and_check_ic_and_arches_card
         "hiro-acev2": {"start": "2014-01-01", "steps": 4, "members": 2},
         "samudrace-cm4": {"start": "0311-01-01", "steps": 2},
         "samudrace-e3smv3": {"start": "0425-01-03T12:00:00", "steps": 2, "members": 3},
+        "samudrace2-cm4": {"start": "0301-01-01", "steps": 2, "members": 3, "forcing_set": "abrupt4xCO2"},
         "dlesym-v1.0": {"start": "1995-01-01", "steps": 4},
         "dlesym-v1.1": {"start": "1995-01-01", "steps": 4, "members": 2},
         "dlesym-v0-isccp": {"start": "1995-01-01", "steps": 4},

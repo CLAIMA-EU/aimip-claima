@@ -20,13 +20,27 @@ and `archesclimate-ssp` (24 months).
   convolution algorithms by timing them. With autotuning on, repeated runs of the same 6-step configuration gave
   one of two bit-different results: both appeared in five native runs, and four container runs all gave the same
   one of the two. The two results differ by order one in the winds after six coupled steps. aimip-claima keeps
-  autotuning off while `fme` runs a coupled model (`samudrace-cm4`, `samudrace-e3smv3`), and the run manifest
+  autotuning off while `fme` runs a coupled model (the three SamudrACE models), and the run manifest
   records the setting (`cudnn_benchmark`). With it off, six native runs on two GPU nodes and two container runs
   were all bit-identical, so container and native agree for this model in this test. These results differ from
   both earlier results: a coupled run whose manifest has no `cudnn_benchmark` entry, or has `true`, cannot be
   reproduced bit for bit with the default setting. `AIMIP_CUDNN_BENCHMARK=1` restores `fme`'s behaviour in
   native mode; a container run does not receive this variable. `samudrace-e3smv3` uses the same coupled
-  inference and was not tested.
+  inference; its container and native outputs were not compared.
+- Continued runs of the stochastic models that need `fme` 2026.10.0 or later were checked in native mode on A100 GPUs:
+  `hiro-acev2` (2 members, 8 steps, then 8 more), `samudrace-e3smv3` (2 members, 6 coupled steps, then 6 more) and
+  `samudrace2-cm4` (next item). Continued without `--seed`, a run ends in the same restart fields, bit for bit, as one
+  run over the whole period. `--seed 5` and `--seed 6` give two different continuations, and `--seed 5` twice gives the
+  same one. Three members started from a one-member state differ from each other. Before this version `--seed` had no effect on
+  the continued runs of `hiro-acev2` and `samudrace-e3smv3`: they always went on with the noise state in `restart.nc`.
+- `samudrace2-cm4` (added after 1.3.0) was run in native mode on A100-80GB nodes, not in the container. `piControl` from
+  0244-01-06, 72 coupled steps, one member: two runs with `--seed 0` are bit-identical, monthly means and restarts, and
+  `--seed 1` gives a different year. Global means of the 360 days for seeds 0 and 1: 2 m temperature 285.90 and
+  285.87 K, net radiation at the top of the atmosphere +0.20 and -0.20 W m-2. A run of 6 steps continued for 6 more
+  without `--seed` ends in the same fields, bit for bit, as one run of 12 steps. `abrupt4xCO2` ran for
+  6 steps with 2 members, across the end of the repeated forcing year. `1pctCO2`: 84 steps in one run and as 72 + 12
+  steps, with the end of the forcing year in the second part, end in the same fields, bit for bit; the CO2 that `fme`
+  reads grows by 1 % a year, from 284.3 ppm to 1122.3 ppm in year 139.
 - The eight uncoupled `fme` models keep `fme`'s default, autotuning on. With it, `ace2-era5` gave
   `TMP2m 285.1578 K` in every install we made, and container and native outputs were bit-identical for
   `ace2-era5` and `hiro-acev2`. This is what we observed, not a guarantee: the same setting made the coupled

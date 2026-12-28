@@ -44,7 +44,7 @@ from ..lora import check_lora_sidecar_base_model, inspect_lora, sha256_file
 from ..md15 import MD15_CODE_REL_DIR
 from ..outputs import resolve_outputs
 from ..plan_types import AssetRef, RunSpec
-from ..registry import SAMUDRACE_CM4_IC_SLUGS, ModelSpec, resolve_data_dir
+from ..registry import SAMUDRACE2_CM4_IC_SLUGS, SAMUDRACE_CM4_IC_SLUGS, ModelSpec, resolve_data_dir
 from ..safe_pickle import compute_sha256sum_tree_digest, compute_tree_digest
 from ..samudra import SAMUDRA_BYTES_PER_STEP, SAMUDRA_OSN_SOURCE
 from ..sdyff import (
@@ -257,6 +257,7 @@ KNOWN_SHIPPED_IC_TIMESTAMPS: dict[str, tuple[str, ...]] = {
     ),
     "samudrace-cm4": tuple(ts for ts, _ in SAMUDRACE_CM4_IC_SLUGS),
     "samudrace-e3smv3": ("0425-01-03T12:00:00",),
+    "samudrace2-cm4": tuple(ts for ts, _ in SAMUDRACE2_CM4_IC_SLUGS),
 }
 
 
@@ -640,6 +641,7 @@ class FmeFamilyAdapter:
         selected_fs = validated.get("forcing_set")
         fs_dir = (getattr(selected_fs, "dir", None) or "").rstrip("/")
         fs_pat = getattr(selected_fs, "file_pattern", None) or "*.nc"
+        fs_series_pat = getattr(selected_fs, "series_file_pattern", None)
         fs_ocean_dir = (getattr(selected_fs, "ocean_dir", None) or "").rstrip("/")
         fs_ocean_pat = getattr(selected_fs, "ocean_file_pattern", None) or "*.nc"
         active_ics = set(getattr(selected_fs, "ic_files", ()) or model.ic_files) | set(
@@ -661,6 +663,11 @@ class FmeFamilyAdapter:
                     (abs_p == model.checkpoint and not validated.get("lora_checkpoint"))
                     or abs_p in active_ics
                     or (bool(fs_dir) and abs_parent == fs_dir and fnmatch.fnmatch(abs_name, fs_pat))
+                    or (
+                        bool(fs_dir and fs_series_pat)
+                        and abs_parent == fs_dir
+                        and fnmatch.fnmatch(abs_name, str(fs_series_pat))
+                    )
                     or (bool(fs_ocean_dir) and abs_parent == fs_ocean_dir and fnmatch.fnmatch(abs_name, fs_ocean_pat))
                 )
                 assets.append(
@@ -712,6 +719,15 @@ class FmeFamilyAdapter:
                         seen,
                     )
                 )
+                if getattr(selected_fs, "series_file_pattern", None):
+                    assets.extend(
+                        _hash_custom_forcing_dir_assets(
+                            getattr(selected_fs, "dir", None),
+                            getattr(selected_fs, "series_file_pattern", None),
+                            "forcing",
+                            seen,
+                        )
+                    )
                 assets.extend(
                     _hash_custom_forcing_dir_assets(
                         getattr(selected_fs, "ocean_dir", None),

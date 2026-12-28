@@ -524,7 +524,7 @@ def test_install_native_dry_run_launcher_env_and_emu_discovery(
         "import json, os, sys\n"
         "keys = [\n"
         "    'AIMIP_HOME', 'AIMIP_PLAYGROUND', 'AIMIP_DATA', 'AIMIP_SITE_CONFIG',\n"
-        "    'AIMIP_DEFAULT_OUT_ROOT', 'AIMIP_SCHEDULER', 'AIMIP_FME_2026_10_OVERLAY',\n"
+        "    'AIMIP_DEFAULT_OUT_ROOT', 'AIMIP_SCHEDULER', 'AIMIP_FME_2026_10_OVERLAY', 'AIMIP_FME_2026_12_OVERLAY',\n"
         "    'AIMIP_EMU_PYTHON', 'AIMIP_CAMULATOR_PYTHON', 'AIMIP_SDYFF_PYTHON',\n"
         "    'AIMIP_IMAGE_SHA', 'AIMIP_DATA_MODE', 'PYTHONNOUSERSITE',\n"
         "    'GEMINI_API_KEY',\n"
@@ -559,6 +559,7 @@ def test_install_native_dry_run_launcher_env_and_emu_discovery(
     assert exported1["AIMIP_DEFAULT_OUT_ROOT"] == str(runs_root)
     assert exported1["AIMIP_SCHEDULER"] == "slurm"
     assert exported1["AIMIP_FME_2026_10_OVERLAY"] is None
+    assert exported1["AIMIP_FME_2026_12_OVERLAY"] is None
     assert exported1["AIMIP_EMU_PYTHON"] is None
     assert exported1["AIMIP_CAMULATOR_PYTHON"] is None
     assert exported1["AIMIP_SDYFF_PYTHON"] is None
@@ -567,8 +568,9 @@ def test_install_native_dry_run_launcher_env_and_emu_discovery(
     assert exported1["PYTHONNOUSERSITE"] == "1"
     assert exported1["GEMINI_API_KEY"] is None
 
-    # Create overlay-fme-2026.10.0, venv-emu, venv-camulator, venv-sdyff -> launcher exports all and `chat` forwards GEMINI_API_KEY.
+    # Create the two fme overlays, venv-emu, venv-camulator, venv-sdyff -> launcher exports all and `chat` forwards GEMINI_API_KEY.
     (prefix / "overlay-fme-2026.10.0").mkdir(parents=True, exist_ok=True)
+    (prefix / "overlay-fme-2026.12.0").mkdir(parents=True, exist_ok=True)
     emu_py = prefix / "venv-emu" / "bin" / "python"
     cam_py = prefix / "venv-camulator" / "bin" / "python"
     sdyff_py = prefix / "venv-sdyff" / "bin" / "python"
@@ -587,6 +589,7 @@ def test_install_native_dry_run_launcher_env_and_emu_discovery(
     assert r2.returncode == 0, r2.stderr
     exported2 = json.loads(env_dump.read_text(encoding="utf-8"))
     assert exported2["AIMIP_FME_2026_10_OVERLAY"] == str(prefix / "overlay-fme-2026.10.0")
+    assert exported2["AIMIP_FME_2026_12_OVERLAY"] == str(prefix / "overlay-fme-2026.12.0")
     assert exported2["AIMIP_EMU_PYTHON"] == str(emu_py)
     assert exported2["AIMIP_CAMULATOR_PYTHON"] == str(cam_py)
     assert exported2["AIMIP_SDYFF_PYTHON"] == str(sdyff_py)
@@ -1154,11 +1157,13 @@ def _make_stub_native_python(work_dir: pathlib.Path, real_version: str) -> pathl
                 td = target / "_tight_dir"
                 td.mkdir(exist_ok=True)
                 td.chmod(0o700)
-            if "fme==2026.10.0" in cmdline:
+            for ov_ver, ov_env in (("2026.10.0", "FAKE_NATIVE_OVERLAY_VER"), ("2026.12.0", "FAKE_NATIVE_OVERLAY_12_VER")):
+                if f"fme=={{ov_ver}}" not in cmdline:
+                    continue
                 d = target / "fme"
                 (d / "coupled").mkdir(parents=True, exist_ok=True)
                 (d / "__init__.py").write_text(
-                    f"__version__ = {{os.environ.get('FAKE_NATIVE_OVERLAY_VER', '2026.10.0')!r}}\\n"
+                    f"__version__ = {{os.environ.get(ov_env, ov_ver)!r}}\\n"
                 )
                 (d / "coupled" / "__init__.py").write_text("")
                 (d / "coupled" / "inference.py").write_text("")
@@ -1343,7 +1348,8 @@ def test_install_native_fails_on_step_or_version_errors_without_launcher_and_use
         ("mid_block_pip_fail", [], {"FAKE_NATIVE_FAIL_MATCH": "requirements-agent.txt"}, "venv build failed"),
         ("wrong_aimip_ver", [], {"FAKE_NATIVE_AIMIP_VER": "0.0.1"}, "import/version check failed"),
         ("wrong_fme_ver", [], {"FAKE_NATIVE_FME_VER": "2026.4.0"}, "import/version check failed"),
-        ("wrong_overlay_ver", [], {"FAKE_NATIVE_OVERLAY_VER": "2026.5.1"}, "overlay check failed"),
+        ("wrong_overlay_ver", [], {"FAKE_NATIVE_OVERLAY_VER": "2026.5.1"}, "overlay check failed (2026.10.0)"),
+        ("wrong_overlay_12_ver", [], {"FAKE_NATIVE_OVERLAY_12_VER": "2026.10.0"}, "overlay check failed (2026.12.0)"),
         ("wrong_torch_ver", [], {"FAKE_NATIVE_TORCH_VER": "2.13.0+cu130"}, "import/version check failed"),
         ("emu_mid_pip_fail", ["--with-emu"], {"FAKE_NATIVE_FAIL_MATCH": "nvidia-cuda-nvcc"}, "rerun without --with-emu"),
         ("emu_missing_healpixpad", ["--with-emu"], {"FAKE_NATIVE_OMIT_HEALPIXPAD": "1"}, "venv-emu import/version check failed"),

@@ -2,8 +2,9 @@
 # Apptainer builds cannot drift.
 # Base: python:3.12.11-bookworm. Build-time pytest runs under umask 022 because Apptainer %post executes with umask 000
 # and aimip refuses world-writable run directories.
-# fme 2026.10.0 (HiRO-ACEv2, SamudrACE-E3SMv3) is installed in /opt/aimip/overlay-fme-2026.10.0 and placed first on
-# sys.path by exec-fme only for models that declare fme_2026_10, keeping fme 2026.5.1 as the default environment.
+# fme 2026.10.0 (HiRO-ACEv2, SamudrACE-E3SMv3) and fme 2026.12.0 (SamudrACE2-CM4) are installed in
+# /opt/aimip/overlay-fme-<version>; exec-fme places the one a model declares first on sys.path, keeping fme 2026.5.1 as
+# the default environment.
 # Default BASE_IMAGE is the linux/amd64 manifest digest of python:3.12.11-bookworm; on aarch64 hosts
 # install-container.sh overrides BASE_IMAGE=python:3.12.11-bookworm.
 ARG BASE_IMAGE=python@sha256:1b48a1b13ec678be8d84974541cc007d4367aaf01f985231daad1a940106efc0
@@ -19,7 +20,8 @@ RUN python3 -m venv /opt/aimip/venv \
  && pip install --index-url ${TORCH_INDEX} "torch==2.14.0" \
  && pip install -c /opt/aimip/constraints.txt "fme==2026.5.1" netCDF4 h5netcdf pyyaml pytest huggingface_hub scipy pandas \
  && pip install -c /opt/aimip/constraints.txt -r /opt/aimip/requirements-agent.txt \
- && pip install --no-deps --target /opt/aimip/overlay-fme-2026.10.0 "fme==2026.10.0" "torch_harmonics==0.8.0" "zarrs==0.2.3"
+ && pip install --no-deps --target /opt/aimip/overlay-fme-2026.10.0 "fme==2026.10.0" "torch_harmonics==0.8.0" "zarrs==0.2.3" \
+ && pip install --no-deps --target /opt/aimip/overlay-fme-2026.12.0 "fme==2026.12.0" "torch_harmonics==0.8.0" "zarrs==0.2.3"
 # Second environment for DLESyM (Earth2Studio 8fa7acb, physicsnemo 1dacf8d, earth2grid 11dcf1b),
 # ArchesClimate-SSP Python dependencies (ArchesClimate-SSP source itself is downloaded on first use into $AIMIP_DATA/code/)
 # and ArchesWeather: geoarches 4d0c77a1 is unpacked from its pinned GitHub archive into /opt/aimip/geoarches
@@ -70,7 +72,8 @@ RUN pip install --no-deps /opt/aimip/src \
  && cd /opt/aimip/src && umask 022 && TMPDIR=/tmp HOME=/tmp python -m pytest -q -p no:cacheprovider --basetemp=/opt/aimip/.pytest-tmp tests \
  && rm -rf /opt/aimip/.pytest-tmp \
  && python -c "import torch, fme, aimip; from fme.core import set_seed; import fme.ace.inference; print('AIMIP_IMAGE_OK', torch.__version__, fme.__version__, aimip.__version__)" \
- && PYTHONPATH=/opt/aimip/overlay-fme-2026.10.0 python -c "import fme, fme.coupled.inference; assert fme.__version__ == '2026.10.0', fme.__version__; print('AIMIP_OVERLAY_OK', fme.__version__)"
+ && PYTHONPATH=/opt/aimip/overlay-fme-2026.10.0 python -c "import fme, fme.coupled.inference; assert fme.__version__ == '2026.10.0', fme.__version__; print('AIMIP_OVERLAY_OK', fme.__version__)" \
+ && PYTHONPATH=/opt/aimip/overlay-fme-2026.12.0 python -c "import fme, fme.coupled.inference; assert fme.__version__ == '2026.12.0', fme.__version__; print('AIMIP_OVERLAY_OK', fme.__version__)"
 RUN /opt/aimip/venv-emu/bin/python -I -c "import torch, earth2studio, physicsnemo, earth2grid, healpixpad_cuda, cbottle, aimip.emu_job; from earth2studio.models.px import DLESyMLatLon; from earth2studio.models.px.dlesym_v0_isccp_era5 import DLESyMv0_ISCCP_ERA5LatLon; from earth2studio.data import ARCO_ERA5, CBottle3D; print('AIMIP_EMU_OK', torch.__version__, earth2studio.__version__, physicsnemo.__version__)" \
  && /opt/aimip/venv-emu/bin/python -I -B -c "import sys, axial_attention, fasteners; from aimip.geoarches_src import code_dir, verify; verify(code_dir()); sys.path.insert(0, code_dir()); import geoarches.lightning_modules.forecast, geoarches.lightning_modules.diffusion, geoarches.dataloaders.era5; verify(code_dir()); print('AIMIP_GEOARCHES_OK', code_dir())" \
  && if [ -x /opt/aimip/venv-camulator/bin/python ]; then /opt/aimip/venv-camulator/bin/python -I -B -c "import numpy, torch, torch_harmonics, credit, aimip.emu_job; from credit.models.camulator import Camulator; assert int(numpy.__version__.split('.')[0]) < 2 and torch.__version__.split('+')[0] == '2.4.1' and torch_harmonics.__version__ == '0.7.2'; print('AIMIP_CAMULATOR_OK', torch.__version__, torch_harmonics.__version__, numpy.__version__, Camulator.__name__)"; fi \

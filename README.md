@@ -40,7 +40,7 @@ aimip summary my-first-year                                                  # g
 | family | models | what they are |
 |---|---|---|
 | ACE (Ai2) | `ace2-era5`, `ace2-shield`, `ace2s-shield-plus`, `ace2-eamv3`, `hiro-ace`, `ace2-som`, `ace2s`, `hiro-acev2` | atmosphere emulators trained on ERA5 or on climate models, forced by sea surface temperature; `ace2-som` with a slab ocean |
-| SamudrACE (Ai2) | `samudrace-cm4`, `samudrace-e3smv3` | coupled atmosphere–ocean emulators of GFDL CM4 and E3SMv3 |
+| SamudrACE (Ai2) | `samudrace-cm4`, `samudrace-e3smv3`, `samudrace2-cm4` | coupled atmosphere–ocean emulators of GFDL CM4 and E3SMv3; `samudrace2-cm4` with sea ice and the CO2 scenarios piControl, 1pctCO2 and abrupt4xCO2 |
 | DLESyM (UW / NVIDIA) | `dlesym-v1.0`, `dlesym-v1.1`, `dlesym-v0-isccp`, `dlesym-aimip` | coupled atmosphere–ocean model on a HEALPix grid; `dlesym-aimip` with the AIMIP sea surface temperature |
 | ArchesWeather (INRIA) | `archesweather`, `archesweathergen` | the AIMIP versions: daily atmosphere, deterministic and stochastic |
 | ArchesClimate (INRIA / Mila) | `archesclimate-ssp` | monthly emulator of IPSL-CM6A-LR for SSP scenarios |
@@ -102,9 +102,9 @@ aimip run -m ace2-era5 --lora <run root>/ft-ace2-era5/export/<file>.tar --start 
 ```
 
 **Which models.** The smoke test above has passed on A100 in the container for every model in the table that runs
-there: the ACE and SamudrACE models, the ArchesWeather models, `archesclimate-ssp`, `md-1.5`, `dlesym-v1.0`, and,
-after fetching the authors' training code (see below), `cbottle-3d`, `dlesym-v0-isccp` and `dlesym-aimip`. `camulator`,
-`spherical-dyffusion` and `samudra-om4` need a native installation.
+there: the ACE models, `samudrace-cm4`, `samudrace-e3smv3`, the ArchesWeather models, `archesclimate-ssp`, `md-1.5`,
+`dlesym-v1.0`, and, after fetching the authors' training code (see below), `cbottle-3d`, `dlesym-v0-isccp` and
+`dlesym-aimip`. `camulator`, `spherical-dyffusion` and `samudra-om4` need a native installation.
 
 | models | training | LoRA |
 |---|---|---|
@@ -117,6 +117,7 @@ after fetching the authors' training code (see below), `cbottle-3d`, `dlesym-v0-
 | `camulator`, `spherical-dyffusion` | smoke test only, native installation only (the authors' training data are not published in a usable form) | no |
 | `archesclimate-ssp`, `cbottle-3d`, `dlesym-v1.0`, `dlesym-v0-isccp`, `dlesym-aimip` | smoke test only | no |
 | `dlesym-v1.1`, `neuralgcm-*` | not supported (no public training recipe or code) | no |
+| `samudrace2-cm4` | not supported yet | no |
 
 `cbottle-3d`, `dlesym-v0-isccp` and `dlesym-aimip` need the authors' training code once:
 `aimip train parity <model> --fetch-reference` on a login node with internet. How close each trainer comes to the
